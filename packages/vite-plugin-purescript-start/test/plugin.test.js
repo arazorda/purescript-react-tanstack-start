@@ -63,6 +63,21 @@ describe("convention-based PureScript routes", () => {
 
       const apiShim = fs.readFileSync(path.join(shimDir, "api/health.tsx"), "utf8");
       expect(apiShim).toContain('if (__psApi.routePath !== "/api/health")');
+
+      const defaultRouter = fs.readFileSync(path.join(tmp, ".tanstack-purs/router.js"), "utf8");
+      expect(defaultRouter).toContain("createRouter");
+      expect(defaultRouter).not.toContain("Router/index.js");
+
+      // Adding src/Router.purs wires routerOptions automatically
+      fs.writeFileSync(path.join(srcDir, "Router.purs"), "module Router (routerOptions) where\n");
+      syncPureScriptRoutes({
+        pursSrcDir: srcDir,
+        pursOutputDir: outDir,
+        shimRoutesDir: shimDir,
+      });
+      const customRouter = fs.readFileSync(path.join(tmp, ".tanstack-purs/router.js"), "utf8");
+      expect(customRouter).toContain("Router/index.js");
+      expect(customRouter).toContain("__psRouterOpts.defaultPreload");
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }

@@ -21,10 +21,16 @@
               "foreign": ">=7.0.0 <8.0.0"
             },
             {
+              "foreign-object": ">=4.0.0 <5.0.0"
+            },
+            {
               "maybe": ">=6.0.0 <7.0.0"
             },
             {
-              "nullable": ">=6.0.0 <7.0.0"
+              "node-process": ">=11.0.0 <12.0.0"
+            },
+            {
+              "posix-types": ">=6.0.0 <7.0.0"
             },
             {
               "prelude": ">=6.0.0 <7.0.0"
@@ -46,6 +52,9 @@
             },
             {
               "tanstack-start": ">=0.1.0 <0.2.0"
+            },
+            {
+              "transformers": ">=6.0.0 <7.0.0"
             },
             {
               "tuples": ">=7.0.0 <8.0.0"
@@ -150,6 +159,9 @@
             },
             {
               "react-basic-hooks": ">=9.1.0 <10.0.0"
+            },
+            {
+              "refs": ">=6.0.0 <7.0.0"
             },
             {
               "tanstack-router": ">=0.1.0 <0.2.0"
@@ -602,6 +614,75 @@
         "safe-coerce"
       ]
     },
+    "node-buffer": {
+      "type": "registry",
+      "version": "9.0.1",
+      "integrity": "sha256-IobmhKderXXf8C4tUnmIXNSBhfIGuFZ8vbV9i8BPBaI=",
+      "dependencies": [
+        "arraybuffer-types",
+        "effect",
+        "functions",
+        "maybe",
+        "nullable",
+        "partial",
+        "prelude",
+        "st",
+        "unsafe-coerce"
+      ]
+    },
+    "node-event-emitter": {
+      "type": "registry",
+      "version": "3.0.1",
+      "integrity": "sha256-F3VUV8CnDOxKNqaWj3Q+ODfhtHRJ3HMy6p8R+sKs2M0=",
+      "dependencies": [
+        "effect",
+        "either",
+        "functions",
+        "maybe",
+        "nullable",
+        "prelude",
+        "unsafe-coerce"
+      ]
+    },
+    "node-process": {
+      "type": "registry",
+      "version": "11.3.0",
+      "integrity": "sha256-TgIRNRsFrvRkBW6Uoc4cRqWOGamXnFLqGGbPvyQfaYI=",
+      "dependencies": [
+        "effect",
+        "exceptions",
+        "foreign",
+        "foreign-object",
+        "maybe",
+        "node-event-emitter",
+        "node-streams",
+        "nullable",
+        "posix-types",
+        "prelude",
+        "strings"
+      ]
+    },
+    "node-streams": {
+      "type": "registry",
+      "version": "9.0.2",
+      "integrity": "sha256-gC0QsuvFI9A3HfoeG3swH9AU2C3mhSEEf0TiMT6kiAI=",
+      "dependencies": [
+        "aff",
+        "arrays",
+        "effect",
+        "either",
+        "exceptions",
+        "maybe",
+        "node-buffer",
+        "node-event-emitter",
+        "nullable",
+        "prelude",
+        "refs",
+        "st",
+        "tailrec",
+        "unsafe-coerce"
+      ]
+    },
     "nonempty": {
       "type": "registry",
       "version": "7.0.1",
@@ -698,6 +779,16 @@
       "version": "4.0.1",
       "integrity": "sha256-3dTok9eSKSelG5Ha5k7rorwFAIFbSYHkmDXbGXGP5eM=",
       "dependencies": []
+    },
+    "posix-types": {
+      "type": "registry",
+      "version": "6.0.1",
+      "integrity": "sha256-b9FgoKaAQlj7HQ8PqNm4GiEO8mnFqd1sZBPd0tvDTQg=",
+      "dependencies": [
+        "maybe",
+        "newtype",
+        "prelude"
+      ]
     },
     "prelude": {
       "type": "registry",

@@ -50,8 +50,10 @@ export function purescriptTanStackStart(options = {}) {
   const {
     pursSrcDir = "src",
     pursOutputDir = "output",
-    shimRoutesDir = ".tanstack-purs/routes",
+    generatedDir = ".tanstack-purs",
+    shimRoutesDir,
     generatedPursFile,
+    generatedRouterFile,
     spagoCwd,
     spagoPackage,
     autoBuild = true,
@@ -62,6 +64,7 @@ export function purescriptTanStackStart(options = {}) {
   let resolvedPursOutput;
   let resolvedShimDir;
   let resolvedGenFile;
+  let resolvedRouterFile;
   let resolvedSpagoCwd;
   let building = false;
   let rebuildQueued = false;
@@ -110,17 +113,24 @@ export function purescriptTanStackStart(options = {}) {
       pursOutputDir: resolvedPursOutput,
       shimRoutesDir: resolvedShimDir,
       generatedPursFile: resolvedGenFile,
+      generatedRouterFile: resolvedRouterFile,
     });
   };
 
   const resolvePaths = (root) => {
     rootDir = root;
+    const resolvedGenDir = path.resolve(rootDir, generatedDir);
     resolvedPursSrc = path.resolve(rootDir, pursSrcDir);
     resolvedPursOutput = path.resolve(rootDir, pursOutputDir);
-    resolvedShimDir = path.resolve(rootDir, shimRoutesDir);
+    resolvedShimDir = shimRoutesDir
+      ? path.resolve(rootDir, shimRoutesDir)
+      : path.join(resolvedGenDir, "routes");
     resolvedGenFile = generatedPursFile
       ? path.resolve(rootDir, generatedPursFile)
       : path.join(resolvedPursSrc, "Generated", "Routes.purs");
+    resolvedRouterFile = generatedRouterFile
+      ? path.resolve(rootDir, generatedRouterFile)
+      : path.join(path.dirname(resolvedShimDir), "router.js");
     resolvedSpagoCwd = spagoCwd ? path.resolve(rootDir, spagoCwd) : rootDir;
   };
 

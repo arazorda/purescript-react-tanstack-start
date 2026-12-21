@@ -8,16 +8,12 @@ export default defineConfig({
     purescriptTanStackStart({
       pursSrcDir: "src",
       pursOutputDir: "../../output",
-      shimRoutesDir: ".tanstack-purs/routes",
+      generatedDir: ".tanstack-purs",
       spagoCwd: "../..",
       spagoPackage: "basic-app",
     }),
     tanstackStart({
-      srcDirectory: "src",
-      router: {
-        routesDirectory: "../.tanstack-purs/routes",
-        generatedRouteTree: "../.tanstack-purs/routeTree.gen.ts",
-      },
+      srcDirectory: ".tanstack-purs",
     }),
     viteReact(),
   ],

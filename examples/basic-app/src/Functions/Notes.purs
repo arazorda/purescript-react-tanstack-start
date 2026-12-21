@@ -1,4 +1,5 @@
--- | Full-stack TanStack Start server functions and chained middleware written in PureScript.
+-- | Full-stack TanStack Start server functions and chained middleware written in
+-- | 100% pure PureScript (zero JS FFI).
 module Functions.Notes
   ( NotesPayload
   , requestTagMiddleware
@@ -10,12 +11,13 @@ module Functions.Notes
 
 import Prelude
 
+import Control.Monad.Except (runExcept)
 import Data.Array as Array
-import Data.Either (Either(..))
+import Data.Either (Either(..), hush)
 import Data.Maybe (Maybe(..))
-import Data.Nullable (Nullable, toMaybe)
 import Data.String (trim)
-import Foreign (Foreign)
+import Foreign (Foreign, readString)
+import Foreign.Index (readProp)
 import Server.SecretStore (Note, Post, appendNote, lookupPost, readNotes, readServerMeta)
 import TanStack.Start (FunctionMiddleware, GET(..), InputValidator, POST(..), ServerFn, composeMiddleware, createFunctionMiddleware, createServerFnWithMiddleware, createValidatedServerFn, setResponseHeader, singleMiddleware)
 
@@ -59,8 +61,11 @@ getNotes =
           }
     }
 
+readStringField :: String -> Foreign -> Maybe String
+readStringField key raw = hush (runExcept (readProp key raw >>= readString))
+
 validateTitle :: InputValidator { title :: String }
-validateTitle raw = case toMaybe (readStringField_ "title" raw) of
+validateTitle raw = case readStringField "title" raw of
   Nothing -> Left "Expected { title: String }"
   Just t ->
     let
@@ -77,7 +82,7 @@ addNote =
     }
 
 validatePostId :: InputValidator { postId :: String }
-validatePostId raw = case toMaybe (readStringField_ "postId" raw) of
+validatePostId raw = case readStringField "postId" raw of
   Nothing -> Left "Expected { postId: String }"
   Just pid -> Right { postId: pid }
 
@@ -87,5 +92,3 @@ getPostById =
     { inputValidator: validatePostId
     , handler: \{ data: input } -> lookupPost input.postId
     }
-
-foreign import readStringField_ :: String -> Foreign -> Nullable String

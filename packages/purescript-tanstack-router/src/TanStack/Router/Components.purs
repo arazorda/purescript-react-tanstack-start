@@ -3,8 +3,6 @@ module TanStack.Router.Components
   ( outlet
   , headContent
   , scripts
-  , PreloadStrategy(..)
-  , preloadStrategyToRaw
   , LinkExtraProps
   , link
   , linkWithProps
@@ -18,7 +16,7 @@ import Prim.Row (class Union)
 import React.Basic (JSX, ReactComponent, element)
 import React.Basic.DOM.Internal (CSS)
 import Record.Unsafe.Union (unsafeUnion)
-import TanStack.Router.Route (RouteHandle, routePath, routeSerializeSearch)
+import TanStack.Router.Route (PreloadStrategy, RouteHandle, preloadStrategyToRaw, routePath, routeSerializeSearch)
 import Unsafe.Coerce (unsafeCoerce)
 
 foreign import outlet :: JSX
@@ -26,22 +24,6 @@ foreign import headContent :: JSX
 foreign import scripts :: JSX
 
 foreign import linkComponent :: forall props. ReactComponent props
-
--- | Exhaustive preload strategy ADT (invalid string preload values are unrepresentable).
-data PreloadStrategy
-  = PreloadIntent
-  | PreloadViewport
-  | PreloadRender
-  | PreloadFalse
-
-derive instance Eq PreloadStrategy
-
-preloadStrategyToRaw :: PreloadStrategy -> forall a. a
-preloadStrategyToRaw = case _ of
-  PreloadIntent -> unsafeCoerce "intent"
-  PreloadViewport -> unsafeCoerce "viewport"
-  PreloadRender -> unsafeCoerce "render"
-  PreloadFalse -> unsafeCoerce false
 
 type LinkExtraProps =
   ( className :: String

@@ -29,6 +29,7 @@ Full-stack, compile-time-safe **TanStack Start + TanStack Router** for **PureScr
 
 | PureScript File | Route Path | Generated Handle (`Generated.Routes`) |
 | :--- | :--- | :--- |
+| `src/Router.purs` *(optional)* | Router options (`defaultPreload`, `scrollRestoration`) | Auto-wired into `.tanstack-purs/router.js` |
 | `src/Routes/Root.purs` | Root layout (`__root`) | — |
 | `src/Routes/Index.purs` + `IndexSearch.purs` | `/` | `index :: RouteHandle "/" () SearchIndex.Search` |
 | `src/Routes/About.purs` | `/about` | `about :: RouteHandle "/about" () Unit` |

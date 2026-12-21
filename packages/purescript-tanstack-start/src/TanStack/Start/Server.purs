@@ -13,6 +13,11 @@ module TanStack.Start.Server
   , getCookie
   , setCookie
   , deleteCookie
+  , ServerRef
+  , createServerRef
+  , readServerRef
+  , writeServerRef
+  , modifyServerRef
   , ApiResponse
   , jsonResponse
   , textResponse
@@ -29,7 +34,10 @@ import Data.Maybe (Maybe)
 import Data.Nullable (Nullable, toMaybe, toNullable)
 import Effect (Effect)
 import Effect.Class (liftEffect)
+import Effect.Ref (Ref)
+import Effect.Ref as Ref
 import Effect.Uncurried (EffectFn1, EffectFn2, runEffectFn1, runEffectFn2)
+import Effect.Unsafe (unsafePerformEffect)
 import Foreign.Object (Object)
 import Foreign.Object as Object
 import TanStack.Router.Route (RouteHandle, routePath)
@@ -109,6 +117,23 @@ setCookie name value = liftEffect (runEffectFn2 setCookie_ name value)
 
 deleteCookie :: String -> ServerM Unit
 deleteCookie name = liftEffect (runEffectFn1 deleteCookie_ name)
+
+-- | A server-scoped mutable reference. Operations run exclusively in `ServerM`,
+-- | so client components cannot read or mutate server state, and app code never
+-- | needs `unsafePerformEffect` to define module-level server stores.
+newtype ServerRef a = ServerRef (Ref a)
+
+createServerRef :: forall a. a -> ServerRef a
+createServerRef initial = ServerRef (unsafePerformEffect (Ref.new initial))
+
+readServerRef :: forall a. ServerRef a -> ServerM a
+readServerRef (ServerRef ref) = liftEffect (Ref.read ref)
+
+writeServerRef :: forall a. a -> ServerRef a -> ServerM Unit
+writeServerRef val (ServerRef ref) = liftEffect (Ref.write val ref)
+
+modifyServerRef :: forall a. (a -> a) -> ServerRef a -> ServerM a
+modifyServerRef f (ServerRef ref) = liftEffect (Ref.modify f ref)
 
 type ApiResponse =
   { status :: HttpStatus

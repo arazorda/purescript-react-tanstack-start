@@ -11,6 +11,14 @@
 module TanStack.Router.Route
   ( RouteHandle
   , SearchCodec
+  , searchObject
+  , emptySearch
+  , PreloadStrategy(..)
+  , preloadStrategyToRaw
+  , RouterOptions
+  , defaultRouterOptions
+  , CompiledRouterOptions
+  , defineRouterOptions
   , routePath
   , routeParseSearch
   , routeSerializeSearch
@@ -52,6 +60,7 @@ import Effect.Class (liftEffect)
 import Effect.Unsafe (unsafePerformEffect)
 import Foreign (Foreign)
 import Foreign.Object (Object)
+import Foreign.Object as Object
 import React.Basic (ReactComponent)
 import TanStack.Router.Serializable (class Wire, WireValue, fromWire, toWire)
 import Unsafe.Coerce (unsafeCoerce)
@@ -63,6 +72,54 @@ type SearchCodec search =
   { parse :: Foreign -> search
   , serialize :: search -> Foreign
   }
+
+-- | Safely construct a URL search payload from a `Foreign.Object String` (no JS FFI needed).
+searchObject :: Object String -> Foreign
+searchObject = unsafeCoerce
+
+-- | Empty URL search payload (`{}`).
+emptySearch :: Foreign
+emptySearch = searchObject Object.empty
+
+-- | Exhaustive preload strategy ADT (invalid string preload values are unrepresentable).
+data PreloadStrategy
+  = PreloadIntent
+  | PreloadViewport
+  | PreloadRender
+  | PreloadFalse
+
+derive instance Eq PreloadStrategy
+
+preloadStrategyToRaw :: forall a. PreloadStrategy -> a
+preloadStrategyToRaw = case _ of
+  PreloadIntent -> unsafeCoerce "intent"
+  PreloadViewport -> unsafeCoerce "viewport"
+  PreloadRender -> unsafeCoerce "render"
+  PreloadFalse -> unsafeCoerce false
+
+-- | PureScript-native TanStack Router configuration (exported from optional `src/Router.purs`).
+type RouterOptions =
+  { defaultPreload :: PreloadStrategy
+  , scrollRestoration :: Boolean
+  , defaultPreloadStaleTime :: Maybe Int
+  }
+
+defaultRouterOptions :: RouterOptions
+defaultRouterOptions =
+  { defaultPreload: PreloadIntent
+  , scrollRestoration: true
+  , defaultPreloadStaleTime: Nothing
+  }
+
+foreign import data CompiledRouterOptions :: Type
+
+defineRouterOptions :: RouterOptions -> CompiledRouterOptions
+defineRouterOptions opts =
+  unsafeCoerce
+    { defaultPreload: preloadStrategyToRaw opts.defaultPreload :: Foreign
+    , scrollRestoration: opts.scrollRestoration
+    , defaultPreloadStaleTime: toNullable opts.defaultPreloadStaleTime
+    }
 
 -- | A phantom-typed handle identifying a route by its literal path, required path
 -- | parameters row, and URL `SearchCodec`.

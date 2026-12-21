@@ -19,6 +19,7 @@ package:
     - nullable: ">=6.0.0 <7.0.0"
     - prelude: ">=6.0.0 <7.0.0"
     - react-basic-hooks: ">=9.1.0 <10.0.0"
+    - refs: ">=6.0.0 <7.0.0"
     - tanstack-router: ">=0.1.0 <0.2.0"
     - transformers: ">=6.0.0 <7.0.0"
     - unsafe-coerce: ">=6.0.0 <7.0.0"

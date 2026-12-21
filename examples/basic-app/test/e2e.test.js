@@ -135,6 +135,11 @@ describe("Wire codec (lossless ADTs + O(1) identity fast path)", () => {
 });
 
 describe("purescript-react-tanstack-start E2E (production build)", () => {
+  it("contains ZERO .js/.ts/.jsx/.tsx files inside examples/basic-app/src (100% PureScript)", () => {
+    const srcFiles = fs.globSync(path.join(appRoot, "src/**/*.{js,ts,jsx,tsx,mjs,cjs}"));
+    expect(srcFiles).toEqual([]);
+  });
+
   it("strips all server-only secrets, Node built-ins, and TanStack.Start.Server from the client bundle", () => {
     const clientAssetsDir = path.join(appRoot, "dist/client/assets");
     const files = fs.readdirSync(clientAssetsDir).filter((f) => f.endsWith(".js"));
