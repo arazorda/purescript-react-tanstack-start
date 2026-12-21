@@ -177,6 +177,10 @@ export function purescriptTanStackStart(options = {}) {
     configureServer(server) {
       server.watcher.add(resolvedPursSrc);
       server.watcher.on("all", (event, file) => {
+        if (file.endsWith(".css") && (event === "add" || event === "unlink")) {
+          syncAll();
+          return;
+        }
         if (!file.endsWith(".purs")) return;
         if (path.resolve(file) === resolvedGenFile) return;
         if (event === "add" || event === "unlink" || event === "change") {

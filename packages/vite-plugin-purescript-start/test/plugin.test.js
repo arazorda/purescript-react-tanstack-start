@@ -113,9 +113,10 @@ describe("convention-based PureScript routes", () => {
       // Without Start.purs, no start.js is emitted
       expect(fs.existsSync(path.join(tmp, ".tanstack-purs/start.js"))).toBe(false);
 
-      // Adding src/Router.purs and src/Start.purs wires both automatically
+      // Adding src/Router.purs, src/Start.purs, and src/styles.css wires all three automatically
       fs.writeFileSync(path.join(srcDir, "Router.purs"), "module Router (routerOptions) where\n");
       fs.writeFileSync(path.join(srcDir, "Start.purs"), "module Start (startOptions) where\n");
+      fs.writeFileSync(path.join(srcDir, "styles.css"), "body { margin: 0; }\n");
       syncPureScriptRoutes({
         pursSrcDir: srcDir,
         pursOutputDir: outDir,
@@ -129,6 +130,10 @@ describe("convention-based PureScript routes", () => {
       expect(customStart).toContain("Start/index.js");
       expect(customStart).toContain("createCsrfMiddleware");
       expect(customStart).toContain("export const startInstance = createStart");
+
+      const styledRootShim = fs.readFileSync(path.join(shimDir, "__root.tsx"), "utf8");
+      expect(styledRootShim).toContain("styles.css?url");
+      expect(styledRootShim).toContain('rel: "stylesheet"');
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }

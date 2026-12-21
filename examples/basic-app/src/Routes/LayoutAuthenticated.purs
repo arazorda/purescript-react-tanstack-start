@@ -24,10 +24,19 @@ route = defineLayoutRoute Routes.layoutAuthenticated
         _ -> Redirect (redirectTo Routes.about {})
   , component: \api -> reactComponent "AuthenticatedLayout" \_ -> React.do
       ctx <- useRouteContext api
-      pure $ R.section_
-        [ R.p_ [ R.text ("Signed in as: " <> ctx.user.name <> " (" <> ctx.user.role <> ")") ]
-        , outlet
-        ]
+      pure $ R.section
+        { className: "page-stack"
+        , children:
+            [ R.div
+                { className: "auth-banner"
+                , children:
+                    [ R.p_ [ R.text ("Signed in as: " <> ctx.user.name <> " (" <> ctx.user.role <> ")") ]
+                    , R.span { className: "badge", children: [ R.text "Pathless Layout Context" ] }
+                    ]
+                }
+            , outlet
+            ]
+        }
   , head: Nothing
   , headers: Nothing
   , pendingComponent: Nothing

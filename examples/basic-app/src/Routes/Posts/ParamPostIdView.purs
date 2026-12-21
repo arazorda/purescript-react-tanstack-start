@@ -12,7 +12,7 @@ import React.Basic.DOM as R
 import React.Basic.Hooks (ReactComponent, reactComponent)
 import React.Basic.Hooks as React
 import Routes.Posts.ParamPostId (api)
-import TanStack.Router (CompiledRouteView, await, defineRouteView, link, useLoaderData, useParams)
+import TanStack.Router (CompiledRouteView, await, defineRouteView, linkWithProps, useLoaderData, useParams)
 
 mkPostPage :: Effect (ReactComponent {})
 mkPostPage = reactComponent "PostPage" \_ -> React.do
@@ -22,18 +22,32 @@ mkPostPage = reactComponent "PostPage" \_ -> React.do
     badgeText = case loaded.badge of
       Left warn -> "Notice: " <> warn
       Right ok -> "Verified: " <> ok
-  pure $ R.article_
-    [ R.h1_ [ R.text loaded.post.title ]
-    , R.p_ [ R.text ("Route param postId: " <> params.postId) ]
-    , R.p_ [ R.text badgeText ]
-    , R.p_ [ R.text loaded.post.body ]
-    , await
-        { promise: loaded.deferredSummary
-        , fallback: R.p_ [ R.text "Loading summary..." ]
-        , children: \summary -> R.p_ [ R.text summary ]
-        }
-    , link Routes.index {} [ R.text "Back to Home" ]
-    ]
+  pure $ R.article
+    { className: "card"
+    , children:
+        [ R.h1_ [ R.text loaded.post.title ]
+        , R.div
+            { className: "badge-row"
+            , children:
+                [ R.p { className: "badge", children: [ R.text ("Route param postId: " <> params.postId) ] }
+                , R.p { className: "badge badge-accent", children: [ R.text badgeText ] }
+                ]
+            }
+        , R.p { className: "prose", children: [ R.text loaded.post.body ] }
+        , await
+            { promise: loaded.deferredSummary
+            , fallback: R.p { className: "callout callout-info", children: [ R.text "Loading summary..." ] }
+            , children: \summary -> R.p { className: "callout callout-info", children: [ R.text summary ] }
+            }
+        , R.div
+            { className: "actions-row"
+            , children:
+                [ linkWithProps Routes.index {} { className: "btn btn-secondary" } [ R.text "Back to Home" ]
+                , linkWithProps Routes.postsPostId { postId: "2" } { className: "btn btn-primary" } [ R.text "Read Post #2" ]
+                ]
+            }
+        ]
+    }
 
 view :: CompiledRouteView
 view = defineRouteView

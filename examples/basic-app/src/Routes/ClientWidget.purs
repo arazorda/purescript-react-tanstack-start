@@ -13,9 +13,16 @@ import TanStack.Router (CompiledRouteSpec, SSRClientOnly(..), defaultStaticLifec
 route :: CompiledRouteSpec
 route = defineClientOnlyRoute (restrictSSR SSRClientOnly Routes.clientWidget)
   { component: \_ -> liftEffect $ reactComponent "ClientWidgetPage" \_ -> pure $
-      R.section_
-        [ R.h1_ [ R.text "Client-Only Selective SSR Route" ]
-        , R.p_ [ R.text "Rendered exclusively on the client via ssr: false." ]
-        ]
+      R.section
+        { className: "card page-stack"
+        , children:
+            [ R.span { className: "badge badge-accent", children: [ R.text "Selective SSR · ssr: false" ] }
+            , R.h1_ [ R.text "Client-Only Selective SSR Route" ]
+            , R.p
+                { className: "prose"
+                , children: [ R.text "Rendered exclusively on the client via ssr: false." ]
+                }
+            ]
+        }
   , lifecycle: defaultStaticLifecycle
   }

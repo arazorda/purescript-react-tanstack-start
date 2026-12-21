@@ -18,7 +18,7 @@ import React.Basic.Events (handler, handler_)
 import React.Basic.Hooks (ReactComponent, reactComponent, useState')
 import React.Basic.Hooks as React
 import Routes.IndexSearch (Search)
-import TanStack.Router (CompiledRouteSpec, LoadedRouteApi, RouteOutcome(..), defaultLifecycle, defineRouteWithSearch, invalidateRouter, useLoaderData, useRouter, useSearch)
+import TanStack.Router (CompiledRouteSpec, LoadedRouteApi, RouteOutcome(..), defaultLifecycle, defineRouteWithSearch, invalidateRouter, linkWithProps, useLoaderData, useRouter, useSearch)
 import TanStack.Start (callServerFn, serverFnToRouteOutcome, useServerFn)
 
 mkIndexPage :: LoadedRouteApi "/" () Search () NotesPayload -> Effect (ReactComponent {})
@@ -47,38 +47,77 @@ mkIndexPage api = reactComponent "IndexPage" \_ -> React.do
             setTitle ""
             setStatus ("Added #" <> show created.id <> ": " <> created.title)
           invalidateRouter router
-  pure $ R.div_
-    [ R.h1_ [ R.text "PureScript + TanStack Start" ]
-    , R.p_
-        [ R.text
-            ( "Middleware tag: " <> payload.tag
-                <> " | Audit: " <> payload.audit
-                <> " | Server PID: " <> show payload.serverPid
-            )
+  pure $ R.div
+    { className: "page-stack"
+    , children:
+        [ R.section
+            { className: "hero"
+            , children:
+                [ R.span { className: "hero-eyebrow", children: [ R.text "100% PureScript · Zero JS/TS in src/" ] }
+                , R.h1_ [ R.text "PureScript + TanStack Start" ]
+                , R.p
+                    { className: "hero-meta"
+                    , children:
+                        [ R.text
+                            ( "Middleware tag: " <> payload.tag
+                                <> " | Audit: " <> payload.audit
+                                <> " | Server PID: " <> show payload.serverPid
+                            )
+                        ]
+                    }
+                ]
+            }
+        , R.p { className: "callout", children: [ R.text ("Featured: " <> featuredText) ] }
+        , R.section
+            { className: "card"
+            , children:
+                [ R.div
+                    { className: "card-header"
+                    , children:
+                        [ R.h2 { className: "card-title", children: [ R.text ("Notes (" <> show (Array.length visibleNotes) <> ")") ] }
+                        , R.button
+                            { type: "button"
+                            , className: "btn btn-secondary"
+                            , onClick: handler_ (launchAff_ (invalidateRouter router))
+                            , children: [ R.text "Refresh" ]
+                            }
+                        ]
+                    }
+                , case search.filter of
+                    Nothing -> mempty
+                    Just q -> R.div
+                      { className: "filter-bar"
+                      , children:
+                          [ R.p_ [ R.text ("Filter active: " <> q) ]
+                          , linkWithProps Routes.index {} { className: "btn btn-secondary" } [ R.text "Clear filter" ]
+                          ]
+                      }
+                , R.ul
+                    { className: "notes-list"
+                    , children: map (\n -> R.li { key: show n.id, children: [ R.text n.title ] }) visibleNotes
+                    }
+                , R.form
+                    { className: "note-form"
+                    , onSubmit
+                    , children:
+                        [ R.input
+                            { type: "text"
+                            , className: "text-input"
+                            , value: title
+                            , placeholder: "New note title..."
+                            , onChange: handler targetValue \mVal ->
+                                case mVal of
+                                  Just v -> setTitle v
+                                  Nothing -> pure unit
+                            }
+                        , R.button { type: "submit", className: "btn btn-primary", children: [ R.text "Add Note" ] }
+                        ]
+                    }
+                , if status == "" then mempty else R.p { className: "status-banner", children: [ R.text status ] }
+                ]
+            }
         ]
-    , R.p_ [ R.text ("Featured: " <> featuredText) ]
-    , case search.filter of
-        Nothing -> mempty
-        Just q -> R.p_ [ R.text ("Filter active: " <> q) ]
-    , R.ul_ $ map (\n -> R.li { key: show n.id, children: [ R.text n.title ] }) visibleNotes
-    , R.form
-        { onSubmit
-        , children:
-            [ R.input
-                { type: "text"
-                , value: title
-                , placeholder: "New note title..."
-                , onChange: handler targetValue \mVal ->
-                    case mVal of
-                      Just v -> setTitle v
-                      Nothing -> pure unit
-                }
-            , R.button { type: "submit", children: [ R.text "Add Note" ] }
-            ]
-        }
-    , if status == "" then mempty else R.p_ [ R.text status ]
-    , R.button { type: "button", onClick: handler_ (launchAff_ (invalidateRouter router)), children: [ R.text "Refresh" ] }
-    ]
+    }
 
 route :: CompiledRouteSpec
 route = defineRouteWithSearch Routes.index

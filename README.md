@@ -35,6 +35,7 @@ Full-stack, compile-time-safe **TanStack Start + TanStack Router** for **PureScr
 | :--- | :--- | :--- |
 | `src/Start.purs` *(optional)* | Global `createStart` options & CSRF-safe middleware | `.tanstack-purs/start.js` |
 | `src/Router.purs` *(optional)* | Router options (`defaultPreload`, `notFoundMode`, etc.) | `.tanstack-purs/router.js` |
+| `src/styles.css` / `src/app.css` *(optional)* | Global CSS auto-imported via Vite `?url` for zero-FOUC SSR | Injected into `__root.tsx` `head().links` |
 | `src/Routes/Root.purs` | Root layout (`__root`) | `.tanstack-purs/routes/__root.tsx` |
 | `src/Routes/Index.purs` + `IndexSearch.purs` | `/` with total `SearchCodec` & precision `loaderDeps` | `index :: RouteHandle "/" () SearchIndex.Search () SSRFull` |
 | `src/Routes/About.purs` | Pure static `/about` (auto lazy code-split) | `about :: RouteHandle "/about" () Unit () SSRFull` |

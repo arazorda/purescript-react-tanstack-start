@@ -208,6 +208,16 @@ describe("purescript-react-tanstack-start E2E (production build)", () => {
     expect(postCode).toContain("Route param postId:");
   });
 
+  it("auto-discovers src/styles.css via Vite ?url and injects a zero-FOUC stylesheet link in SSR <head>", async () => {
+    const clientAssetsDir = path.join(appRoot, "dist/client/assets");
+    const cssFiles = fs.readdirSync(clientAssetsDir).filter((f) => f.endsWith(".css"));
+    expect(cssFiles.some((f) => f.startsWith("styles-"))).toBe(true);
+
+    const res = await serverHandler.fetch(new Request("http://localhost:3000/"));
+    const html = await res.text();
+    expect(html).toMatch(/<link[^>]+rel="stylesheet"[^>]+href="\/assets\/styles-[^"]+\.css"/);
+  });
+
   it("runs global Start.purs requestMiddleware (x-global-start-mw) and SSR renders / with chained middleware + Maybe ADT", async () => {
     const res = await serverHandler.fetch(new Request("http://localhost:3000/"));
     const html = await res.text();
