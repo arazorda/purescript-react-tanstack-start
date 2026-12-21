@@ -1,46 +1,53 @@
 # purescript-react-tanstack-start
 
-Full-stack, compile-time-safe **TanStack Start + TanStack Router** for **PureScript** and **React 19**.
+Full-stack, compile-time-safe **TanStack Start + TanStack Router** for **PureScript** and **React 19** — with **zero JS/TS files in app `src/`**.
 
 ## Safety & Performance Guarantees
 
-- **Zero-copy fast-path `Wire` codec for ADTs & Records (`TanStack.Router.Serializable`):**
-  - Primitives, `Array`, `Nullable`, `Object`, and plain `Record`s use an **O(1) reference-identity fast path** (zero allocation, zero copy).
-  - PureScript ADTs (`Maybe`, `Either`, `Tuple`, including nested `Maybe (Maybe a)` and records containing ADTs) are losslessly encoded across SSR dehydration (`seroval`) and HTTP RPC, reconstructing real PureScript class instances on the client so pattern matching never fails and `seroval` never throws.
-  - Functions, `Effect`s, `Aff`s, `Ref`s, and DOM nodes have no `Wire` instance and fail at compile time.
-- **Strict server/client environment isolation (`ServerM` & `ClientM` + Build Guards):**
-  - Server-only capabilities (`getRequestHeader`, `setResponseHeader`, `setResponseStatus`, cookies, DB stores) run in zero-cost `newtype ServerM a = ServerM (Aff a)` and cannot be invoked in client components.
-  - Client-only functions (`createClientOnlyFn`) run in zero-cost `newtype ClientM a = ClientM (Effect a)` and cannot be invoked inside `ServerM`.
-  - `vite-plugin-purescript-start` rewrites `createServerFn*`, `createMiddleware*`, `createServerOnlyFn`, `createClientOnlyFn`, and `createIsomorphicFn` into canonical `@tanstack/react-start` AST chains before `@tanstack/start-plugin-core` runs, **failing the build loudly** on any non-rewriteable/aliased call or any server-only module (`TanStack.Start.Server`, `@tanstack/react-start/server`, `node:*`) surviving into a client bundle.
-- **Mandatory input validation & total error handling:**
-  - Non-`Unit` `ServerFn` inputs require a library-agnostic `InputValidator input` (`Foreign -> Either String input`) at compile time.
-  - Callers receive `Aff (Either ServerFnError output)` instead of untyped JS rejections.
-- **Convention-based, phantom-typed routing (`src/Routes/**/*.purs`):**
-  - Auto-generates phantom-typed `RouteHandle` values in `src/Generated/Routes.purs` (pairing sibling `*Search.purs` schemas automatically without circular imports) plus thin TanStack Router shims.
-  - Build-time + runtime checks guarantee every route file binds its own `RouteHandle` (impossible to copy-paste the wrong handle).
-  - `defineStaticRoute` passes `StaticRouteApi` (calling `useLoaderData` is a **compile error**); `defineRoute` passes `LoadedRouteApi` (statically locking `useLoaderData` to the loader's `Wire` return type).
-  - Cross-route hooks (`useOptionalParamsFrom`, `useOptionalSearchFrom`) return `Maybe` via `shouldThrow: false` and can never crash if a route isn't mounted.
-  - `SearchParser search = Foreign -> search` is total so untrusted browser query strings never crash a route.
-  - Loaders and `beforeLoad` return exhaustive `RouteOutcome a` (`Ok a | Redirect RedirectTarget | NotFound`).
-  - `PreloadStrategy` and `HttpStatus` ADTs replace error-prone raw strings/integers, and route components take `Effect (ReactComponent {})` so user code never touches `unsafePerformEffect`.
-- **Composable row-typed middleware:** `composeMiddleware` statically checks upstream context requirements via `Union` + `Nub`.
+- **Minification-safe, zero-copy fast-path `Wire` codec (`TanStack.Router.Serializable`):**
+  - Primitives, `Array`, `Nullable`, `Object`, `Deferred`, and plain `Record`s use an **O(1) reference-identity fast path** (zero allocation, zero copy).
+  - PureScript ADTs (`Maybe`, `Either`, `Tuple`, including nested `Maybe (Maybe a)`) are pattern-matched in PureScript (never inspecting `constructor.name`), remaining 100% safe under Vite/Rolldown minification and `purs-backend-es`.
+  - `safeFromWire :: Foreign -> Either String a` provides a total, untrusted-input-safe decoder for `ServerFn` validators; `PlainJson` encodes tag-free standard JSON (`Nothing -> null`) for external REST APIs.
+  - Non-serializable types (functions, `Effect`, `Aff`, `Ref`, DOM nodes) have no `Wire` instance and fail at compile time.
+- **True lazy route code-splitting (`autoCodeSplitting`):**
+  - Pure static routes (`defineStaticRoute` with `defaultStaticLifecycle`) and split routes paired with sibling `*View.purs` (`defineSplitRoute` + `defineRouteView`) move 100% of React UI code into on-demand lazy chunks — zero route UI bytes in the main client entry bundle.
+- **Selective SSR narrowing & hydration safety (`TanStack.Router.Route` & `Components`):**
+  - `restrictSSR` / `restrictLayoutSSR` enforce TanStack Start's top-down SSR inheritance (`SSRFull -> SSRDataOnly -> SSRClientOnly`) at **compile time** via `CanRestrictSSR` (widening a parent's SSR mode is a compile error).
+  - `defineClientOnlyRoute` and `clientOnly` (`<ClientOnly fallback={...}>`) run strictly in `ClientM`, preventing SSR crashes and React hydration mismatches from `window`, `localStorage`, or local timezones.
+- **Strict server/client isolation, import protection, and compile-time env safety:**
+  - Server-only capabilities (`ServerM`) cannot be executed in client components; `ClientM` cannot be executed inside `ServerM`.
+  - `getServerEnv` / `requireServerEnv` are restricted to `ServerM`; `getPublicEnv` requires `Prim.Symbol.Append "VITE_" rest name` so reading non-`VITE_` secrets on the client is a **compile error**.
+  - `vite-plugin-purescript-start` rewrites `createServerFn*`, `createFormServerFn*`, `createMiddleware*`, `createServerOnlyFn`, `createClientOnlyFn`, and `createIsomorphicFn` (including PureScript compiler-hoisted dictionary partials) into canonical `@tanstack/react-start` AST chains before `@tanstack/start-plugin-core` runs, **failing loudly** on any aliased/non-rewriteable reference or any `TanStack.Start.Server`, user `Server.*` / `*.Server`, `@tanstack/react-start/server`, or `node:*` module in a client chunk.
+- **CSRF-safe `Start.purs`, secure cookies, and short-circuiting row-typed middleware:**
+  - Optional `src/Start.purs` auto-generates `.tanstack-purs/start.js` with `CsrfProtection` defaulting to `CsrfServerFunctions` (closing TanStack Start's footgun where adding `src/start.ts` silently disables built-in CSRF protection unless manually re-added).
+  - `setCookie` defaults to `HttpOnly`, `Secure`, `SameSite=Lax`, `Path=/`; `SameSitePolicy` (`SameSiteStrict | SameSiteLax | SameSiteNoneSecure`) makes browser-invalid `SameSite=None` without `Secure` unrepresentable.
+  - `FunctionMiddleware` and `RequestMiddleware` compose context rows statically via `Union` + `Nub` and return exhaustive `MiddlewareOutcome` (`Continue NextResult | ShortCircuitRedirect | ShortCircuitNotFound | ShortCircuitResponse`).
+- **Crash-free `ServerFn`, POST-only `FormData`, precision `loaderDeps`, and streaming SSR:**
+  - Non-`Unit` `ServerFn` inputs require `InputValidator` / `FormValidator`; `createFormServerFn*` is locked to `POST` (`FormData` on `GET` is a compile error).
+  - Redirects and `notFound()` from server functions or middleware are never swallowed into `ServerError` or passed as `undefined` to `fromWire` (`RedirectError` / `NotFoundError` + `serverFnToRouteOutcome` + safe `useServerFn*`).
+  - `defineRouteWithSearch` requires `loaderDeps :: search -> deps` and passes **only** `deps` to `loader` (preventing cache thrashing and undeclared-search-dep bugs).
+  - Pathless layouts (`Layout<Name>.purs` + `Layout<Name>Context.purs`) force `beforeLoad` to return `Record ownCtx` and automatically propagate ancestor context rows & SSR modes into child `RouteHandle`s.
+  - Supports React 19 streaming SSR (`Deferred a` + `await`), dynamic `head` & ISR `headers` with `Maybe loaderData`, `errorComponent` with `reset :: Effect Unit`, `AbortSignal` cancellation, and full REST/webhook `defineApiRoute*` with raw body reading and per-route middleware.
 
 ## Convention-Based Routing (`src/Routes/**/*.purs`)
 
-| PureScript File | Route Path | Generated Handle (`Generated.Routes`) |
+| PureScript File | Route / Purpose | Generated Artifact / Handle |
 | :--- | :--- | :--- |
-| `src/Router.purs` *(optional)* | Router options (`defaultPreload`, `scrollRestoration`) | Auto-wired into `.tanstack-purs/router.js` |
-| `src/Routes/Root.purs` | Root layout (`__root`) | — |
-| `src/Routes/Index.purs` + `IndexSearch.purs` | `/` | `index :: RouteHandle "/" () SearchIndex.Search` |
-| `src/Routes/About.purs` | `/about` | `about :: RouteHandle "/about" () Unit` |
-| `src/Routes/Posts/ParamPostId.purs` | `/posts/$postId` | `postsPostId :: RouteHandle "/posts/$postId" ( postId :: String ) Unit` |
-| `src/Routes/Posts/Splat.purs` | `/posts/$` | `postsSplat :: RouteHandle "/posts/$" ( _splat :: String ) Unit` |
-| `src/Routes/Api/Health.purs` (`apiRoute`) | `/api/health` (API route) | `apiHealth :: RouteHandle "/api/health" () Unit` |
+| `src/Start.purs` *(optional)* | Global `createStart` options & CSRF-safe middleware | `.tanstack-purs/start.js` |
+| `src/Router.purs` *(optional)* | Router options (`defaultPreload`, `notFoundMode`, etc.) | `.tanstack-purs/router.js` |
+| `src/Routes/Root.purs` | Root layout (`__root`) | `.tanstack-purs/routes/__root.tsx` |
+| `src/Routes/Index.purs` + `IndexSearch.purs` | `/` with total `SearchCodec` & precision `loaderDeps` | `index :: RouteHandle "/" () SearchIndex.Search () SSRFull` |
+| `src/Routes/About.purs` | Pure static `/about` (auto lazy code-split) | `about :: RouteHandle "/about" () Unit () SSRFull` |
+| `src/Routes/Posts/ParamPostId.purs` + `ParamPostIdView.purs` | Code-split `/posts/$postId` (`loader` + lazy `*View.purs`) | `postsPostId :: RouteHandle "/posts/$postId" ( postId :: String ) Unit () SSRFull` |
+| `src/Routes/LayoutAuthenticated.purs` + `LayoutAuthenticatedContext.purs` | Pathless layout `_authenticated` providing context row | `layoutAuthenticated :: LayoutHandle "/_authenticated" ...` |
+| `src/Routes/LayoutAuthenticated/Dashboard.purs` | Protected `/dashboard` inheriting ancestor `Context` | `layoutAuthenticatedDashboard :: RouteHandle "/dashboard" () Unit (CtxLayoutAuthenticated.Context ()) SSRFull` |
+| `src/Routes/ClientWidget.purs` | Selective SSR `ssr: false` (`restrictSSR SSRClientOnly`) | `clientWidget :: RouteHandle "/client-widget" () Unit () SSRFull` |
+| `src/Routes/Api/Webhook.purs` (`apiRoute`) | REST / webhook route with `RequestMiddleware` & raw body | `apiWebhook :: RouteHandle "/api/webhook" () Unit () SSRFull` |
 
 ## Quickstart
 
 ```bash
 pnpm install
-pnpm test          # pedantic Spago build + plugin & guard tests + Vite 8 build + E2E SSR/RPC/Wire tests
+pnpm test          # plugin tests + Vite 8 build + pedantic Spago build + 18 E2E SSR/RPC/splitting/security tests
 pnpm run dev:example
 ```

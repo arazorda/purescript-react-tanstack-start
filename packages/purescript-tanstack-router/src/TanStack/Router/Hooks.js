@@ -1,6 +1,7 @@
 import {
   useParams,
   useSearch,
+  useRouteContext,
   useLoaderData,
   useMatch,
   useNavigate,
@@ -26,6 +27,15 @@ export function useSearch_(from) {
 export function useOptionalSearch_(from) {
   const match = useMatch({ from, shouldThrow: false });
   return match ? match.search : null;
+}
+
+export function useRouteContext_(from) {
+  return useRouteContext({ from });
+}
+
+export function useOptionalRouteContext_(from) {
+  const match = useMatch({ from, shouldThrow: false });
+  return match ? match.context : null;
 }
 
 export function useLoaderData_(from) {

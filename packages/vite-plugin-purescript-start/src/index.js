@@ -20,11 +20,16 @@ const FORBIDDEN_CLIENT_MODULE_PATTERNS = [
   /TanStack\.Start\.Server\/(index|foreign)\.js$/,
   /@tanstack\/react-start\/server/,
   /^node:/,
+  // Import protection matching TanStack Start's `.server.ts` rule:
+  // Any user PureScript module under `Server.*` or `*.Server` is strictly server-only.
+  // (PureScript type-only imports from `Server.*` are erased and emit no JS import.)
+  /\/(Server(\.[A-Za-z0-9]+)*|[A-Za-z0-9.]+\.Server)\/(index|foreign)\.js$/,
 ];
 
 /**
- * Verify that no server-only PureScript module, `@tanstack/react-start/server`,
- * or `node:*` built-in survived dead-code elimination into a client bundle chunk.
+ * Verify that no server-only PureScript module (`TanStack.Start.Server`, user `Server.*` /
+ * `*.Server` modules), `@tanstack/react-start/server`, or `node:*` built-in survived
+ * dead-code elimination into a client bundle chunk.
  */
 export function assertNoServerModulesInClientBundle(moduleIds, chunkName = "client") {
   for (const modId of moduleIds) {
@@ -54,6 +59,7 @@ export function purescriptTanStackStart(options = {}) {
     shimRoutesDir,
     generatedPursFile,
     generatedRouterFile,
+    generatedStartFile,
     spagoCwd,
     spagoPackage,
     autoBuild = true,
@@ -65,6 +71,7 @@ export function purescriptTanStackStart(options = {}) {
   let resolvedShimDir;
   let resolvedGenFile;
   let resolvedRouterFile;
+  let resolvedStartFile;
   let resolvedSpagoCwd;
   let building = false;
   let rebuildQueued = false;
@@ -114,6 +121,7 @@ export function purescriptTanStackStart(options = {}) {
       shimRoutesDir: resolvedShimDir,
       generatedPursFile: resolvedGenFile,
       generatedRouterFile: resolvedRouterFile,
+      generatedStartFile: resolvedStartFile,
     });
   };
 
@@ -131,6 +139,9 @@ export function purescriptTanStackStart(options = {}) {
     resolvedRouterFile = generatedRouterFile
       ? path.resolve(rootDir, generatedRouterFile)
       : path.join(path.dirname(resolvedShimDir), "router.js");
+    resolvedStartFile = generatedStartFile
+      ? path.resolve(rootDir, generatedStartFile)
+      : path.join(path.dirname(resolvedShimDir), "start.js");
     resolvedSpagoCwd = spagoCwd ? path.resolve(rootDir, spagoCwd) : rootDir;
   };
 

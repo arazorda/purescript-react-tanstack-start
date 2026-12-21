@@ -1,50 +1,52 @@
-module Routes.Posts.ParamPostId (route) where
+-- | Code-split loaded route (paired with `Routes.Posts.ParamPostIdView`).
+-- | Contains ZERO React UI code so Vite/Rolldown puts 100% of `ParamPostIdView` into
+-- | a lazy `_postId-*.js` chunk. Demonstrates dynamic `head`, ISR `headers`, and
+-- | React 19 streaming SSR via `Deferred`.
+module Routes.Posts.ParamPostId
+  ( PostLoaderData
+  , api
+  , route
+  ) where
 
 import Prelude
 
 import Data.Either (Either(..))
 import Data.Maybe (Maybe(..))
-import Effect (Effect)
+import Effect.Class (liftEffect)
+import Foreign.Object as Object
 import Functions.Notes (getPostById)
 import Generated.Routes as Routes
-import React.Basic.DOM as R
-import React.Basic.Hooks (ReactComponent, reactComponent)
-import React.Basic.Hooks as React
 import Server.SecretStore (Post)
-import TanStack.Router (CompiledRouteSpec, LoadedRouteApi, RouteOutcome(..), defineRoute, link, useLoaderData, useParams)
-import TanStack.Start (callServerFnWith)
+import TanStack.Router (CompiledRouteSpec, Deferred, LoadedRouteApi, RouteOutcome(..), defaultSplitLifecycle, defer, defineSplitRoute, emptyHeadMeta, loadedRouteApi)
+import TanStack.Start (callServerFnWith, serverFnToRouteOutcome)
 
 type PostLoaderData =
   { post :: Post
   , badge :: Either String String
+  , deferredSummary :: Deferred String
   }
 
-mkPostPage :: LoadedRouteApi "/posts/$postId" ( postId :: String ) Unit PostLoaderData -> Effect (ReactComponent {})
-mkPostPage api = reactComponent "PostPage" \_ -> React.do
-  params <- useParams api
-  loaded <- useLoaderData api
-  let
-    badgeText = case loaded.badge of
-      Left warn -> "Notice: " <> warn
-      Right ok -> "Verified: " <> ok
-  pure $ R.article_
-    [ R.h1_ [ R.text loaded.post.title ]
-    , R.p_ [ R.text ("Route param postId: " <> params.postId) ]
-    , R.p_ [ R.text badgeText ]
-    , R.p_ [ R.text loaded.post.body ]
-    , link Routes.index {} [ R.text "Back to Home" ]
-    ]
+api :: LoadedRouteApi "/posts/$postId" ( postId :: String ) Unit () PostLoaderData
+api = loadedRouteApi Routes.postsPostId
 
 route :: CompiledRouteSpec
-route = defineRoute Routes.postsPostId
-  { component: mkPostPage
-  , loader: \{ params } -> do
+route = defineSplitRoute Routes.postsPostId api
+  { loader: \{ params } -> do
       res <- callServerFnWith getPostById { postId: params.postId }
-      pure case res of
-        Right (Just post) -> Ok { post, badge: Right ("post-" <> post.id) }
-        _ -> NotFound
-  , beforeLoad: Nothing
-  , head: Nothing
-  , notFoundComponent: Nothing
-  , errorComponent: Nothing
+      case serverFnToRouteOutcome res of
+        Right (Ok (Just post)) -> do
+          deferredSummary <- liftEffect $ defer $ pure ("Streamed summary for " <> post.id)
+          pure $ Ok { post, badge: Right ("post-" <> post.id), deferredSummary }
+        Right (Redirect target) -> pure (Redirect target)
+        _ -> pure NotFound
+  , lifecycle: defaultSplitLifecycle
+      { head = Just \{ loaderData, params } ->
+          pure $ emptyHeadMeta
+            { title = Just case loaderData of
+                Just d -> d.post.title <> " — Post #" <> params.postId
+                Nothing -> "Post #" <> params.postId
+            }
+      , headers = Just \_ ->
+          Object.singleton "Cache-Control" "public, s-maxage=60, stale-while-revalidate=300"
+      }
   }

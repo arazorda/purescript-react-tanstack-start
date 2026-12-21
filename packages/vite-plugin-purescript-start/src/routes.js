@@ -1,23 +1,31 @@
 import fs from "node:fs";
 import path from "node:path";
 
+function toKebab(str) {
+  return str
+    .replace(/([a-z0-9])([A-Z])/g, "$1-$2")
+    .replace(/([A-Z]+)([A-Z][a-z])/g, "$1-$2")
+    .toLowerCase();
+}
+
 /**
- * Convert a PascalCase PureScript segment name into a kebab-case URL segment.
+ * Convert a PascalCase PureScript segment name into a TanStack Router segment descriptor.
  * Special conventions:
  * - `Root` -> root layout (`__root`)
  * - `Index` -> index route (`index`)
  * - `Param<Name>` -> dynamic parameter (`$<name>`, param `<name> :: String`, e.g. `ParamPostId` -> `$postId`)
+ * - `Layout<Name>` -> pathless layout (`_<kebab-name>`, e.g. `LayoutAuthenticated` -> `_authenticated`)
  * - `Splat` -> catch-all splat (`$`, param `_splat :: String`)
  */
 export function parseRouteSegment(segment) {
   if (segment === "Root") {
-    return { kind: "root", filePart: "__root", urlPart: "", param: null };
+    return { kind: "root", filePart: "__root", idPart: "__root__", urlPart: "", param: null };
   }
   if (segment === "Index") {
-    return { kind: "index", filePart: "index", urlPart: "", param: null };
+    return { kind: "index", filePart: "index", idPart: "", urlPart: "", param: null };
   }
   if (segment === "Splat") {
-    return { kind: "splat", filePart: "$", urlPart: "$", param: "_splat" };
+    return { kind: "splat", filePart: "$", idPart: "$", urlPart: "$", param: "_splat" };
   }
   if (segment.startsWith("Param") && segment.length > 5 && /^[A-Z]/.test(segment[5])) {
     const rest = segment.slice(5);
@@ -25,15 +33,24 @@ export function parseRouteSegment(segment) {
     return {
       kind: "param",
       filePart: `$${paramName}`,
+      idPart: `$${paramName}`,
       urlPart: `$${paramName}`,
       param: paramName,
     };
   }
-  const kebab = segment
-    .replace(/([a-z0-9])([A-Z])/g, "$1-$2")
-    .replace(/([A-Z]+)([A-Z][a-z])/g, "$1-$2")
-    .toLowerCase();
-  return { kind: "static", filePart: kebab, urlPart: kebab, param: null };
+  if (segment.startsWith("Layout") && segment.length > 6 && /^[A-Z]/.test(segment[6])) {
+    const rest = segment.slice(6);
+    const layoutName = `_${toKebab(rest)}`;
+    return {
+      kind: "layout",
+      filePart: layoutName,
+      idPart: layoutName,
+      urlPart: "",
+      param: null,
+    };
+  }
+  const kebab = toKebab(segment);
+  return { kind: "static", filePart: kebab, idPart: kebab, urlPart: kebab, param: null };
 }
 
 function toCamelHandleName(segments) {
@@ -67,20 +84,21 @@ function walkPursFiles(dir, prefix = []) {
 
 /**
  * Validate statically that a non-root PureScript route module binds its own
- * generated `RouteHandle` rather than accidentally copy-pasting another route's handle.
+ * generated `RouteHandle` / `LayoutHandle` rather than accidentally copy-pasting another route's handle.
+ * Supports optional `restrictSSR <Mode>` / `restrictLayoutSSR <Mode>` wrappers.
  */
 export function validateRouteHandleBinding(srcText, route) {
   if (route.isRoot) return;
   const defineRe =
-    /\b(defineRoute|defineRouteWithSearch|defineStaticRoute|defineStaticRouteWithSearch|defineApiRoute)\s+(?:[A-Za-z0-9_]+\.)?([a-z][A-Za-z0-9_']*)/g;
+    /\b(defineRoute|defineRouteWithSearch|defineRouteWithContext|defineStaticRoute|defineStaticRouteWithSearch|defineClientOnlyRoute|defineSplitRoute|defineSplitRouteWithSearch|defineSplitStaticRoute|defineLayoutRoute|defineApiRoute|defineApiRouteWithMiddleware)\s+(?:\(\s*(?:[A-Za-z0-9_.]*\.)?(?:restrictSSR|restrictLayoutSSR)\s+[A-Za-z0-9_.]+\s+(?:[A-Za-z0-9_]+\.)?([a-z][A-Za-z0-9_']*)\s*\)|(?:[A-Za-z0-9_]+\.)?([a-z][A-Za-z0-9_']*))/g;
   let match;
   while ((match = defineRe.exec(srcText)) !== null) {
     const fnName = match[1];
-    const usedHandle = match[2];
+    const usedHandle = match[2] || match[3];
     if (usedHandle !== route.handleName) {
       throw new Error(
         `[vite-plugin-purescript-start] Route handle mismatch in ${route.moduleName} (${route.absPath}): ` +
-          `${fnName} was given handle "${usedHandle}", but this file corresponds to route "${route.routePath}" ` +
+          `${fnName} was given handle "${usedHandle}", but this file corresponds to route "${route.routeId}" ` +
           `and must use handle "${route.handleName}".`
       );
     }
@@ -88,53 +106,129 @@ export function validateRouteHandleBinding(srcText, route) {
 }
 
 /**
+ * Detect whether a single-file static route has no critical-chunk hooks (no loader,
+ * beforeLoad, validateSearch, head, headers, ssr, pendingMs, staleTime, gcTime).
+ * Pure component-only static routes can be imported exclusively inside `RouteComponent`
+ * so TanStack Router's `autoCodeSplitting` moves 100% of the route into a lazy chunk.
+ */
+function isPureComponentOnlyStaticRoute(srcText, route) {
+  if (route.isRoot || route.isApi || route.isLayout || route.searchModule || route.viewModule) {
+    return false;
+  }
+  if (!/\bdefineStaticRoute\b/.test(srcText)) return false;
+  if (/\brestrictSSR\b/.test(srcText)) return false;
+  // If `defaultStaticLifecycle` is used without record update `{ ... }`, it has zero critical hooks
+  const hasDefaultOnly = /lifecycle\s*:\s*defaultStaticLifecycle\s*[\r\n,}]/.test(srcText);
+  return hasDefaultOnly;
+}
+
+/**
  * Scan `<pursSrcDir>/Routes/**\/*.purs` and return route descriptors.
  *
- * Sibling `*Search.purs` files (e.g. `Routes/IndexSearch.purs` exporting `type Search`)
- * are automatically paired with their matching route (`Routes/Index.purs`) so
- * `Generated.Routes` exposes the typed `Search` parameter without circular imports.
+ * Companion module conventions (automatically paired without circular imports):
+ * - `*Search.purs` (exporting `type|newtype|data Search` + `searchCodec`) -> paired URL search codec.
+ * - `*View.purs` (exporting `view :: CompiledRouteView`) -> lazy code-split UI chunk.
+ * - `Layout*Context.purs` (exporting `type Context` and optional `type SSR`) -> pathless layout context & SSR propagation.
  */
 export function scanPureScriptRoutes(pursSrcDir) {
   const routesRoot = path.join(pursSrcDir, "Routes");
   const files = walkPursFiles(routesRoot);
 
-  // Collect sibling `*Search.purs` modules first
   const searchModulesByRouteKey = new Map();
+  const viewModulesByRouteKey = new Map();
+  const contextModulesByLayoutKey = new Map();
   const routeFiles = [];
 
   for (const file of files) {
     const last = file.segments[file.segments.length - 1];
-    if (last.endsWith("Search") && last.length > 6) {
-      const srcText = fs.readFileSync(file.absPath, "utf8");
-      if (/\b(type|newtype|data)\s+Search\b/.test(srcText)) {
-        const baseSeg = last.slice(0, -6);
-        const routeKey = [...file.segments.slice(0, -1), baseSeg].join(".");
-        searchModulesByRouteKey.set(routeKey, `Routes.${file.segments.join(".")}`);
-        continue;
-      }
+    const srcText = fs.readFileSync(file.absPath, "utf8");
+
+    if (last.endsWith("Search") && last.length > 6 && /\b(type|newtype|data)\s+Search\b/.test(srcText)) {
+      const baseSeg = last.slice(0, -6);
+      const routeKey = [...file.segments.slice(0, -1), baseSeg].join(".");
+      searchModulesByRouteKey.set(routeKey, `Routes.${file.segments.join(".")}`);
+      continue;
     }
-    routeFiles.push(file);
+
+    if (last.endsWith("View") && last.length > 4 && /\bview\s*(::|=)/.test(srcText)) {
+      const baseSeg = last.slice(0, -4);
+      const routeKey = [...file.segments.slice(0, -1), baseSeg].join(".");
+      viewModulesByRouteKey.set(routeKey, {
+        moduleName: `Routes.${file.segments.join(".")}`,
+        hasPending: /\bpendingComponent\s*:\s*Just\b/.test(srcText),
+        hasNotFound: /\bnotFoundComponent\s*:\s*Just\b/.test(srcText),
+        hasError: /\berrorComponent\s*:\s*Just\b/.test(srcText),
+      });
+      continue;
+    }
+
+    if (
+      last.startsWith("Layout") &&
+      last.endsWith("Context") &&
+      last.length > 13 &&
+      /\btype\s+Context\b/.test(srcText)
+    ) {
+      const baseSeg = last.slice(0, -7);
+      const layoutKey = [...file.segments.slice(0, -1), baseSeg].join(".");
+      const isOpenRow = /\btype\s+Context\s+[a-z][A-Za-z0-9_]*\s*=/.test(srcText);
+      const hasSsrType = /\btype\s+SSR\b/.test(srcText);
+      contextModulesByLayoutKey.set(layoutKey, {
+        moduleName: `Routes.${file.segments.join(".")}`,
+        isOpenRow,
+        hasSsrType,
+      });
+      continue;
+    }
+
+    routeFiles.push({ ...file, srcText });
   }
 
   const routes = [];
 
   for (const file of routeFiles) {
-    const srcText = fs.readFileSync(file.absPath, "utf8");
+    const srcText = file.srcText;
     const routeKey = file.segments.join(".");
     const moduleName = `Routes.${routeKey}`;
     const isRoot = file.segments.length === 1 && file.segments[0] === "Root";
+    const parsed = file.segments.map(parseRouteSegment);
+    const lastParsed = parsed[parsed.length - 1];
+    const isLayout = !isRoot && lastParsed.kind === "layout";
     const isApi =
       /\bapiRoute\s*(::|=)/.test(srcText) && !/\broute\s*(::|=)/.test(srcText);
 
-    const parsed = file.segments.map(parseRouteSegment);
     const params = parsed.map((p) => p.param).filter(Boolean);
     const fileParts = parsed.map((p) => p.filePart);
+    const idParts = parsed.map((p) => p.idPart).filter(Boolean);
     const urlParts = parsed.map((p) => p.urlPart).filter(Boolean);
 
-    const routePath = isRoot ? "__root__" : "/" + urlParts.join("/");
-    const tanstackRelFile = isRoot
-      ? "__root.tsx"
-      : `${fileParts.join("/")}.tsx`;
+    const isNestedIndex = !isRoot && lastParsed.kind === "index" && idParts.length > 0;
+    const routeId = isRoot
+      ? "__root__"
+      : isNestedIndex
+        ? "/" + idParts.join("/") + "/"
+        : "/" + idParts.join("/");
+    const routePath = isRoot
+      ? "__root__"
+      : isLayout
+        ? routeId
+        : "/" + urlParts.join("/");
+    const tanstackRelFile = isRoot ? "__root.tsx" : `${fileParts.join("/")}.tsx`;
+
+    // Collect ancestor pathless layout context modules (outermost -> innermost)
+    const ancestorContexts = [];
+    for (let i = 0; i < file.segments.length - 1; i++) {
+      if (parsed[i].kind === "layout") {
+        const ancestorKey = file.segments.slice(0, i + 1).join(".");
+        const ctxInfo = contextModulesByLayoutKey.get(ancestorKey);
+        if (ctxInfo) {
+          ancestorContexts.push({ key: ancestorKey, ...ctxInfo });
+        }
+      }
+    }
+
+    const ownContext = isLayout ? contextModulesByLayoutKey.get(routeKey) ?? null : null;
+    const searchModule = searchModulesByRouteKey.get(routeKey) ?? null;
+    const viewModule = viewModulesByRouteKey.get(routeKey) ?? null;
 
     const route = {
       moduleName,
@@ -142,13 +236,20 @@ export function scanPureScriptRoutes(pursSrcDir) {
       segments: file.segments,
       handleName: toCamelHandleName(file.segments),
       isRoot,
+      isLayout,
       isApi,
+      routeId,
       routePath,
       tanstackRelFile,
       params,
-      searchModule: searchModulesByRouteKey.get(routeKey) ?? null,
+      searchModule,
+      viewModule,
+      ancestorContexts,
+      ownContext,
+      pureStaticViewOnly: false,
     };
 
+    route.pureStaticViewOnly = isPureComponentOnlyStaticRoute(srcText, route);
     validateRouteHandleBinding(srcText, route);
     routes.push(route);
   }
@@ -156,14 +257,75 @@ export function scanPureScriptRoutes(pursSrcDir) {
   return routes;
 }
 
+function makeAlias(prefix, key) {
+  return prefix + key.replace(/[^A-Za-z0-9]/g, "");
+}
+
+function buildContextTypeExpr(contexts, aliasMap) {
+  if (!contexts || contexts.length === 0) return "()";
+  if (contexts.length === 1) {
+    const c = contexts[0];
+    const alias = aliasMap.get(c.moduleName);
+    return c.isOpenRow ? `(${alias}.Context ())` : `${alias}.Context`;
+  }
+  // Compose nested open rows outermost -> innermost: `CtxA.Context (CtxB.Context ())`
+  let acc = "()";
+  for (let i = contexts.length - 1; i >= 0; i--) {
+    const c = contexts[i];
+    const alias = aliasMap.get(c.moduleName);
+    if (c.isOpenRow) {
+      acc = `(${alias}.Context ${acc})`;
+    } else if (acc === "()") {
+      acc = `${alias}.Context`;
+    } else {
+      throw new Error(
+        `[vite-plugin-purescript-start] Nested layout context ${c.moduleName} must be an open row synonym \`type Context r = ( ... | r )\` so nested layouts compose cleanly.`
+      );
+    }
+  }
+  return acc;
+}
+
+function buildSsrTypeExpr(contexts, aliasMap) {
+  if (!contexts || contexts.length === 0) return "SSRFull";
+  for (let i = contexts.length - 1; i >= 0; i--) {
+    if (contexts[i].hasSsrType) {
+      return `${aliasMap.get(contexts[i].moduleName)}.SSR`;
+    }
+  }
+  return "SSRFull";
+}
+
 /**
- * Generate PureScript `Generated.Routes` module with phantom-typed `RouteHandle` values.
+ * Generate PureScript `Generated.Routes` module with phantom-typed `RouteHandle`
+ * and `LayoutHandle` values (including inherited layout context rows and SSR modes).
  */
 export function renderGeneratedRoutesPurs(routes) {
   const nonRoot = routes.filter((r) => !r.isRoot);
-  const needsUnit = nonRoot.some((r) => !r.searchModule);
-  const needsSearchHandle = nonRoot.some((r) => r.searchModule);
-  const needsPlainHandle = nonRoot.some((r) => !r.searchModule);
+  const regularRoutes = nonRoot.filter((r) => !r.isLayout);
+  const layoutRoutes = nonRoot.filter((r) => r.isLayout);
+
+  const needsUnit = regularRoutes.some((r) => !r.searchModule);
+  const needsSearchHandle = regularRoutes.some((r) => r.searchModule);
+  const needsPlainHandle = regularRoutes.some((r) => !r.searchModule);
+  const needsLayoutHandle = layoutRoutes.length > 0;
+
+  const ctxAliases = new Map();
+  for (const r of nonRoot) {
+    for (const c of r.ancestorContexts) {
+      if (!ctxAliases.has(c.moduleName)) {
+        ctxAliases.set(c.moduleName, makeAlias("Ctx", c.key));
+      }
+    }
+    if (r.ownContext && !ctxAliases.has(r.ownContext.moduleName)) {
+      ctxAliases.set(r.ownContext.moduleName, makeAlias("Ctx", r.segments.join(".")));
+    }
+  }
+
+  const needsSSRFull = nonRoot.some(
+    (r) => buildSsrTypeExpr(r.ancestorContexts, ctxAliases) === "SSRFull"
+  );
+
   const lines = [
     "-- | AUTO-GENERATED BY vite-plugin-purescript-start — DO NOT EDIT",
     "module Generated.Routes where",
@@ -173,18 +335,28 @@ export function renderGeneratedRoutesPurs(routes) {
   if (needsUnit) {
     lines.push("import Data.Unit (Unit)");
   }
-  const routeImports = ["RouteHandle"];
+
+  const routeImports = [];
+  if (regularRoutes.length > 0) routeImports.push("RouteHandle");
+  if (needsLayoutHandle) routeImports.push("LayoutHandle", "unsafeLayoutHandle");
+  if (needsSSRFull) routeImports.push("SSRFull");
   if (needsPlainHandle) routeImports.push("unsafeRouteHandle");
   if (needsSearchHandle) routeImports.push("unsafeRouteHandleWithSearch");
-  lines.push(`import TanStack.Router.Route (${routeImports.join(", ")})`);
+  if (routeImports.length > 0) {
+    lines.push(`import TanStack.Router.Route (${routeImports.join(", ")})`);
+  }
 
   const searchAlias = (handleName) =>
     `Search${handleName.charAt(0).toUpperCase()}${handleName.slice(1)}`;
 
-  for (const r of nonRoot) {
+  for (const r of regularRoutes) {
     if (r.searchModule) {
       lines.push(`import ${r.searchModule} as ${searchAlias(r.handleName)}`);
     }
+  }
+
+  for (const [modName, alias] of ctxAliases.entries()) {
+    lines.push(`import ${modName} as ${alias}`);
   }
 
   lines.push("");
@@ -194,13 +366,30 @@ export function renderGeneratedRoutesPurs(routes) {
       r.params.length === 0
         ? "()"
         : `( ${r.params.map((p) => `${p} :: String`).join(", ")} )`;
-    if (r.searchModule) {
+    const parentCtxExpr = buildContextTypeExpr(r.ancestorContexts, ctxAliases);
+    const parentSsrExpr = buildSsrTypeExpr(r.ancestorContexts, ctxAliases);
+
+    if (r.isLayout) {
+      const ownCtxExpr = r.ownContext
+        ? buildContextTypeExpr([r.ownContext], ctxAliases)
+        : "()";
+      lines.push(
+        `${r.handleName} :: LayoutHandle "${r.routeId}" ${paramsRow} ${parentCtxExpr} ${ownCtxExpr} ${parentSsrExpr}`
+      );
+      lines.push(`${r.handleName} = unsafeLayoutHandle "${r.routeId}"`);
+    } else if (r.searchModule) {
       const alias = searchAlias(r.handleName);
-      lines.push(`${r.handleName} :: RouteHandle "${r.routePath}" ${paramsRow} ${alias}.Search`);
-      lines.push(`${r.handleName} = unsafeRouteHandleWithSearch "${r.routePath}" ${alias}.searchCodec`);
+      lines.push(
+        `${r.handleName} :: RouteHandle "${r.routePath}" ${paramsRow} ${alias}.Search ${parentCtxExpr} ${parentSsrExpr}`
+      );
+      lines.push(
+        `${r.handleName} = unsafeRouteHandleWithSearch "${r.routeId}" "${r.routePath}" ${alias}.searchCodec`
+      );
     } else {
-      lines.push(`${r.handleName} :: RouteHandle "${r.routePath}" ${paramsRow} Unit`);
-      lines.push(`${r.handleName} = unsafeRouteHandle "${r.routePath}"`);
+      lines.push(
+        `${r.handleName} :: RouteHandle "${r.routePath}" ${paramsRow} Unit ${parentCtxExpr} ${parentSsrExpr}`
+      );
+      lines.push(`${r.handleName} = unsafeRouteHandle "${r.routeId}" "${r.routePath}"`);
     }
     lines.push("");
   }
@@ -215,7 +404,14 @@ function toPosixImport(fromDir, targetFile) {
 }
 
 /**
- * Generate thin TanStack Router shim file pointing at the compiled PureScript ES module.
+ * Generate thin TanStack Router shim file pointing at compiled PureScript ES module(s).
+ *
+ * Code-splitting strategy:
+ * - Paired `*View.purs` routes import `__psView` ONLY inside top-level `RouteComponent`,
+ *   `PendingComponent`, `NotFoundComponent`, `ErrorComponent` so TanStack Router's
+ *   `autoCodeSplitting` moves 100% of UI code into lazy per-route chunks.
+ * - Pure component-only static routes reference `__psRoute` ONLY inside `RouteComponent`,
+ *   achieving automatic lazy splitting even in a single `.purs` file.
  */
 export function renderTanStackRouteShim(route, shimAbsPath, pursOutputDir) {
   const moduleEntry = path.join(pursOutputDir, route.moduleName, "index.js");
@@ -231,17 +427,34 @@ function RouteComponent() {
   return React.createElement(__psRoute.component, null);
 }
 
+function PendingComponent() {
+  return __psRoute.pendingComponent
+    ? React.createElement(__psRoute.pendingComponent, null)
+    : null;
+}
+
 function NotFoundComponent() {
   return __psRoute.notFoundComponent
     ? React.createElement(__psRoute.notFoundComponent, null)
     : null;
 }
 
+function ErrorComponent(props) {
+  return __psRoute.errorComponent
+    ? React.createElement(__psRoute.errorComponent, {
+        error: props.error,
+        reset: () => props.reset(),
+      })
+    : null;
+}
+
 export const Route = createRootRoute({
   component: RouteComponent,
   ...(__psRoute.head ? { head: () => __psRoute.head() } : {}),
+  ...(__psRoute.headers ? { headers: () => __psRoute.headers() } : {}),
+  ...(__psRoute.pendingComponent ? { pendingComponent: PendingComponent } : {}),
   ...(__psRoute.notFoundComponent ? { notFoundComponent: NotFoundComponent } : {}),
-  ...(__psRoute.errorComponent ? { errorComponent: (props) => React.createElement(__psRoute.errorComponent, props) } : {}),
+  ...(__psRoute.errorComponent ? { errorComponent: ErrorComponent } : {}),
 });
 `;
   }
@@ -251,55 +464,103 @@ export const Route = createRootRoute({
 import { createFileRoute } from "@tanstack/react-router";
 import { apiRoute as __psApi } from "${importSpec}";
 
-if (__psApi.routePath !== "${route.routePath}") {
-  throw new Error(
-    "Route handle mismatch in ${route.moduleName}: expected \\"${route.routePath}\\", got \\"" +
-      String(__psApi.routePath) +
-      "\\""
-  );
-}
-
 const __handlers = {};
-if (__psApi.get) {
-  __handlers.GET = (ctx) => __psApi.get({ params: ctx.params ?? {} })();
-}
-if (__psApi.post) {
-  __handlers.POST = (ctx) => __psApi.post({ params: ctx.params ?? {} })();
-}
-if (__psApi.put) {
-  __handlers.PUT = (ctx) => __psApi.put({ params: ctx.params ?? {} })();
-}
-if (__psApi.delete) {
-  __handlers.DELETE = (ctx) => __psApi.delete({ params: ctx.params ?? {} })();
+const __methods = [
+  ["get", "GET"],
+  ["post", "POST"],
+  ["put", "PUT"],
+  ["patch", "PATCH"],
+  ["delete", "DELETE"],
+  ["head", "HEAD"],
+  ["options", "OPTIONS"],
+];
+for (const [psKey, httpMethod] of __methods) {
+  if (__psApi[psKey]) {
+    __handlers[httpMethod] = (ctx) =>
+      __psApi[psKey]({
+        params: ctx.params ?? {},
+        request: ctx.request,
+        context: ctx.context ?? {},
+      })();
+  }
 }
 
-export const Route = createFileRoute("${route.routePath}")({
+export const Route = createFileRoute("${route.routeId}")({
   server: {
+    ...(__psApi.middleware ? { middleware: __psApi.middleware } : {}),
     handlers: __handlers,
   },
 });
 `;
   }
 
-  return `// AUTO-GENERATED BY vite-plugin-purescript-start — DO NOT EDIT
+  // Pure static route with zero critical hooks -> 100% lazy code-split automatically
+  if (route.pureStaticViewOnly) {
+    return `// AUTO-GENERATED BY vite-plugin-purescript-start — DO NOT EDIT
 import * as React from "react";
 import { createFileRoute } from "@tanstack/react-router";
 import { route as __psRoute } from "${importSpec}";
-
-if (__psRoute.routePath !== "${route.routePath}") {
-  throw new Error(
-    "Route handle mismatch in ${route.moduleName}: expected \\"${route.routePath}\\", got \\"" +
-      String(__psRoute.routePath) +
-      "\\""
-  );
-}
 
 function RouteComponent() {
   return React.createElement(__psRoute.component, null);
 }
 
-export const Route = createFileRoute("${route.routePath}")({
+export const Route = createFileRoute("${route.routeId}")({
   component: RouteComponent,
+});
+`;
+  }
+
+  // Split route paired with `*View.purs` -> critical route chunk never imports UI view!
+  if (route.viewModule) {
+    const viewModName =
+      typeof route.viewModule === "string" ? route.viewModule : route.viewModule.moduleName;
+    const hasPending =
+      typeof route.viewModule === "object" ? route.viewModule.hasPending : false;
+    const hasNotFound =
+      typeof route.viewModule === "object" ? route.viewModule.hasNotFound : false;
+    const hasError =
+      typeof route.viewModule === "object" ? route.viewModule.hasError : false;
+    const viewEntry = path.join(pursOutputDir, viewModName, "index.js");
+    const viewImportSpec = toPosixImport(path.dirname(shimAbsPath), viewEntry);
+
+    const extraViewFns = [];
+    const extraRouteFields = [];
+    if (hasPending) {
+      extraViewFns.push(`function PendingComponent() {
+  return React.createElement(__psView.pendingComponent, null);
+}`);
+      extraRouteFields.push(`  pendingComponent: PendingComponent,`);
+    }
+    if (hasNotFound) {
+      extraViewFns.push(`function NotFoundComponent() {
+  return React.createElement(__psView.notFoundComponent, null);
+}`);
+      extraRouteFields.push(`  notFoundComponent: NotFoundComponent,`);
+    }
+    if (hasError) {
+      extraViewFns.push(`function ErrorComponent(props) {
+  return React.createElement(__psView.errorComponent, {
+    error: props.error,
+    reset: () => props.reset(),
+  });
+}`);
+      extraRouteFields.push(`  errorComponent: ErrorComponent,`);
+    }
+
+    return `// AUTO-GENERATED BY vite-plugin-purescript-start — DO NOT EDIT
+import * as React from "react";
+import { createFileRoute } from "@tanstack/react-router";
+import { route as __psRoute } from "${importSpec}";
+import { view as __psView } from "${viewImportSpec}";
+
+function RouteComponent() {
+  return React.createElement(__psView.component, null);
+}
+${extraViewFns.length > 0 ? "\n" + extraViewFns.join("\n\n") + "\n" : ""}
+export const Route = createFileRoute("${route.routeId}")({
+  component: RouteComponent,
+${extraRouteFields.length > 0 ? extraRouteFields.join("\n") + "\n" : ""}  ...(__psRoute.ssr !== null && __psRoute.ssr !== undefined ? { ssr: __psRoute.ssr } : {}),
   ...(__psRoute.validateSearch
     ? { validateSearch: (raw) => __psRoute.validateSearch(raw) }
     : {}),
@@ -309,26 +570,148 @@ export const Route = createFileRoute("${route.routePath}")({
           __psRoute.beforeLoad({
             params: ctx.params ?? {},
             search: ctx.search,
+            context: ctx.context ?? {},
+            location: ctx.location,
+            signal: ctx.abortController ? ctx.abortController.signal : undefined,
+            preload: Boolean(ctx.preload),
           })(),
       }
+    : {}),
+  ...(__psRoute.loaderDeps
+    ? { loaderDeps: ({ search }) => __psRoute.loaderDeps(search) }
     : {}),
   ...(__psRoute.loader
     ? {
-        loaderDeps: ({ search }) => ({ search }),
         loader: (ctx) =>
           __psRoute.loader({
             params: ctx.params ?? {},
-            search: ctx.deps ? ctx.deps.search : undefined,
+            deps: ctx.deps,
+            context: ctx.context ?? {},
+            signal: ctx.abortController ? ctx.abortController.signal : undefined,
+            preload: Boolean(ctx.preload),
           })(),
       }
     : {}),
-  ...(__psRoute.head ? { head: () => __psRoute.head() } : {}),
-  ...(__psRoute.notFoundComponent
-    ? { notFoundComponent: () => React.createElement(__psRoute.notFoundComponent, null) }
+  ...(__psRoute.head
+    ? {
+        head: (ctx) =>
+          __psRoute.head({
+            params: ctx.params ?? {},
+            loaderData: ctx.loaderData === undefined ? null : ctx.loaderData,
+            context: ctx.match && ctx.match.context ? ctx.match.context : {},
+          })(),
+      }
     : {}),
-  ...(__psRoute.errorComponent
-    ? { errorComponent: (props) => React.createElement(__psRoute.errorComponent, props) }
+  ...(__psRoute.headers
+    ? {
+        headers: (ctx) =>
+          __psRoute.headers({
+            params: ctx.params ?? {},
+            loaderData: ctx.loaderData === undefined ? null : ctx.loaderData,
+            context: ctx.match && ctx.match.context ? ctx.match.context : {},
+          }),
+      }
     : {}),
+  ...(__psRoute.pendingMs != null ? { pendingMs: __psRoute.pendingMs } : {}),
+  ...(__psRoute.pendingMinMs != null ? { pendingMinMs: __psRoute.pendingMinMs } : {}),
+  ...(__psRoute.staleTime != null ? { staleTime: __psRoute.staleTime } : {}),
+  ...(__psRoute.gcTime != null ? { gcTime: __psRoute.gcTime } : {}),
+});
+`;
+  }
+
+  // Standard single-file route
+  return `// AUTO-GENERATED BY vite-plugin-purescript-start — DO NOT EDIT
+import * as React from "react";
+import { createFileRoute } from "@tanstack/react-router";
+import { route as __psRoute } from "${importSpec}";
+
+function RouteComponent() {
+  return React.createElement(__psRoute.component, null);
+}
+
+function PendingComponent() {
+  return __psRoute.pendingComponent
+    ? React.createElement(__psRoute.pendingComponent, null)
+    : null;
+}
+
+function NotFoundComponent() {
+  return __psRoute.notFoundComponent
+    ? React.createElement(__psRoute.notFoundComponent, null)
+    : null;
+}
+
+function ErrorComponent(props) {
+  return __psRoute.errorComponent
+    ? React.createElement(__psRoute.errorComponent, {
+        error: props.error,
+        reset: () => props.reset(),
+      })
+    : null;
+}
+
+export const Route = createFileRoute("${route.routeId}")({
+  component: RouteComponent,
+  ...(__psRoute.ssr !== null && __psRoute.ssr !== undefined ? { ssr: __psRoute.ssr } : {}),
+  ...(__psRoute.validateSearch
+    ? { validateSearch: (raw) => __psRoute.validateSearch(raw) }
+    : {}),
+  ...(__psRoute.beforeLoad
+    ? {
+        beforeLoad: (ctx) =>
+          __psRoute.beforeLoad({
+            params: ctx.params ?? {},
+            search: ctx.search,
+            context: ctx.context ?? {},
+            location: ctx.location,
+            signal: ctx.abortController ? ctx.abortController.signal : undefined,
+            preload: Boolean(ctx.preload),
+          })(),
+      }
+    : {}),
+  ...(__psRoute.loaderDeps
+    ? { loaderDeps: ({ search }) => __psRoute.loaderDeps(search) }
+    : {}),
+  ...(__psRoute.loader
+    ? {
+        loader: (ctx) =>
+          __psRoute.loader({
+            params: ctx.params ?? {},
+            deps: ctx.deps,
+            context: ctx.context ?? {},
+            signal: ctx.abortController ? ctx.abortController.signal : undefined,
+            preload: Boolean(ctx.preload),
+          })(),
+      }
+    : {}),
+  ...(__psRoute.head
+    ? {
+        head: (ctx) =>
+          __psRoute.head({
+            params: ctx.params ?? {},
+            loaderData: ctx.loaderData === undefined ? null : ctx.loaderData,
+            context: ctx.match && ctx.match.context ? ctx.match.context : {},
+          })(),
+      }
+    : {}),
+  ...(__psRoute.headers
+    ? {
+        headers: (ctx) =>
+          __psRoute.headers({
+            params: ctx.params ?? {},
+            loaderData: ctx.loaderData === undefined ? null : ctx.loaderData,
+            context: ctx.match && ctx.match.context ? ctx.match.context : {},
+          }),
+      }
+    : {}),
+  ...(__psRoute.pendingComponent ? { pendingComponent: PendingComponent } : {}),
+  ...(__psRoute.pendingMs != null ? { pendingMs: __psRoute.pendingMs } : {}),
+  ...(__psRoute.pendingMinMs != null ? { pendingMinMs: __psRoute.pendingMinMs } : {}),
+  ...(__psRoute.staleTime != null ? { staleTime: __psRoute.staleTime } : {}),
+  ...(__psRoute.gcTime != null ? { gcTime: __psRoute.gcTime } : {}),
+  ...(__psRoute.notFoundComponent ? { notFoundComponent: NotFoundComponent } : {}),
+  ...(__psRoute.errorComponent ? { errorComponent: ErrorComponent } : {}),
 });
 `;
 }
@@ -344,8 +727,7 @@ function writeIfChanged(filePath, content) {
 }
 
 /**
- * Generate `.tanstack-purs/router.js` so apps do not need any hand-written `src/router.ts`.
- * If `<pursSrcDir>/Router.purs` exists, imports `routerOptions` from `output/Router/index.js`.
+ * Generate `.tanstack-purs/router.js` from optional `<pursSrcDir>/Router.purs`.
  */
 export function renderGeneratedRouterJs({
   pursSrcDir,
@@ -366,8 +748,21 @@ export function getRouter() {
     routeTree,
     defaultPreload: __psRouterOpts.defaultPreload,
     scrollRestoration: __psRouterOpts.scrollRestoration,
+    notFoundMode: __psRouterOpts.notFoundMode,
     ...(__psRouterOpts.defaultPreloadStaleTime != null
       ? { defaultPreloadStaleTime: __psRouterOpts.defaultPreloadStaleTime }
+      : {}),
+    ...(__psRouterOpts.defaultStaleTime != null
+      ? { defaultStaleTime: __psRouterOpts.defaultStaleTime }
+      : {}),
+    ...(__psRouterOpts.defaultGcTime != null
+      ? { defaultGcTime: __psRouterOpts.defaultGcTime }
+      : {}),
+    ...(__psRouterOpts.defaultPendingMs != null
+      ? { defaultPendingMs: __psRouterOpts.defaultPendingMs }
+      : {}),
+    ...(__psRouterOpts.defaultPendingMinMs != null
+      ? { defaultPendingMinMs: __psRouterOpts.defaultPendingMinMs }
       : {}),
   });
 }
@@ -389,8 +784,42 @@ export function getRouter() {
 }
 
 /**
- * Generate `Generated/Routes.purs`, `.tanstack-purs/router.js`, and
- * `.tanstack-purs/routes/**\/*.tsx` shims.
+ * Generate `.tanstack-purs/start.js` from optional `<pursSrcDir>/Start.purs`.
+ * Returns `null` when `src/Start.purs` does not exist.
+ */
+export function renderGeneratedStartJs({
+  pursSrcDir,
+  pursOutputDir,
+  generatedStartFile,
+}) {
+  const hasStartPurs = fs.existsSync(path.join(pursSrcDir, "Start.purs"));
+  if (!hasStartPurs) return null;
+  const startEntry = path.join(pursOutputDir, "Start", "index.js");
+  const importSpec = toPosixImport(path.dirname(generatedStartFile), startEntry);
+  return `// AUTO-GENERATED BY vite-plugin-purescript-start — DO NOT EDIT
+import { createStart, createCsrfMiddleware } from "@tanstack/react-start";
+import { startOptions as __psStartOpts } from "${importSpec}";
+
+const __csrfMw =
+  __psStartOpts.csrfProtection === "disabled"
+    ? []
+    : __psStartOpts.csrfProtection === "all"
+      ? [createCsrfMiddleware()]
+      : [createCsrfMiddleware({ filter: (ctx) => ctx.handlerType === "serverFn" })];
+
+const __reqMw = __csrfMw.concat(__psStartOpts.requestMiddleware || []);
+
+export const startInstance = createStart(() => ({
+  defaultSsr: __psStartOpts.defaultSsr,
+  ...(__reqMw.length > 0 ? { requestMiddleware: __reqMw } : {}),
+  ...(__psStartOpts.functionMiddleware ? { functionMiddleware: __psStartOpts.functionMiddleware } : {}),
+}));
+`;
+}
+
+/**
+ * Generate `Generated/Routes.purs`, `.tanstack-purs/router.js`, optional
+ * `.tanstack-purs/start.js`, and `.tanstack-purs/routes/**\/*.tsx` shims.
  */
 export function syncPureScriptRoutes({
   pursSrcDir,
@@ -398,6 +827,7 @@ export function syncPureScriptRoutes({
   shimRoutesDir,
   generatedPursFile = path.join(pursSrcDir, "Generated", "Routes.purs"),
   generatedRouterFile = path.join(path.dirname(shimRoutesDir), "router.js"),
+  generatedStartFile = path.join(path.dirname(shimRoutesDir), "start.js"),
 }) {
   const routes = scanPureScriptRoutes(pursSrcDir);
 
@@ -410,6 +840,17 @@ export function syncPureScriptRoutes({
     generatedRouterFile,
   });
   writeIfChanged(generatedRouterFile, routerContent);
+
+  const startContent = renderGeneratedStartJs({
+    pursSrcDir,
+    pursOutputDir,
+    generatedStartFile,
+  });
+  if (startContent !== null) {
+    writeIfChanged(generatedStartFile, startContent);
+  } else if (fs.existsSync(generatedStartFile)) {
+    fs.unlinkSync(generatedStartFile);
+  }
 
   const expectedShims = new Set();
   for (const r of routes) {

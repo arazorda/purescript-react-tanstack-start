@@ -9,6 +9,8 @@ const SERVER_FN_NAMES = new Set([
   "createValidatedServerFn",
   "createServerFnWithMiddleware",
   "createValidatedServerFnWithMiddleware",
+  "createFormServerFn",
+  "createFormServerFnWithMiddleware",
   "createServerOnlyFn",
   "createClientOnlyFn",
   "createIsomorphicFn",
@@ -19,6 +21,13 @@ const SERVER_RPC_NAMES = new Set([
   "createValidatedServerFn",
   "createServerFnWithMiddleware",
   "createValidatedServerFnWithMiddleware",
+  "createFormServerFn",
+  "createFormServerFnWithMiddleware",
+]);
+
+const FORM_RPC_NAMES = new Set([
+  "createFormServerFn",
+  "createFormServerFnWithMiddleware",
 ]);
 
 const MIDDLEWARE_NAMES = new Set([
@@ -149,9 +158,10 @@ function failTransform(id, node, reason) {
  * `TanStack.Start.Middleware` into canonical `@tanstack/react-start` AST chains
  * BEFORE `@tanstack/start-plugin-core` runs.
  *
- * Fails loudly at build time on any non-rewriteable reference (aliased factory,
- * non-literal spec variable, or non-top-level ServerFn) so server code can never
- * silently leak into client bundles.
+ * Handles PureScript's compiler-generated top-level dictionary partial applications
+ * (e.g. `var createServerFn = TanStack_Start_ServerFn.createServerFn(isHttpMethodGET)`),
+ * while failing loudly on any user aliasing, non-literal spec variable, or unrewritten
+ * primitive reference so server code can never silently leak into client bundles.
  */
 export function transformPureScriptStart(code, id) {
   if (
@@ -201,9 +211,75 @@ export function transformPureScriptStart(code, id) {
 
   if (!serverFnNs && !middlewareNs) return null;
 
+  // Collect exported local identifiers so we never treat an exported alias as a compiler partial
+  const exportedNames = new Set();
+  for (const stmt of ast.program.body) {
+    if (stmt.type === "ExportNamedDeclaration") {
+      if (stmt.declaration?.type === "VariableDeclaration") {
+        for (const d of stmt.declaration.declarations) {
+          if (d.id?.type === "Identifier") exportedNames.add(d.id.name);
+        }
+      }
+      for (const s of stmt.specifiers || []) {
+        if (s.local?.type === "Identifier") exportedNames.add(s.local.name);
+      }
+    }
+  }
+
+  // Pass 0: Recognize PureScript's compiler-generated top-level partial applications
+  // (e.g. `var createServerFn = TanStack_Start_ServerFn.createServerFn(isHttpMethodGET);`
+  //  or chained `var createServerFn1 = createServerFn(wireString);`)
+  const hoistedPartials = new Map();
+  const hoistedDeclNodes = new Set();
+  const handledCalleeNodes = new Set();
+  const handledIdentNodes = new Set();
+
+  for (const stmt of ast.program.body) {
+    if (stmt.type !== "VariableDeclaration" || stmt.declarations.length !== 1) continue;
+    const decl = stmt.declarations[0];
+    if (decl.id?.type !== "Identifier" || !decl.init || decl.init.type !== "CallExpression") {
+      continue;
+    }
+    const localName = decl.id.name;
+    if (exportedNames.has(localName)) continue;
+
+    const { rootCallee, args } = unwrapCurriedCalls(decl.init);
+    if (args.length === 0) continue;
+
+    // Last argument must NOT be an object literal (if it is, this is a full call, not a partial)
+    const lastArg = args[args.length - 1];
+    if (lastArg.type === "ObjectExpression") continue;
+
+    let resolvedFn = null;
+    let boundArgs = null;
+
+    const member = getMemberName(rootCallee);
+    if (member && serverFnNs && member.obj === serverFnNs && SERVER_RPC_NAMES.has(member.prop)) {
+      resolvedFn = member.prop;
+      boundArgs = args;
+    } else if (rootCallee.type === "Identifier" && hoistedPartials.has(rootCallee.name)) {
+      const parentPartial = hoistedPartials.get(rootCallee.name);
+      resolvedFn = parentPartial.fnName;
+      boundArgs = [...parentPartial.boundArgs, ...args];
+      handledIdentNodes.add(rootCallee);
+    }
+
+    if (resolvedFn) {
+      hoistedPartials.set(localName, {
+        fnName: resolvedFn,
+        boundArgs,
+        stmtNode: stmt,
+        declIdNode: decl.id,
+        usedCount: 0,
+      });
+      hoistedDeclNodes.add(stmt);
+      if (member) handledCalleeNodes.add(rootCallee);
+      handledIdentNodes.add(decl.id);
+    }
+  }
+
   const ms = new MagicString(code);
   const neededStartImports = new Set();
-  const handledCalleeNodes = new Set();
   let needsAffBridge = false;
   let transformed = false;
 
@@ -212,27 +288,52 @@ export function transformPureScriptStart(code, id) {
       failTransform(
         id,
         node,
-        `${fnName} must be directly assigned to a top-level value (e.g. \`myFn = ${fnName} GET { ... }\`) so TanStack Start can generate a deterministic RPC endpoint.`
+        `${fnName} must be directly assigned to a top-level value (e.g. \`myFn = ${fnName} ... { ... }\`) so TanStack Start can generate a deterministic RPC endpoint.`
       );
     }
   };
 
   // Pass 1: rewrite valid outermost call expressions
   walkAst(ast.program, (node, ancestors) => {
+    if (hoistedDeclNodes.has(node)) return false;
     if (node.type !== "CallExpression") return true;
     const parent = ancestors[ancestors.length - 1];
     if (parent && parent.type === "CallExpression" && parent.callee === node) {
       return true;
     }
 
-    const { rootCallee, args } = unwrapCurriedCalls(node);
+    const { rootCallee, args: callArgs } = unwrapCurriedCalls(node);
     const member = getMemberName(rootCallee);
-    if (!member) return true;
+
+    let kind = null; // "serverFn" | "middleware"
+    let fnName = null;
+    let args = callArgs;
+
+    if (member && serverFnNs && member.obj === serverFnNs && SERVER_FN_NAMES.has(member.prop)) {
+      kind = "serverFn";
+      fnName = member.prop;
+    } else if (
+      member &&
+      middlewareNs &&
+      member.obj === middlewareNs &&
+      MIDDLEWARE_NAMES.has(member.prop)
+    ) {
+      kind = "middleware";
+      fnName = member.prop;
+    } else if (rootCallee.type === "Identifier" && hoistedPartials.has(rootCallee.name)) {
+      const partial = hoistedPartials.get(rootCallee.name);
+      kind = "serverFn";
+      fnName = partial.fnName;
+      args = [...partial.boundArgs, ...callArgs];
+      partial.usedCount += 1;
+      handledIdentNodes.add(rootCallee);
+    } else {
+      return true;
+    }
 
     const span = getReplacementSpan(node, ancestors);
 
-    if (serverFnNs && member.obj === serverFnNs && SERVER_FN_NAMES.has(member.prop)) {
-      const fnName = member.prop;
+    if (kind === "serverFn") {
       const lastArg = args[args.length - 1];
 
       if (SERVER_RPC_NAMES.has(fnName)) {
@@ -245,6 +346,57 @@ export function transformPureScriptStart(code, id) {
             `${fnName} must receive an inline record literal \`{ handler: ... }\` (not a variable) so server-only code is statically tree-shaken from client bundles.`
           );
         }
+
+        neededStartImports.add("createServerFn");
+        if (member) handledCalleeNodes.add(rootCallee);
+
+        if (FORM_RPC_NAMES.has(fnName)) {
+          if (args.length < 2) {
+            failTransform(
+              id,
+              node,
+              `${fnName} appears partially applied (got ${args.length} args, expected 2). Apply all arguments inline.`
+            );
+          }
+          const wireOutArg = args[args.length - 2];
+          const wireOutSrc = code.slice(wireOutArg.start, wireOutArg.end);
+          const encodeExpr = `(${wireOutSrc}).toWire`;
+
+          if (fnName === "createFormServerFn") {
+            if (!props.handler || !props.formValidator) {
+              failTransform(
+                id,
+                node,
+                `createFormServerFn record must include \`formValidator\` and \`handler\`.`
+              );
+            }
+            ms.overwrite(
+              span.start,
+              span.end,
+              `createServerFn({ method: "POST" }).validator((raw) => ${serverFnNs}.runFormValidatorOrThrow(${props.formValidator})(raw)).handler(async (ctx) => ${serverFnNs}.runServerMToWirePromise(${encodeExpr})((${props.handler})(ctx))())`
+            );
+            transformed = true;
+            return false;
+          }
+
+          if (fnName === "createFormServerFnWithMiddleware") {
+            if (!props.handler || !props.formValidator || !props.middleware) {
+              failTransform(
+                id,
+                node,
+                `createFormServerFnWithMiddleware record must include \`middleware\`, \`formValidator\`, and \`handler\`.`
+              );
+            }
+            ms.overwrite(
+              span.start,
+              span.end,
+              `createServerFn({ method: "POST" }).middleware(${props.middleware}).validator((raw) => ${serverFnNs}.runFormValidatorOrThrow(${props.formValidator})(raw)).handler(async (ctx) => ${serverFnNs}.runServerMToWirePromise(${encodeExpr})((${props.handler})(ctx))())`
+            );
+            transformed = true;
+            return false;
+          }
+        }
+
         const method = detectHttpMethod(args.slice(0, -1), code);
         if (!method) {
           failTransform(id, node, `${fnName} requires a static HTTP method (GET or POST).`);
@@ -265,9 +417,6 @@ export function transformPureScriptStart(code, id) {
         const wireOutSrc = code.slice(wireOutArg.start, wireOutArg.end);
         const encodeExpr = `(${wireOutSrc}).toWire`;
 
-        neededStartImports.add("createServerFn");
-        handledCalleeNodes.add(rootCallee);
-
         if (fnName === "createServerFn") {
           if (!props.handler) {
             failTransform(id, node, `createServerFn record is missing \`handler\`.`);
@@ -283,7 +432,11 @@ export function transformPureScriptStart(code, id) {
 
         if (fnName === "createValidatedServerFn") {
           if (!props.handler || !props.inputValidator) {
-            failTransform(id, node, `createValidatedServerFn record must include \`inputValidator\` and \`handler\`.`);
+            failTransform(
+              id,
+              node,
+              `createValidatedServerFn record must include \`inputValidator\` and \`handler\`.`
+            );
           }
           ms.overwrite(
             span.start,
@@ -296,7 +449,11 @@ export function transformPureScriptStart(code, id) {
 
         if (fnName === "createServerFnWithMiddleware") {
           if (!props.handler || !props.middleware) {
-            failTransform(id, node, `createServerFnWithMiddleware record must include \`middleware\` and \`handler\`.`);
+            failTransform(
+              id,
+              node,
+              `createServerFnWithMiddleware record must include \`middleware\` and \`handler\`.`
+            );
           }
           ms.overwrite(
             span.start,
@@ -327,11 +484,15 @@ export function transformPureScriptStart(code, id) {
 
       if (fnName === "createServerOnlyFn") {
         if (args.length !== 1) {
-          failTransform(id, node, `createServerOnlyFn must be called directly with a single function argument.`);
+          failTransform(
+            id,
+            node,
+            `createServerOnlyFn must be called directly with a single function argument.`
+          );
         }
         const fnSrc = code.slice(lastArg.start, lastArg.end);
         neededStartImports.add("createServerOnlyFn");
-        handledCalleeNodes.add(rootCallee);
+        if (member) handledCalleeNodes.add(rootCallee);
         needsAffBridge = true;
         ms.overwrite(
           span.start,
@@ -344,11 +505,15 @@ export function transformPureScriptStart(code, id) {
 
       if (fnName === "createClientOnlyFn") {
         if (args.length !== 1) {
-          failTransform(id, node, `createClientOnlyFn must be called directly with a single function argument.`);
+          failTransform(
+            id,
+            node,
+            `createClientOnlyFn must be called directly with a single function argument.`
+          );
         }
         const fnSrc = code.slice(lastArg.start, lastArg.end);
         neededStartImports.add("createClientOnlyFn");
-        handledCalleeNodes.add(rootCallee);
+        if (member) handledCalleeNodes.add(rootCallee);
         ms.overwrite(
           span.start,
           span.end,
@@ -368,7 +533,7 @@ export function transformPureScriptStart(code, id) {
           );
         }
         neededStartImports.add("createIsomorphicFn");
-        handledCalleeNodes.add(rootCallee);
+        if (member) handledCalleeNodes.add(rootCallee);
         ms.overwrite(
           span.start,
           span.end,
@@ -379,8 +544,7 @@ export function transformPureScriptStart(code, id) {
       }
     }
 
-    if (middlewareNs && member.obj === middlewareNs && MIDDLEWARE_NAMES.has(member.prop)) {
-      const fnName = member.prop;
+    if (kind === "middleware") {
       const lastArg = args[args.length - 1];
       const props = extractObjectProperties(lastArg, code);
       if (!props || !props.server) {
@@ -392,12 +556,12 @@ export function transformPureScriptStart(code, id) {
       }
       const mwType = fnName === "createRequestMiddleware" ? "request" : "function";
       neededStartImports.add("createMiddleware");
-      handledCalleeNodes.add(rootCallee);
+      if (member) handledCalleeNodes.add(rootCallee);
       needsAffBridge = true;
       ms.overwrite(
         span.start,
         span.end,
-        `createMiddleware({ type: "${mwType}" }).server(async ({ next, context }) => __tss_fromAff((${props.server})({ context: context ?? {}, next: (added) => __tss_toAffE(() => next({ context: added })) }))())`
+        `createMiddleware({ type: "${mwType}" }).server(async ({ next, context }) => ${middlewareNs}.runMiddlewareServer((${props.server})({ context: context ?? {}, next: (added) => __tss_toAffE(() => next({ context: added })) }))())`
       );
       transformed = true;
       return false;
@@ -406,27 +570,59 @@ export function transformPureScriptStart(code, id) {
     return true;
   });
 
-  // Pass 2: Fail loudly if ANY reference to a compiler primitive escaped rewriting
-  // (e.g. aliased `var f = TanStack_Start_ServerFn.createServerFn` or passed as higher-order arg).
-  walkAst(ast.program, (node) => {
-    if (node.type !== "MemberExpression") return true;
-    if (handledCalleeNodes.has(node)) return true;
-    const member = getMemberName(node);
-    if (!member) return true;
-    if (serverFnNs && member.obj === serverFnNs && SERVER_FN_NAMES.has(member.prop)) {
+  // Erase now-dead compiler-generated partial declarations once all uses are rewritten
+  for (const [localName, partial] of hoistedPartials.entries()) {
+    if (partial.usedCount === 0) {
+      failTransform(
+        id,
+        partial.stmtNode,
+        `Unused partial application \`${localName}\` of \`${partial.fnName}\`.`
+      );
+    }
+    ms.overwrite(partial.stmtNode.start, partial.stmtNode.end, "");
+  }
+
+  // Pass 2: Fail loudly if ANY reference to a compiler primitive or hoisted partial escaped rewriting
+  walkAst(ast.program, (node, ancestors) => {
+    if (node.type === "MemberExpression") {
+      if (handledCalleeNodes.has(node)) return true;
+      const member = getMemberName(node);
+      if (!member) return true;
+      if (serverFnNs && member.obj === serverFnNs && SERVER_FN_NAMES.has(member.prop)) {
+        failTransform(
+          id,
+          node,
+          `Unrewritten reference to \`${member.prop}\`. Do not alias, partially apply, or pass \`${member.prop}\` as a value; invoke it directly with an inline record literal.`
+        );
+      }
+      if (middlewareNs && member.obj === middlewareNs && MIDDLEWARE_NAMES.has(member.prop)) {
+        failTransform(
+          id,
+          node,
+          `Unrewritten reference to \`${member.prop}\`. Invoke \`${member.prop}\` directly with an inline \`{ server: ... }\` record literal.`
+        );
+      }
+      return true;
+    }
+
+    if (node.type === "Identifier" && hoistedPartials.has(node.name)) {
+      if (handledIdentNodes.has(node)) return true;
+      const parent = ancestors[ancestors.length - 1];
+      // Ignore property names like `obj.createServerFn` or `{ createServerFn: ... }`
+      if (
+        parent &&
+        ((parent.type === "MemberExpression" && !parent.computed && parent.property === node) ||
+          (parent.type === "ObjectProperty" && !parent.computed && parent.key === node))
+      ) {
+        return true;
+      }
       failTransform(
         id,
         node,
-        `Unrewritten reference to \`${member.prop}\`. Do not alias, partially apply, or pass \`${member.prop}\` as a value; invoke it directly with an inline record literal.`
+        `Unrewritten reference to hoisted partial \`${node.name}\`. Do not alias or pass server function factories as values.`
       );
     }
-    if (middlewareNs && member.obj === middlewareNs && MIDDLEWARE_NAMES.has(member.prop)) {
-      failTransform(
-        id,
-        node,
-        `Unrewritten reference to \`${member.prop}\`. Invoke \`${member.prop}\` directly with an inline \`{ server: ... }\` record literal.`
-      );
-    }
+
     return true;
   });
 
@@ -444,9 +640,7 @@ export function transformPureScriptStart(code, id) {
       /TanStack\.Start\.(ServerFn|Middleware)\/index\.js$/,
       "Control.Promise/index.js"
     );
-    imports.push(
-      `import { fromAff as __tss_fromAff, toAffE as __tss_toAffE } from "${promiseSpec}";`
-    );
+    imports.push(`import { toAffE as __tss_toAffE } from "${promiseSpec}";`);
   }
 
   if (imports.length > 0) {

@@ -6,20 +6,25 @@ module Functions.Notes
   , auditMiddleware
   , getNotes
   , addNote
+  , addNoteForm
   , getPostById
+  , getCurrentSession
+  , setDemoSessionCookie
+  , redirectToAboutFn
+  , readServerEnvDemo
   ) where
 
 import Prelude
 
-import Control.Monad.Except (runExcept)
 import Data.Array as Array
-import Data.Either (Either(..), hush)
+import Data.Either (Either(..))
 import Data.Maybe (Maybe(..))
 import Data.String (trim)
-import Foreign (Foreign, readString)
-import Foreign.Index (readProp)
+import Generated.Routes as Routes
+import Routes.LayoutAuthenticatedContext (SessionUser)
 import Server.SecretStore (Note, Post, appendNote, lookupPost, readNotes, readServerMeta)
-import TanStack.Start (FunctionMiddleware, GET(..), InputValidator, POST(..), ServerFn, composeMiddleware, createFunctionMiddleware, createServerFnWithMiddleware, createValidatedServerFn, setResponseHeader, singleMiddleware)
+import TanStack.Router (redirectTo, safeFromWire)
+import TanStack.Start (FormData, FormValidator, FunctionMiddleware, GET(..), InputValidator, POST(..), ServerFn, composeMiddleware, continue, createFormServerFn, createFunctionMiddleware, createServerFn, createServerFnWithMiddleware, createValidatedServerFn, getCookie, getServerEnv, readFormField, setCookie, setResponseHeader, singleMiddleware, throwServerRedirect)
 
 type NotesPayload =
   { notes :: Array Note
@@ -34,7 +39,7 @@ requestTagMiddleware =
   createFunctionMiddleware
     { server: \{ next } -> do
         setResponseHeader "x-purescript-start" "1"
-        next { requestTag: "ps-mw-ok" }
+        continue (next { requestTag: "ps-mw-ok" })
     }
 
 -- | Downstream middleware statically requiring `requestTag :: String` from upstream middleware.
@@ -42,7 +47,7 @@ auditMiddleware :: FunctionMiddleware ( requestTag :: String ) ( auditId :: Stri
 auditMiddleware =
   createFunctionMiddleware
     { server: \{ context, next } ->
-        next { auditId: "audit:" <> context.requestTag }
+        continue (next { auditId: "audit:" <> context.requestTag })
     }
 
 getNotes :: ServerFn GET Unit NotesPayload
@@ -61,15 +66,12 @@ getNotes =
           }
     }
 
-readStringField :: String -> Foreign -> Maybe String
-readStringField key raw = hush (runExcept (readProp key raw >>= readString))
-
 validateTitle :: InputValidator { title :: String }
-validateTitle raw = case readStringField "title" raw of
-  Nothing -> Left "Expected { title: String }"
-  Just t ->
+validateTitle raw = case safeFromWire raw of
+  Left err -> Left err
+  Right (rec :: { title :: String }) ->
     let
-      trimmed = trim t
+      trimmed = trim rec.title
     in
       if trimmed == "" then Left "Title cannot be empty"
       else Right { title: trimmed }
@@ -81,14 +83,65 @@ addNote =
     , handler: \{ data: input } -> appendNote input.title
     }
 
+validateNoteForm :: FormValidator { title :: String }
+validateNoteForm fd = case readFormField "title" fd of
+  Nothing -> Left "Missing form field: title"
+  Just raw ->
+    let
+      trimmed = trim raw
+    in
+      if trimmed == "" then Left "Title cannot be empty"
+      else Right { title: trimmed }
+
+-- | POST-only `FormData` server function (GET + FormData is a compile error).
+addNoteForm :: ServerFn POST FormData Note
+addNoteForm =
+  createFormServerFn
+    { formValidator: validateNoteForm
+    , handler: \{ data: input } -> appendNote input.title
+    }
+
 validatePostId :: InputValidator { postId :: String }
-validatePostId raw = case readStringField "postId" raw of
-  Nothing -> Left "Expected { postId: String }"
-  Just pid -> Right { postId: pid }
+validatePostId = safeFromWire
 
 getPostById :: ServerFn GET { postId :: String } (Maybe Post)
 getPostById =
   createValidatedServerFn GET
     { inputValidator: validatePostId
     , handler: \{ data: input } -> lookupPost input.postId
+    }
+
+-- | Read authenticated session user from secure HttpOnly cookie (`ps_demo_user`).
+getCurrentSession :: ServerFn GET Unit (Maybe SessionUser)
+getCurrentSession =
+  createServerFn GET
+    { handler: do
+        mUser <- getCookie "ps_demo_user"
+        pure case mUser of
+          Just name | trim name /= "" -> Just { name: trim name, role: "member" }
+          _ -> Nothing
+    }
+
+-- | Set a session cookie using secure defaults (`HttpOnly`, `Secure`, `SameSite=Lax`, `Path=/`).
+setDemoSessionCookie :: ServerFn POST { user :: String } { ok :: Boolean }
+setDemoSessionCookie =
+  createValidatedServerFn POST
+    { inputValidator: safeFromWire
+    , handler: \{ data: input } -> do
+        setCookie "ps_demo_user" (trim input.user)
+        pure { ok: true }
+    }
+
+-- | Demonstrate type-safe TanStack Router redirect thrown directly from inside a `ServerFn`.
+redirectToAboutFn :: ServerFn GET Unit String
+redirectToAboutFn =
+  createServerFn GET
+    { handler: throwServerRedirect (redirectTo Routes.about {})
+    }
+
+-- | Read a server-only environment variable safely inside `ServerM`.
+readServerEnvDemo :: ServerFn GET Unit (Maybe String)
+readServerEnvDemo =
+  createServerFn GET
+    { handler: getServerEnv "PS_DEMO_SERVER_SECRET"
     }

@@ -11,15 +11,22 @@ import { transformPureScriptStart } from "../src/transform.js";
 import { assertNoServerModulesInClientBundle } from "../src/index.js";
 
 describe("convention-based PureScript routes", () => {
-  it("maps PureScript segment conventions to TanStack Router paths and params", () => {
-    expect(parseRouteSegment("Root")).toMatchObject({ kind: "root", filePart: "__root" });
+  it("maps PureScript segment conventions (including Layout<Name>) to TanStack Router paths and IDs", () => {
+    expect(parseRouteSegment("Root")).toMatchObject({ kind: "root", filePart: "__root", idPart: "__root__" });
     expect(parseRouteSegment("Index")).toMatchObject({ kind: "index", filePart: "index", urlPart: "" });
     expect(parseRouteSegment("AboutUs")).toMatchObject({ kind: "static", filePart: "about-us", urlPart: "about-us" });
     expect(parseRouteSegment("ParamPostId")).toMatchObject({ kind: "param", filePart: "$postId", urlPart: "$postId", param: "postId" });
+    expect(parseRouteSegment("LayoutAuthenticated")).toMatchObject({
+      kind: "layout",
+      filePart: "_authenticated",
+      idPart: "_authenticated",
+      urlPart: "",
+      param: null,
+    });
     expect(parseRouteSegment("Splat")).toMatchObject({ kind: "splat", filePart: "$", urlPart: "$", param: "_splat" });
   });
 
-  it("scans Routes/**/*.purs, pairs *Search.purs, and generates typed Generated.Routes.purs + shims", () => {
+  it("scans Routes, pairs *Search/*View/Layout*Context, generates Generated.Routes, shims, router.js, and start.js", () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "purs-ts-routes-"));
     try {
       const srcDir = path.join(tmp, "src");
@@ -28,11 +35,32 @@ describe("convention-based PureScript routes", () => {
 
       fs.mkdirSync(path.join(srcDir, "Routes/Posts"), { recursive: true });
       fs.mkdirSync(path.join(srcDir, "Routes/Api"), { recursive: true });
+      fs.mkdirSync(path.join(srcDir, "Routes/LayoutAuthenticated"), { recursive: true });
 
       fs.writeFileSync(path.join(srcDir, "Routes/Root.purs"), "module Routes.Root where\nroute :: CompiledRouteSpec\n");
       fs.writeFileSync(path.join(srcDir, "Routes/IndexSearch.purs"), "module Routes.IndexSearch where\ntype Search = { q :: String }\n");
       fs.writeFileSync(path.join(srcDir, "Routes/Index.purs"), "module Routes.Index where\nroute = defineRouteWithSearch Routes.index {}\n");
-      fs.writeFileSync(path.join(srcDir, "Routes/Posts/ParamPostId.purs"), "module Routes.Posts.ParamPostId where\nroute = defineRoute Routes.postsPostId {}\n");
+      fs.writeFileSync(
+        path.join(srcDir, "Routes/About.purs"),
+        "module Routes.About where\nroute = defineStaticRoute Routes.about { component: c, lifecycle: defaultStaticLifecycle }\n"
+      );
+      fs.writeFileSync(path.join(srcDir, "Routes/Posts/ParamPostId.purs"), "module Routes.Posts.ParamPostId where\nroute = defineSplitRoute Routes.postsPostId api {}\n");
+      fs.writeFileSync(
+        path.join(srcDir, "Routes/Posts/ParamPostIdView.purs"),
+        "module Routes.Posts.ParamPostIdView where\nview = defineRouteView { component: c, pendingComponent: Nothing, notFoundComponent: Nothing, errorComponent: Nothing }\n"
+      );
+      fs.writeFileSync(
+        path.join(srcDir, "Routes/LayoutAuthenticatedContext.purs"),
+        "module Routes.LayoutAuthenticatedContext where\ntype Context r = ( user :: String | r )\n"
+      );
+      fs.writeFileSync(
+        path.join(srcDir, "Routes/LayoutAuthenticated.purs"),
+        "module Routes.LayoutAuthenticated where\nroute = defineLayoutRoute Routes.layoutAuthenticated {}\n"
+      );
+      fs.writeFileSync(
+        path.join(srcDir, "Routes/LayoutAuthenticated/Dashboard.purs"),
+        "module Routes.LayoutAuthenticated.Dashboard where\nroute = defineStaticRoute Routes.layoutAuthenticatedDashboard {}\n"
+      );
       fs.writeFileSync(path.join(srcDir, "Routes/Api/Health.purs"), "module Routes.Api.Health where\napiRoute = defineApiRoute Routes.apiHealth {}\n");
 
       const { routes } = syncPureScriptRoutes({
@@ -41,35 +69,53 @@ describe("convention-based PureScript routes", () => {
         shimRoutesDir: shimDir,
       });
 
-      expect(routes.map((r) => r.routePath)).toEqual([
-        "/api/health",
-        "/",
-        "/posts/$postId",
-        "__root__",
+      expect(routes.map((r) => `${r.routeId} -> ${r.routePath}`)).toEqual([
+        "/about -> /about",
+        "/api/health -> /api/health",
+        "/ -> /",
+        "/_authenticated -> /_authenticated",
+        "/_authenticated/dashboard -> /dashboard",
+        "/posts/$postId -> /posts/$postId",
+        "__root__ -> __root__",
       ]);
 
       const genPurs = fs.readFileSync(path.join(srcDir, "Generated/Routes.purs"), "utf8");
       expect(genPurs).toContain("import Routes.IndexSearch as SearchIndex");
-      expect(genPurs).toContain('index :: RouteHandle "/" () SearchIndex.Search');
-      expect(genPurs).toContain('postsPostId :: RouteHandle "/posts/$postId" ( postId :: String ) Unit');
-      expect(genPurs).toContain('apiHealth :: RouteHandle "/api/health" () Unit');
+      expect(genPurs).toContain("import Routes.LayoutAuthenticatedContext as CtxLayoutAuthenticated");
+      expect(genPurs).toContain('index :: RouteHandle "/" () SearchIndex.Search () SSRFull');
+      expect(genPurs).toContain('layoutAuthenticated :: LayoutHandle "/_authenticated" () () (CtxLayoutAuthenticated.Context ()) SSRFull');
+      expect(genPurs).toContain('layoutAuthenticatedDashboard :: RouteHandle "/dashboard" () Unit (CtxLayoutAuthenticated.Context ()) SSRFull');
+      expect(genPurs).toContain('unsafeRouteHandle "/_authenticated/dashboard" "/dashboard"');
 
-      const rootShim = fs.readFileSync(path.join(shimDir, "__root.tsx"), "utf8");
-      expect(rootShim).toContain("createRootRoute");
+      // Pure static route shim references __psRoute ONLY inside RouteComponent -> full lazy split
+      const aboutShim = fs.readFileSync(path.join(shimDir, "about.tsx"), "utf8");
+      expect(aboutShim).toContain('createFileRoute("/about")');
+      expect(aboutShim).not.toContain("__psRoute.loader");
+      expect(aboutShim).not.toContain("loaderDeps");
 
+      // Split route with *View.purs imports __psView separately & omits unused NotFoundComponent
       const postShim = fs.readFileSync(path.join(shimDir, "posts/$postId.tsx"), "utf8");
-      expect(postShim).toContain('createFileRoute("/posts/$postId")');
-      expect(postShim).toContain('if (__psRoute.routePath !== "/posts/$postId")');
+      expect(postShim).toContain('Routes.Posts.ParamPostIdView/index.js');
+      expect(postShim).toContain("React.createElement(__psView.component, null)");
+      expect(postShim).not.toContain("notFoundComponent");
+      expect(postShim).toContain("__psRoute.loaderDeps");
 
+      // Pathless layout & child shims use TanStack layout IDs
+      expect(fs.existsSync(path.join(shimDir, "_authenticated.tsx"))).toBe(true);
+      const dashShim = fs.readFileSync(path.join(shimDir, "_authenticated/dashboard.tsx"), "utf8");
+      expect(dashShim).toContain('createFileRoute("/_authenticated/dashboard")');
+
+      // API route shim supports middleware & request access
       const apiShim = fs.readFileSync(path.join(shimDir, "api/health.tsx"), "utf8");
-      expect(apiShim).toContain('if (__psApi.routePath !== "/api/health")');
+      expect(apiShim).toContain("request: ctx.request");
+      expect(apiShim).toContain("__psApi.middleware");
 
-      const defaultRouter = fs.readFileSync(path.join(tmp, ".tanstack-purs/router.js"), "utf8");
-      expect(defaultRouter).toContain("createRouter");
-      expect(defaultRouter).not.toContain("Router/index.js");
+      // Without Start.purs, no start.js is emitted
+      expect(fs.existsSync(path.join(tmp, ".tanstack-purs/start.js"))).toBe(false);
 
-      // Adding src/Router.purs wires routerOptions automatically
+      // Adding src/Router.purs and src/Start.purs wires both automatically
       fs.writeFileSync(path.join(srcDir, "Router.purs"), "module Router (routerOptions) where\n");
+      fs.writeFileSync(path.join(srcDir, "Start.purs"), "module Start (startOptions) where\n");
       syncPureScriptRoutes({
         pursSrcDir: srcDir,
         pursOutputDir: outDir,
@@ -77,13 +123,18 @@ describe("convention-based PureScript routes", () => {
       });
       const customRouter = fs.readFileSync(path.join(tmp, ".tanstack-purs/router.js"), "utf8");
       expect(customRouter).toContain("Router/index.js");
-      expect(customRouter).toContain("__psRouterOpts.defaultPreload");
+      expect(customRouter).toContain("notFoundMode: __psRouterOpts.notFoundMode");
+
+      const customStart = fs.readFileSync(path.join(tmp, ".tanstack-purs/start.js"), "utf8");
+      expect(customStart).toContain("Start/index.js");
+      expect(customStart).toContain("createCsrfMiddleware");
+      expect(customStart).toContain("export const startInstance = createStart");
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
   });
 
-  it("throws a loud build error when a route module binds the wrong RouteHandle", () => {
+  it("throws a loud build error on mismatched RouteHandle (including inside restrictSSR)", () => {
     expect(() =>
       validateRouteHandleBinding(
         "module Routes.About where\nroute = defineStaticRoute Routes.index {}",
@@ -92,10 +143,23 @@ describe("convention-based PureScript routes", () => {
           moduleName: "Routes.About",
           absPath: "/app/src/Routes/About.purs",
           handleName: "about",
-          routePath: "/about",
+          routeId: "/about",
         }
       )
     ).toThrow(/Route handle mismatch in Routes\.About/);
+
+    expect(() =>
+      validateRouteHandleBinding(
+        "module Routes.Widget where\nroute = defineClientOnlyRoute (restrictSSR SSRClientOnly Routes.about) {}",
+        {
+          isRoot: false,
+          moduleName: "Routes.Widget",
+          absPath: "/app/src/Routes/Widget.purs",
+          handleName: "widget",
+          routeId: "/widget",
+        }
+      )
+    ).toThrow(/Route handle mismatch in Routes\.Widget/);
   });
 });
 
@@ -130,12 +194,38 @@ export var createNote = TanStack_Start_ServerFn.createValidatedServerFn(TanStack
     );
   });
 
-  it("rewrites createFunctionMiddleware and createServerFnWithMiddleware", () => {
+  it("rewrites POST-only createFormServerFn and createFormServerFnWithMiddleware", () => {
+    const input = `
+import * as TanStack_Start_ServerFn from "../TanStack.Start.ServerFn/index.js";
+export var uploadForm = TanStack_Start_ServerFn.createFormServerFn(wireOut)({
+  formValidator: parseForm,
+  handler: saveForm
+});
+export var authForm = TanStack_Start_ServerFn.createFormServerFnWithMiddleware(wireOut)({
+  middleware: authChain,
+  formValidator: parseForm,
+  handler: saveAuthForm
+});
+`;
+    const res = transformPureScriptStart(input, "/app/output/App.Fns/index.js");
+    expect(res).not.toBeNull();
+    expect(res.code).toContain(
+      'createServerFn({ method: "POST" }).validator((raw) => TanStack_Start_ServerFn.runFormValidatorOrThrow(parseForm)(raw)).handler(async (ctx) => TanStack_Start_ServerFn.runServerMToWirePromise((wireOut).toWire)((saveForm)(ctx))())'
+    );
+    expect(res.code).toContain(
+      'createServerFn({ method: "POST" }).middleware(authChain).validator((raw) => TanStack_Start_ServerFn.runFormValidatorOrThrow(parseForm)(raw)).handler(async (ctx) => TanStack_Start_ServerFn.runServerMToWirePromise((wireOut).toWire)((saveAuthForm)(ctx))())'
+    );
+  });
+
+  it("rewrites createFunctionMiddleware and createRequestMiddleware using runMiddlewareServer", () => {
     const input = `
 import * as TanStack_Start_Middleware from "../TanStack.Start.Middleware/index.js";
 import * as TanStack_Start_ServerFn from "../TanStack.Start.ServerFn/index.js";
 export var authMw = TanStack_Start_Middleware.createFunctionMiddleware({
   server: authImpl
+});
+export var reqMw = TanStack_Start_Middleware.createRequestMiddleware({
+  server: reqImpl
 });
 export var secretFn = TanStack_Start_ServerFn.createServerFnWithMiddleware(TanStack_Start_ServerFn.isHttpMethodGET)(wireOut)(TanStack_Start_ServerFn.GET.value)({
   middleware: authChain,
@@ -145,9 +235,31 @@ export var secretFn = TanStack_Start_ServerFn.createServerFnWithMiddleware(TanSt
     const res = transformPureScriptStart(input, "/app/output/App.Fns/index.js");
     expect(res).not.toBeNull();
     expect(res.code).toContain('import { createMiddleware, createServerFn } from "@tanstack/react-start";');
-    expect(res.code).toContain('createMiddleware({ type: "function" }).server(');
-    expect(res.code).toContain("context: context ?? {}");
+    expect(res.code).toContain('createMiddleware({ type: "function" }).server(async ({ next, context }) => TanStack_Start_Middleware.runMiddlewareServer(');
+    expect(res.code).toContain('createMiddleware({ type: "request" }).server(async ({ next, context }) => TanStack_Start_Middleware.runMiddlewareServer(');
     expect(res.code).toContain('createServerFn({ method: "GET" }).middleware(authChain).handler(');
+  });
+
+  it("rewrites PureScript compiler-hoisted dictionary partial applications across multiple ServerFns", () => {
+    const input = `
+import * as TanStack_Start_ServerFn from "../TanStack.Start.ServerFn/index.js";
+var createServerFn = TanStack_Start_ServerFn.createServerFn(TanStack_Start_ServerFn.isHttpMethodGET);
+export var fnA = createServerFn(wireString)(TanStack_Start_ServerFn.GET.value)({
+  handler: handlerA
+});
+export var fnB = createServerFn(wireInt)(TanStack_Start_ServerFn.GET.value)({
+  handler: handlerB
+});
+`;
+    const res = transformPureScriptStart(input, "/app/output/App.Multi/index.js");
+    expect(res).not.toBeNull();
+    expect(res.code).not.toContain("var createServerFn =");
+    expect(res.code).toContain(
+      'createServerFn({ method: "GET" }).handler(async () => TanStack_Start_ServerFn.runServerMToWirePromise((wireString).toWire)(handlerA)())'
+    );
+    expect(res.code).toContain(
+      'createServerFn({ method: "GET" }).handler(async () => TanStack_Start_ServerFn.runServerMToWirePromise((wireInt).toWire)(handlerB)())'
+    );
   });
 
   it("rewrites createIsomorphicFn, createServerOnlyFn, and createClientOnlyFn", () => {
@@ -200,10 +312,24 @@ export function make() {
     );
   });
 
-  it("rejects server-only modules in client bundle chunks", () => {
+  it("rejects TanStack.Start.Server, user Server.* / *.Server modules, and node:* in client chunks", () => {
     expect(() =>
       assertNoServerModulesInClientBundle(
         ["/app/output/Routes.Index/index.js", "/app/output/TanStack.Start.Server/index.js"],
+        "index.js"
+      )
+    ).toThrow(/Server-only module leaked into client bundle/);
+
+    expect(() =>
+      assertNoServerModulesInClientBundle(
+        ["/app/output/Server.SecretStore/index.js"],
+        "index.js"
+      )
+    ).toThrow(/Server-only module leaked into client bundle/);
+
+    expect(() =>
+      assertNoServerModulesInClientBundle(
+        ["/app/output/App.Db.Server/index.js"],
         "index.js"
       )
     ).toThrow(/Server-only module leaked into client bundle/);

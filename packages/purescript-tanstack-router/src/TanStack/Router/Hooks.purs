@@ -1,10 +1,10 @@
 -- | Type-safe, crash-free React hooks for TanStack Router.
 -- |
--- | - `useParams` & `useSearch` are bound to a route's own `StaticRouteApi` or `LoadedRouteApi`.
--- | - `useLoaderData` ONLY accepts `LoadedRouteApi` (compile error on static routes!) and
--- |   automatically decodes `Wire` ADTs (`Maybe`, `Either`, `Tuple`).
--- | - Cross-route lookups (`useOptionalParamsFrom`, `useOptionalSearchFrom`) return `Maybe`
--- |   via `shouldThrow: false` and can never crash if the target route is not mounted.
+-- | - `useParams`, `useSearch`, and `useRouteContext` bind to a route's own `StaticRouteApi`
+-- |   or `LoadedRouteApi` using its exact TanStack route ID (pathless-layout safe).
+-- | - `useLoaderData` ONLY accepts `LoadedRouteApi` (compile error on static routes) and
+-- |   automatically decodes `Wire` ADTs (`Maybe`, `Either`, `Tuple`, `Deferred`).
+-- | - Cross-route lookups (`useOptional*From`) return `Maybe` via `shouldThrow: false`.
 module TanStack.Router.Hooks
   ( UseParams
   , useParams
@@ -14,6 +14,10 @@ module TanStack.Router.Hooks
   , useSearch
   , UseOptionalSearch
   , useOptionalSearchFrom
+  , UseRouteContext
+  , useRouteContext
+  , UseOptionalRouteContext
+  , useOptionalRouteContextFrom
   , UseLoaderData
   , useLoaderData
   , Navigate
@@ -21,7 +25,7 @@ module TanStack.Router.Hooks
   , useNavigate
   , navigateTo
   , navigateToWithSearch
-  , Location
+  , module LocationReexport
   , UseLocation
   , useLocation
   , UseCanGoBack
@@ -44,18 +48,19 @@ import Effect.Aff (Aff)
 import Effect.Uncurried (EffectFn1, EffectFn2, runEffectFn1, runEffectFn2)
 import Foreign (Foreign)
 import React.Basic.Hooks (Hook, unsafeHook)
-import TanStack.Router.Route (class HasRouteApi, LoadedRouteApi, RouteHandle, decodeLoaderWire, routeApiParseSearch, routeApiPath, routeParseSearch, routePath, routeSerializeSearch)
+import TanStack.Router.Route (class HasRouteApi, LoadedRouteApi, Location, RouteHandle, decodeLoaderWire, routeApiId, routeApiParseSearch, routeId, routeParseSearch, routePath, routeSerializeSearch)
+import TanStack.Router.Route (Location) as LocationReexport
 import TanStack.Router.Serializable (WireValue)
 
 foreign import data UseParams :: Type -> Type
 
 -- | Read the exact typed path parameters bound to this route's API handle.
 useParams
-  :: forall api path params search
-   . HasRouteApi api path params search
+  :: forall api path params search ctx
+   . HasRouteApi api path params search ctx
   => api
   -> Hook UseParams (Record params)
-useParams api = unsafeHook (runEffectFn1 useParams_ (routeApiPath api))
+useParams api = unsafeHook (runEffectFn1 useParams_ (routeApiId api))
 
 foreign import useParams_ :: forall params. EffectFn1 String (Record params)
 
@@ -63,11 +68,11 @@ foreign import data UseOptionalParams :: Type -> Type
 
 -- | Safely read path parameters from another route handle (returns `Nothing` if not matched).
 useOptionalParamsFrom
-  :: forall path params search
-   . RouteHandle path params search
+  :: forall path params search ctx ssr
+   . RouteHandle path params search ctx ssr
   -> Hook UseOptionalParams (Maybe (Record params))
 useOptionalParamsFrom handle =
-  unsafeHook (toMaybe <$> runEffectFn1 useOptionalParams_ (routePath handle))
+  unsafeHook (toMaybe <$> runEffectFn1 useOptionalParams_ (routeId handle))
 
 foreign import useOptionalParams_ :: forall params. EffectFn1 String (Nullable (Record params))
 
@@ -75,11 +80,11 @@ foreign import data UseSearch :: Type -> Type
 
 -- | Read the exact parsed search parameters bound to this route's API handle.
 useSearch
-  :: forall api path params search
-   . HasRouteApi api path params search
+  :: forall api path params search ctx
+   . HasRouteApi api path params search ctx
   => api
   -> Hook UseSearch search
-useSearch api = unsafeHook (routeApiParseSearch api <$> runEffectFn1 useSearch_ (routeApiPath api))
+useSearch api = unsafeHook (routeApiParseSearch api <$> runEffectFn1 useSearch_ (routeApiId api))
 
 foreign import useSearch_ :: EffectFn1 String Foreign
 
@@ -87,23 +92,48 @@ foreign import data UseOptionalSearch :: Type -> Type
 
 -- | Safely read parsed search parameters from another route handle (`Nothing` if not matched).
 useOptionalSearchFrom
-  :: forall path params search
-   . RouteHandle path params search
+  :: forall path params search ctx ssr
+   . RouteHandle path params search ctx ssr
   -> Hook UseOptionalSearch (Maybe search)
 useOptionalSearchFrom handle =
-  unsafeHook (map (routeParseSearch handle) <<< toMaybe <$> runEffectFn1 useOptionalSearch_ (routePath handle))
+  unsafeHook (map (routeParseSearch handle) <<< toMaybe <$> runEffectFn1 useOptionalSearch_ (routeId handle))
 
 foreign import useOptionalSearch_ :: EffectFn1 String (Nullable Foreign)
+
+foreign import data UseRouteContext :: Type -> Type
+
+-- | Read the statically guaranteed route context (inherited from parent pathless layouts
+-- | and this route's `beforeLoad`). Accessing fields not provided by a layout is a compile error.
+useRouteContext
+  :: forall api path params search ctx
+   . HasRouteApi api path params search ctx
+  => api
+  -> Hook UseRouteContext (Record ctx)
+useRouteContext api = unsafeHook (runEffectFn1 useRouteContext_ (routeApiId api))
+
+foreign import useRouteContext_ :: forall ctx. EffectFn1 String (Record ctx)
+
+foreign import data UseOptionalRouteContext :: Type -> Type
+
+-- | Safely read route context from another route handle (`Nothing` if not matched).
+useOptionalRouteContextFrom
+  :: forall path params search ctx ssr
+   . RouteHandle path params search ctx ssr
+  -> Hook UseOptionalRouteContext (Maybe (Record ctx))
+useOptionalRouteContextFrom handle =
+  unsafeHook (toMaybe <$> runEffectFn1 useOptionalRouteContext_ (routeId handle))
+
+foreign import useOptionalRouteContext_ :: forall ctx. EffectFn1 String (Nullable (Record ctx))
 
 foreign import data UseLoaderData :: Type -> Type
 
 -- | Read the loader data statically bound to a `LoadedRouteApi`.
 -- | Calling this on a `defineStaticRoute`'s `StaticRouteApi` is a compile-time error.
 useLoaderData
-  :: forall path params search loaderData
-   . LoadedRouteApi path params search loaderData
+  :: forall path params search ctx loaderData
+   . LoadedRouteApi path params search ctx loaderData
   -> Hook UseLoaderData loaderData
-useLoaderData api = unsafeHook (decodeLoaderWire api <$> runEffectFn1 useLoaderData_ (routeApiPath api))
+useLoaderData api = unsafeHook (decodeLoaderWire api <$> runEffectFn1 useLoaderData_ (routeApiId api))
 
 foreign import useLoaderData_ :: EffectFn1 String WireValue
 
@@ -117,9 +147,9 @@ foreign import useNavigate_ :: Effect Navigate
 
 -- | Programmatically navigate to a known route with its exact required params.
 navigateTo
-  :: forall path params search
+  :: forall path params search ctx ssr
    . Navigate
-  -> RouteHandle path params search
+  -> RouteHandle path params search ctx ssr
   -> Record params
   -> Aff Unit
 navigateTo nav handle params =
@@ -127,9 +157,9 @@ navigateTo nav handle params =
 
 -- | Programmatically navigate to a known route with both params and encoded URL search state.
 navigateToWithSearch
-  :: forall path params search
+  :: forall path params search ctx ssr
    . Navigate
-  -> RouteHandle path params search
+  -> RouteHandle path params search ctx ssr
   -> Record params
   -> search
   -> Aff Unit
@@ -137,13 +167,6 @@ navigateToWithSearch nav handle params search =
   toAffE $ runEffectFn2 navigate_ nav { to: routePath handle, params, search: routeSerializeSearch handle search }
 
 foreign import navigate_ :: forall opts. EffectFn2 Navigate (Record opts) (Promise Unit)
-
-type Location =
-  { href :: String
-  , pathname :: String
-  , searchStr :: String
-  , hash :: String
-  }
 
 foreign import data UseLocation :: Type -> Type
 

@@ -18,14 +18,15 @@ import React.Basic.Events (handler, handler_)
 import React.Basic.Hooks (ReactComponent, reactComponent, useState')
 import React.Basic.Hooks as React
 import Routes.IndexSearch (Search)
-import TanStack.Router (CompiledRouteSpec, LoadedRouteApi, RouteOutcome(..), defineRouteWithSearch, invalidateRouter, useLoaderData, useRouter, useSearch)
-import TanStack.Start (callServerFn, callServerFnWith)
+import TanStack.Router (CompiledRouteSpec, LoadedRouteApi, RouteOutcome(..), defaultLifecycle, defineRouteWithSearch, invalidateRouter, useLoaderData, useRouter, useSearch)
+import TanStack.Start (callServerFn, serverFnToRouteOutcome, useServerFn)
 
-mkIndexPage :: LoadedRouteApi "/" () Search NotesPayload -> Effect (ReactComponent {})
+mkIndexPage :: LoadedRouteApi "/" () Search () NotesPayload -> Effect (ReactComponent {})
 mkIndexPage api = reactComponent "IndexPage" \_ -> React.do
   payload <- useLoaderData api
   search <- useSearch api
   router <- useRouter
+  submitNote <- useServerFn addNote
   title /\ setTitle <- useState' ""
   status /\ setStatus <- useState' ""
   let
@@ -38,7 +39,7 @@ mkIndexPage api = reactComponent "IndexPage" \_ -> React.do
       Just n -> n.title
 
     onSubmit = handler preventDefault \_ -> launchAff_ do
-      res <- callServerFnWith addNote { title }
+      res <- submitNote { title }
       case res of
         Left err -> liftEffect $ setStatus ("Error: " <> show err)
         Right created -> do
@@ -82,13 +83,13 @@ mkIndexPage api = reactComponent "IndexPage" \_ -> React.do
 route :: CompiledRouteSpec
 route = defineRouteWithSearch Routes.index
   { component: mkIndexPage
+  -- Precision `loaderDeps`: notes are filtered client-side & during render,
+  -- so changing `?filter=` never invalidates or re-runs `getNotes`!
+  , loaderDeps: const unit
   , loader: \_ -> do
       res <- callServerFn getNotes
-      pure case res of
-        Right payload -> Ok payload
+      pure case serverFnToRouteOutcome res of
+        Right outcome -> outcome
         Left _ -> NotFound
-  , beforeLoad: Nothing
-  , head: Nothing
-  , notFoundComponent: Nothing
-  , errorComponent: Nothing
+  , lifecycle: defaultLifecycle
   }
