@@ -1,4 +1,4 @@
-# purescript-tanstack-start
+# purescript-react-tanstack-start
 
 Full-stack, compile-time-safe **TanStack Start + TanStack Router** for **PureScript** and **React 19**.
 

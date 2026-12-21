@@ -1,5 +1,5 @@
 {
-  "name": "@purescript-tanstack-start/basic-app",
+  "name": "@purescript-react-tanstack-start/basic-app",
   "version": "0.1.0",
   "private": true,
   "type": "module",

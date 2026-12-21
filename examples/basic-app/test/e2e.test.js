@@ -134,7 +134,7 @@ describe("Wire codec (lossless ADTs + O(1) identity fast path)", () => {
   });
 });
 
-describe("purescript-tanstack-start E2E (production build)", () => {
+describe("purescript-react-tanstack-start E2E (production build)", () => {
   it("strips all server-only secrets, Node built-ins, and TanStack.Start.Server from the client bundle", () => {
     const clientAssetsDir = path.join(appRoot, "dist/client/assets");
     const files = fs.readdirSync(clientAssetsDir).filter((f) => f.endsWith(".js"));
@@ -207,7 +207,7 @@ describe("purescript-tanstack-start E2E (production build)", () => {
     expect(res.status).toBe(200);
     expect(res.headers.get("content-type")).toContain("application/json");
     const body = await res.json();
-    expect(body).toEqual({ ok: true, framework: "purescript-tanstack-start" });
+    expect(body).toEqual({ ok: true, framework: "purescript-react-tanstack-start" });
   });
 
   it("executes real client-to-server HTTP POST RPC for addNote (CSRF guard, validation error, persistence)", async () => {

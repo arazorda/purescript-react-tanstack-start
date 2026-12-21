@@ -5,7 +5,7 @@ package:
     license: MIT
     location:
       githubOwner: arazorda
-      githubRepo: purescript-tanstack-start
+      githubRepo: purescript-react-tanstack-start
   dependencies:
     - aff: ">=7.0.0 <8.0.0"
     - aff-promise: ">=4.0.0 <5.0.0"

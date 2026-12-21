@@ -10,7 +10,7 @@ apiRoute :: CompiledApiRouteSpec
 apiRoute = defineApiRoute Routes.apiHealth
   { get: Just \_ -> pure $ jsonResponse StatusOK
       { ok: true
-      , framework: "purescript-tanstack-start"
+      , framework: "purescript-react-tanstack-start"
       }
   , post: Nothing
   , put: Nothing
