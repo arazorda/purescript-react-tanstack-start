@@ -1,0 +1,142 @@
+import path from "node:path";
+import { spawnSync, spawn } from "node:child_process";
+import { scanPureScriptRoutes, syncPureScriptRoutes } from "./routes.js";
+import { transformPureScriptStart } from "./transform.js";
+
+export { scanPureScriptRoutes, syncPureScriptRoutes, transformPureScriptStart };
+
+const builtKeys = new Set();
+
+/**
+ * Vite plugin bridging PureScript ES module output (`output/` or `output-es/`)
+ * with TanStack Start (`@tanstack/react-start/plugin/vite`).
+ *
+ * Place `purescriptTanStackStart(...)` BEFORE `tanstackStart(...)` in `vite.config.ts`.
+ */
+export function purescriptTanStackStart(options = {}) {
+  const {
+    pursSrcDir = "src",
+    pursOutputDir = "output",
+    shimRoutesDir = ".tanstack-purs/routes",
+    generatedPursFile,
+    spagoCwd,
+    spagoPackage,
+    autoBuild = true,
+  } = options;
+
+  let rootDir = process.cwd();
+  let resolvedPursSrc;
+  let resolvedPursOutput;
+  let resolvedShimDir;
+  let resolvedGenFile;
+  let resolvedSpagoCwd;
+  let building = false;
+  let rebuildQueued = false;
+
+  const runSyncBuild = () => {
+    if (!autoBuild) return;
+    const args = ["build"];
+    if (spagoPackage) args.push("-p", spagoPackage);
+    const res = spawnSync("spago", args, {
+      cwd: resolvedSpagoCwd,
+      stdio: "inherit",
+    });
+    if (res.status !== 0) {
+      throw new Error(`spago build failed with exit code ${res.status}`);
+    }
+  };
+
+  const runAsyncRebuild = (server) => {
+    if (!autoBuild) return;
+    if (building) {
+      rebuildQueued = true;
+      return;
+    }
+    building = true;
+    const args = ["build"];
+    if (spagoPackage) args.push("-p", spagoPackage);
+    const child = spawn("spago", args, {
+      cwd: resolvedSpagoCwd,
+      stdio: "inherit",
+    });
+    child.on("close", (code) => {
+      building = false;
+      if (code === 0) {
+        server.ws.send({ type: "full-reload" });
+      }
+      if (rebuildQueued) {
+        rebuildQueued = false;
+        runAsyncRebuild(server);
+      }
+    });
+  };
+
+  const syncAll = () => {
+    syncPureScriptRoutes({
+      pursSrcDir: resolvedPursSrc,
+      pursOutputDir: resolvedPursOutput,
+      shimRoutesDir: resolvedShimDir,
+      generatedPursFile: resolvedGenFile,
+    });
+  };
+
+  const resolvePaths = (root) => {
+    rootDir = root;
+    resolvedPursSrc = path.resolve(rootDir, pursSrcDir);
+    resolvedPursOutput = path.resolve(rootDir, pursOutputDir);
+    resolvedShimDir = path.resolve(rootDir, shimRoutesDir);
+    resolvedGenFile = generatedPursFile
+      ? path.resolve(rootDir, generatedPursFile)
+      : path.join(resolvedPursSrc, "Generated", "Routes.purs");
+    resolvedSpagoCwd = spagoCwd ? path.resolve(rootDir, spagoCwd) : rootDir;
+  };
+
+  let initialized = false;
+
+  const runInitialBuildOnce = () => {
+    const key = `${resolvedSpagoCwd}::${spagoPackage ?? ""}`;
+    if (builtKeys.has(key)) return;
+    builtKeys.add(key);
+    runSyncBuild();
+  };
+
+  return {
+    name: "vite-plugin-purescript-start",
+    enforce: "pre",
+
+    config(userConfig) {
+      resolvePaths(userConfig.root ? path.resolve(userConfig.root) : process.cwd());
+      // Run early so .tanstack-purs/routes and Generated.Routes.purs exist before tanstackStart() scans
+      syncAll();
+      runInitialBuildOnce();
+      initialized = true;
+    },
+
+    configResolved(config) {
+      if (!initialized) {
+        resolvePaths(config.root);
+        syncAll();
+        runInitialBuildOnce();
+        initialized = true;
+      }
+    },
+
+    configureServer(server) {
+      server.watcher.add(resolvedPursSrc);
+      server.watcher.on("all", (event, file) => {
+        if (!file.endsWith(".purs")) return;
+        if (path.resolve(file) === resolvedGenFile) return;
+        if (event === "add" || event === "unlink" || event === "change") {
+          syncAll();
+          runAsyncRebuild(server);
+        }
+      });
+    },
+
+    transform(code, id) {
+      const cleanId = id.split("?")[0];
+      if (!cleanId.endsWith(".js")) return null;
+      return transformPureScriptStart(code, cleanId);
+    },
+  };
+}

@@ -1,0 +1,13 @@
+import * as React from "react";
+import {
+  Outlet,
+  HeadContent,
+  Scripts,
+  Link,
+} from "@tanstack/react-router";
+
+export const outlet = React.createElement(Outlet, null);
+export const headContent = React.createElement(HeadContent, null);
+export const scripts = React.createElement(Scripts, null);
+
+export const linkComponent = Link;

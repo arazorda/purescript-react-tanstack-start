@@ -1,0 +1,17 @@
+node_modules/
+/output/
+/output-es/
+/.spago/
+/.tanstack/
+/.tanstack-purs/
+/dist/
+/.nitro/
+/.vinxi/
+/.spec-results
+/generated-docs/
+**/dist/
+**/.tanstack/
+**/.tanstack-purs/
+**/routeTree.gen.ts
+**/src/Generated/Routes.purs
+.DS_Store

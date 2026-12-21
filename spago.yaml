@@ -1,0 +1,5 @@
+workspace:
+  extraPackages:
+    react-basic-dom:
+      git: https://github.com/arazorda/purescript-react-basic-dom.git
+      ref: e2a4801

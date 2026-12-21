@@ -1,0 +1,32 @@
+{
+  "name": "purescript-tanstack-start-monorepo",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build:purs": "spago build --pedantic-packages",
+    "build:es": "purs-backend-es build",
+    "test:plugin": "pnpm --filter vite-plugin-purescript-start test",
+    "dev:example": "pnpm --filter @purescript-tanstack-start/basic-app dev",
+    "build:example": "pnpm --filter @purescript-tanstack-start/basic-app build",
+    "test:example": "pnpm --filter @purescript-tanstack-start/basic-app test",
+    "test": "pnpm run build:purs && pnpm run test:plugin && pnpm run build:example && pnpm run test:example"
+  },
+  "devDependencies": {
+    "@tanstack/react-router": "^1.171.0",
+    "@tanstack/react-start": "^1.170.1",
+    "@vitejs/plugin-react": "^6.3.1",
+    "purescript": "^0.15.17",
+    "purs-backend-es": "^1.4.3",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "spago": "^1.0.6",
+    "vite": "^8.4.5",
+    "vitest": "^4.0.0"
+  },
+  "pnpm": {
+    "onlyBuiltDependencies": [
+      "purescript",
+      "spago"
+    ]
+  }
+}

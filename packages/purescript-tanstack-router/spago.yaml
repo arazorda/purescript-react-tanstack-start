@@ -1,0 +1,24 @@
+package:
+  name: tanstack-router
+  publish:
+    version: 0.1.0
+    license: MIT
+    location:
+      githubOwner: arazorda
+      githubRepo: purescript-tanstack-start
+  dependencies:
+    - aff: ">=7.0.0 <8.0.0"
+    - aff-promise: ">=4.0.0 <5.0.0"
+    - effect: ">=4.0.0 <5.0.0"
+    - either: ">=6.1.0 <7.0.0"
+    - exceptions: ">=6.0.0 <7.0.0"
+    - foreign: ">=7.0.0 <8.0.0"
+    - foreign-object: ">=4.0.0 <5.0.0"
+    - maybe: ">=6.0.0 <7.0.0"
+    - nullable: ">=6.0.0 <7.0.0"
+    - prelude: ">=6.0.0 <7.0.0"
+    - react-basic: ">=17.0.0 <18.0.0"
+    - react-basic-dom: ">=8.0.0 <9.0.0"
+    - react-basic-hooks: ">=9.1.0 <10.0.0"
+    - record: ">=4.0.0 <5.0.0"
+    - unsafe-coerce: ">=6.0.0 <7.0.0"
