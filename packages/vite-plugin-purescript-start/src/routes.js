@@ -82,6 +82,33 @@ function walkPursFiles(dir, prefix = []) {
   return results.sort((a, b) => a.segments.join(".").localeCompare(b.segments.join(".")));
 }
 
+// Keep tokens in comments and string literals out of convention detection.
+// Preserve newlines for top-level bindings and handle nested block comments.
+function routeSource(source) {
+  const token = /--[^\n]*|\{-|"""[\s\S]*?"""|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\\n])'/g;
+  let result = "";
+  let start = 0;
+  for (let match; (match = token.exec(source)); ) {
+    result += source.slice(start, match.index);
+    if (match[0] === "{-") {
+      const block = /\{-|-\}/g;
+      block.lastIndex = token.lastIndex;
+      let depth = 1;
+      while (depth) {
+        const delimiter = block.exec(source);
+        if (!delimiter) throw new Error("Unterminated PureScript comment");
+        depth += delimiter[0] === "{-" ? 1 : -1;
+      }
+      token.lastIndex = block.lastIndex;
+      result += source.slice(match.index, token.lastIndex).replace(/[^\n]/g, " ");
+    } else {
+      result += match[0].startsWith("--") ? " " : "0";
+    }
+    start = token.lastIndex;
+  }
+  return result + source.slice(start);
+}
+
 /**
  * Validate statically that a non-root PureScript route module binds its own
  * generated `RouteHandle` / `LayoutHandle` rather than accidentally copy-pasting another route's handle.
@@ -90,11 +117,20 @@ function walkPursFiles(dir, prefix = []) {
 export function validateRouteHandleBinding(srcText, route) {
   if (route.isRoot) return;
   const defineRe =
-    /\b(defineRoute|defineRouteWithSearch|defineRouteWithContext|defineStaticRoute|defineStaticRouteWithSearch|defineClientOnlyRoute|defineSplitRoute|defineSplitRouteWithSearch|defineSplitStaticRoute|defineLayoutRoute|defineApiRoute|defineApiRouteWithMiddleware)\s+(?:\(\s*(?:[A-Za-z0-9_.]*\.)?(?:restrictSSR|restrictLayoutSSR)\s+[A-Za-z0-9_.]+\s+(?:[A-Za-z0-9_]+\.)?([a-z][A-Za-z0-9_']*)\s*\)|(?:[A-Za-z0-9_]+\.)?([a-z][A-Za-z0-9_']*))/g;
+    /\b(defineRoute|defineRouteWithSearch|defineRouteWithContext|defineStaticRoute|defineStaticRouteWithSearch|defineClientOnlyRoute|defineSplitRoute|defineSplitRouteWithSearch|defineSplitStaticRoute|defineLayoutRoute|defineApiRoute|defineApiRouteWithMiddleware)\s+(?:\(\s*(?:[A-Za-z0-9_.]*\.)?(?:restrictSSR|restrictLayoutSSR)\s+([A-Za-z0-9_.]+)\s+(?:[A-Za-z0-9_]+\.)*([a-z][A-Za-z0-9_']*)\s*\)|(?:[A-Za-z0-9_]+\.)*([a-z][A-Za-z0-9_']*))/g;
+  let mode;
+  let matches = 0;
   let match;
   while ((match = defineRe.exec(srcText)) !== null) {
+    matches++;
     const fnName = match[1];
-    const usedHandle = match[2] || match[3];
+    const usedHandle = match[3] || match[4];
+    if (match[2]) {
+      mode = match[2].split(".").at(-1);
+      if (!["SSRFull", "SSRDataOnly", "SSRClientOnly"].includes(mode)) {
+        throw new Error(`Use a literal SSR mode in ${route.moduleName}`);
+      }
+    }
     if (usedHandle !== route.handleName) {
       throw new Error(
         `[vite-plugin-purescript-start] Route handle mismatch in ${route.moduleName} (${route.absPath}): ` +
@@ -103,6 +139,8 @@ export function validateRouteHandleBinding(srcText, route) {
       );
     }
   }
+  if (matches !== 1) return null;
+  return mode ?? "inherit";
 }
 
 /**
@@ -115,11 +153,29 @@ function isPureComponentOnlyStaticRoute(srcText, route) {
   if (route.isRoot || route.isApi || route.isLayout || route.searchModule || route.viewModule) {
     return false;
   }
-  if (!/\bdefineStaticRoute\b/.test(srcText)) return false;
-  if (/\brestrictSSR\b/.test(srcText)) return false;
-  // If `defaultStaticLifecycle` is used without record update `{ ... }`, it has zero critical hooks
-  const hasDefaultOnly = /lifecycle\s*:\s*defaultStaticLifecycle\s*[\r\n,}]/.test(srcText);
-  return hasDefaultOnly;
+  // Only optimize an unambiguous, direct record literal. A newline can be
+  // followed by a record update, so it never terminates a field on its own.
+  const binding = /^route\s*=\s*(?:\w+\.)?defineStaticRoute\s+(?:\w+\.)?\w+\s*\{/m.exec(srcText);
+  if (!binding || /\brestrictSSR\b/.test(srcText)) return false;
+  const body = srcText.slice(binding.index + binding[0].length);
+  let depth = 0;
+  let start = 0;
+  const fields = [];
+  for (let i = 0; i < body.length; i++) {
+    const ch = body[i];
+    if (depth === 0 && (ch === "," || ch === "}")) {
+      fields.push(body.slice(start, i).trim());
+      if (ch === "}") {
+        return fields.length === 2 &&
+          fields.some((f) => /^component\s*:/.test(f)) &&
+          fields.some((f) => /^lifecycle\s*:\s*defaultStaticLifecycle$/.test(f)) &&
+          /^(?:[ \t\r]*$|[ \t\r]*\n(?:\s*$|[^\s]))/.test(body.slice(i + 1));
+      }
+      start = i + 1;
+    } else if ("{[(".includes(ch)) depth++;
+    else if ("}])".includes(ch)) depth--;
+  }
+  return false;
 }
 
 /**
@@ -141,7 +197,7 @@ export function scanPureScriptRoutes(pursSrcDir) {
 
   for (const file of files) {
     const last = file.segments[file.segments.length - 1];
-    const srcText = fs.readFileSync(file.absPath, "utf8");
+    const srcText = routeSource(fs.readFileSync(file.absPath, "utf8"));
 
     if (last.endsWith("Search") && last.length > 6 && /\b(type|newtype|data)\s+Search\b/.test(srcText)) {
       const baseSeg = last.slice(0, -6);
@@ -250,7 +306,7 @@ export function scanPureScriptRoutes(pursSrcDir) {
     };
 
     route.pureStaticViewOnly = isPureComponentOnlyStaticRoute(srcText, route);
-    validateRouteHandleBinding(srcText, route);
+    route.ssrMode = validateRouteHandleBinding(srcText, route);
     routes.push(route);
   }
 
@@ -286,14 +342,26 @@ function buildContextTypeExpr(contexts, aliasMap) {
   return acc;
 }
 
-function buildSsrTypeExpr(contexts, aliasMap) {
-  if (!contexts || contexts.length === 0) return "SSRFull";
-  for (let i = contexts.length - 1; i >= 0; i--) {
-    if (contexts[i].hasSsrType) {
-      return `${aliasMap.get(contexts[i].moduleName)}.SSR`;
+// Walk actual route ancestors, including ordinary parents and pathless
+// layouts without context modules. A child's restriction is checked against
+// the nearest inherited mode by CanRestrictSSR in the generated handle.
+function parentSsr(route, byModule, aliases) {
+  let contextMode;
+  for (let n = route.segments.length - 1; n > 0; n--) {
+    const parent = byModule.get("Routes." + route.segments.slice(0, n).join("."));
+    if (!parent) continue;
+    if (parent.ssrMode === null) {
+      throw new Error(
+        `Cannot infer SSR for ${parent.moduleName}. Bind its generated handle directly, with an optional inline restrictSSR or restrictLayoutSSR.`
+      );
+    }
+    if (parent.ssrMode && parent.ssrMode !== "inherit") return parent.ssrMode;
+    // A companion type cannot undo an actual restriction on an outer route.
+    if (parent.ownContext?.hasSsrType) {
+      contextMode ??= aliases.get(parent.ownContext.moduleName) + ".SSR";
     }
   }
-  return "SSRFull";
+  return contextMode ?? "SSRFull";
 }
 
 /**
@@ -322,9 +390,9 @@ export function renderGeneratedRoutesPurs(routes) {
     }
   }
 
-  const needsSSRFull = nonRoot.some(
-    (r) => buildSsrTypeExpr(r.ancestorContexts, ctxAliases) === "SSRFull"
-  );
+  const byModule = new Map(nonRoot.map((r) => [r.moduleName, r]));
+  const inheritedModes = new Map(nonRoot.map((r) => [r, parentSsr(r, byModule, ctxAliases)]));
+  const modes = new Set(inheritedModes.values());
 
   const lines = [
     "-- | AUTO-GENERATED BY vite-plugin-purescript-start — DO NOT EDIT",
@@ -339,7 +407,7 @@ export function renderGeneratedRoutesPurs(routes) {
   const routeImports = [];
   if (regularRoutes.length > 0) routeImports.push("RouteHandle");
   if (needsLayoutHandle) routeImports.push("LayoutHandle", "unsafeLayoutHandle");
-  if (needsSSRFull) routeImports.push("SSRFull");
+  for (const mode of modes) if (!mode.includes(".")) routeImports.push(mode);
   if (needsPlainHandle) routeImports.push("unsafeRouteHandle");
   if (needsSearchHandle) routeImports.push("unsafeRouteHandleWithSearch");
   if (routeImports.length > 0) {
@@ -367,7 +435,7 @@ export function renderGeneratedRoutesPurs(routes) {
         ? "()"
         : `( ${r.params.map((p) => `${p} :: String`).join(", ")} )`;
     const parentCtxExpr = buildContextTypeExpr(r.ancestorContexts, ctxAliases);
-    const parentSsrExpr = buildSsrTypeExpr(r.ancestorContexts, ctxAliases);
+    const parentSsrExpr = inheritedModes.get(r);
 
     if (r.isLayout) {
       const ownCtxExpr = r.ownContext
@@ -419,6 +487,64 @@ export function discoverStyleFiles(pursSrcDir) {
   }
   return found;
 }
+
+const routeHooks = `  ...(__psRoute.ssr !== null && __psRoute.ssr !== undefined ? { ssr: __psRoute.ssr } : {}),
+  ...(__psRoute.validateSearch
+    ? { validateSearch: (raw) => __psRoute.validateSearch(raw) }
+    : {}),
+  ...(__psRoute.beforeLoad
+    ? {
+        beforeLoad: (ctx) =>
+          __psRoute.beforeLoad({
+            params: ctx.params ?? {},
+            search: ctx.search,
+            context: ctx.context ?? {},
+            location: ctx.location,
+            signal: ctx.abortController ? ctx.abortController.signal : undefined,
+            preload: Boolean(ctx.preload),
+          })(),
+      }
+    : {}),
+  ...(__psRoute.loaderDeps
+    ? { loaderDeps: ({ search }) => __psRoute.loaderDeps(search) }
+    : {}),
+  ...(__psRoute.loader
+    ? {
+        loader: (ctx) =>
+          __psRoute.loader({
+            params: ctx.params ?? {},
+            deps: ctx.deps,
+            context: ctx.context ?? {},
+            signal: ctx.abortController ? ctx.abortController.signal : undefined,
+            preload: Boolean(ctx.preload),
+          })(),
+      }
+    : {}),
+  ...(__psRoute.head
+    ? {
+        head: (ctx) =>
+          __psRoute.head({
+            params: ctx.params ?? {},
+            loaderData: ctx.loaderData === undefined ? null : ctx.loaderData,
+            context: ctx.match && ctx.match.context ? ctx.match.context : {},
+          })(),
+      }
+    : {}),
+  ...(__psRoute.headers
+    ? {
+        headers: (ctx) =>
+          __psRoute.headers({
+            params: ctx.params ?? {},
+            loaderData: ctx.loaderData === undefined ? null : ctx.loaderData,
+            context: ctx.match && ctx.match.context ? ctx.match.context : {},
+          }),
+      }
+    : {}),`;
+
+const routeTiming = `  ...(__psRoute.pendingMs != null ? { pendingMs: __psRoute.pendingMs } : {}),
+  ...(__psRoute.pendingMinMs != null ? { pendingMinMs: __psRoute.pendingMinMs } : {}),
+  ...(__psRoute.staleTime != null ? { staleTime: __psRoute.staleTime } : {}),
+  ...(__psRoute.gcTime != null ? { gcTime: __psRoute.gcTime } : {}),`;
 
 /**
  * Generate thin TanStack Router shim file pointing at compiled PureScript ES module(s).
@@ -597,62 +723,8 @@ function RouteComponent() {
 ${extraViewFns.length > 0 ? "\n" + extraViewFns.join("\n\n") + "\n" : ""}
 export const Route = createFileRoute("${route.routeId}")({
   component: RouteComponent,
-${extraRouteFields.length > 0 ? extraRouteFields.join("\n") + "\n" : ""}  ...(__psRoute.ssr !== null && __psRoute.ssr !== undefined ? { ssr: __psRoute.ssr } : {}),
-  ...(__psRoute.validateSearch
-    ? { validateSearch: (raw) => __psRoute.validateSearch(raw) }
-    : {}),
-  ...(__psRoute.beforeLoad
-    ? {
-        beforeLoad: (ctx) =>
-          __psRoute.beforeLoad({
-            params: ctx.params ?? {},
-            search: ctx.search,
-            context: ctx.context ?? {},
-            location: ctx.location,
-            signal: ctx.abortController ? ctx.abortController.signal : undefined,
-            preload: Boolean(ctx.preload),
-          })(),
-      }
-    : {}),
-  ...(__psRoute.loaderDeps
-    ? { loaderDeps: ({ search }) => __psRoute.loaderDeps(search) }
-    : {}),
-  ...(__psRoute.loader
-    ? {
-        loader: (ctx) =>
-          __psRoute.loader({
-            params: ctx.params ?? {},
-            deps: ctx.deps,
-            context: ctx.context ?? {},
-            signal: ctx.abortController ? ctx.abortController.signal : undefined,
-            preload: Boolean(ctx.preload),
-          })(),
-      }
-    : {}),
-  ...(__psRoute.head
-    ? {
-        head: (ctx) =>
-          __psRoute.head({
-            params: ctx.params ?? {},
-            loaderData: ctx.loaderData === undefined ? null : ctx.loaderData,
-            context: ctx.match && ctx.match.context ? ctx.match.context : {},
-          })(),
-      }
-    : {}),
-  ...(__psRoute.headers
-    ? {
-        headers: (ctx) =>
-          __psRoute.headers({
-            params: ctx.params ?? {},
-            loaderData: ctx.loaderData === undefined ? null : ctx.loaderData,
-            context: ctx.match && ctx.match.context ? ctx.match.context : {},
-          }),
-      }
-    : {}),
-  ...(__psRoute.pendingMs != null ? { pendingMs: __psRoute.pendingMs } : {}),
-  ...(__psRoute.pendingMinMs != null ? { pendingMinMs: __psRoute.pendingMinMs } : {}),
-  ...(__psRoute.staleTime != null ? { staleTime: __psRoute.staleTime } : {}),
-  ...(__psRoute.gcTime != null ? { gcTime: __psRoute.gcTime } : {}),
+${extraRouteFields.length > 0 ? extraRouteFields.join("\n") + "\n" : ""}${routeHooks}
+${routeTiming}
 });
 `;
   }
@@ -690,72 +762,29 @@ function ErrorComponent(props) {
 
 export const Route = createFileRoute("${route.routeId}")({
   component: RouteComponent,
-  ...(__psRoute.ssr !== null && __psRoute.ssr !== undefined ? { ssr: __psRoute.ssr } : {}),
-  ...(__psRoute.validateSearch
-    ? { validateSearch: (raw) => __psRoute.validateSearch(raw) }
-    : {}),
-  ...(__psRoute.beforeLoad
-    ? {
-        beforeLoad: (ctx) =>
-          __psRoute.beforeLoad({
-            params: ctx.params ?? {},
-            search: ctx.search,
-            context: ctx.context ?? {},
-            location: ctx.location,
-            signal: ctx.abortController ? ctx.abortController.signal : undefined,
-            preload: Boolean(ctx.preload),
-          })(),
-      }
-    : {}),
-  ...(__psRoute.loaderDeps
-    ? { loaderDeps: ({ search }) => __psRoute.loaderDeps(search) }
-    : {}),
-  ...(__psRoute.loader
-    ? {
-        loader: (ctx) =>
-          __psRoute.loader({
-            params: ctx.params ?? {},
-            deps: ctx.deps,
-            context: ctx.context ?? {},
-            signal: ctx.abortController ? ctx.abortController.signal : undefined,
-            preload: Boolean(ctx.preload),
-          })(),
-      }
-    : {}),
-  ...(__psRoute.head
-    ? {
-        head: (ctx) =>
-          __psRoute.head({
-            params: ctx.params ?? {},
-            loaderData: ctx.loaderData === undefined ? null : ctx.loaderData,
-            context: ctx.match && ctx.match.context ? ctx.match.context : {},
-          })(),
-      }
-    : {}),
-  ...(__psRoute.headers
-    ? {
-        headers: (ctx) =>
-          __psRoute.headers({
-            params: ctx.params ?? {},
-            loaderData: ctx.loaderData === undefined ? null : ctx.loaderData,
-            context: ctx.match && ctx.match.context ? ctx.match.context : {},
-          }),
-      }
-    : {}),
+${routeHooks}
   ...(__psRoute.pendingComponent ? { pendingComponent: PendingComponent } : {}),
-  ...(__psRoute.pendingMs != null ? { pendingMs: __psRoute.pendingMs } : {}),
-  ...(__psRoute.pendingMinMs != null ? { pendingMinMs: __psRoute.pendingMinMs } : {}),
-  ...(__psRoute.staleTime != null ? { staleTime: __psRoute.staleTime } : {}),
-  ...(__psRoute.gcTime != null ? { gcTime: __psRoute.gcTime } : {}),
+${routeTiming}
   ...(__psRoute.notFoundComponent ? { notFoundComponent: NotFoundComponent } : {}),
   ...(__psRoute.errorComponent ? { errorComponent: ErrorComponent } : {}),
 });
 `;
 }
 
+const generatedHeader = "AUTO-GENERATED BY vite-plugin-purescript-start — DO NOT EDIT";
+
+function ownedFile(filePath) {
+  if (!fs.lstatSync(filePath).isFile()) return false;
+  const firstLine = fs.readFileSync(filePath, "utf8").split("\n", 1)[0].trimEnd();
+  return firstLine === "// " + generatedHeader || firstLine === "-- | " + generatedHeader;
+}
+
 function writeIfChanged(filePath, content) {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
   if (fs.existsSync(filePath)) {
+    if (!ownedFile(filePath)) {
+      throw new Error(`Refusing to overwrite a non-generated file: ${filePath}`);
+    }
     const existing = fs.readFileSync(filePath, "utf8");
     if (existing === content) return false;
   }
@@ -885,7 +914,7 @@ export function syncPureScriptRoutes({
   });
   if (startContent !== null) {
     writeIfChanged(generatedStartFile, startContent);
-  } else if (fs.existsSync(generatedStartFile)) {
+  } else if (fs.existsSync(generatedStartFile) && ownedFile(generatedStartFile)) {
     fs.unlinkSync(generatedStartFile);
   }
 
@@ -905,8 +934,7 @@ export function syncPureScriptRoutes({
         const full = path.join(dir, entry.name);
         if (entry.isDirectory()) {
           prune(full);
-          if (fs.readdirSync(full).length === 0) fs.rmdirSync(full);
-        } else if (!expectedShims.has(full)) {
+        } else if (entry.name.endsWith(".tsx") && !expectedShims.has(full) && ownedFile(full)) {
           fs.unlinkSync(full);
         }
       }

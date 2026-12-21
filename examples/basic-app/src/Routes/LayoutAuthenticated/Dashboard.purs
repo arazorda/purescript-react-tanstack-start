@@ -5,13 +5,14 @@ module Routes.LayoutAuthenticated.Dashboard (route) where
 
 import Prelude
 
-import Data.Maybe (fromMaybe)
+import Data.Maybe (Maybe(..), fromMaybe)
+import Foreign.Object as Object
 import Effect.Class (liftEffect)
 import Generated.Routes as Routes
 import React.Basic.DOM as R
 import React.Basic.Hooks (reactComponent)
 import React.Basic.Hooks as React
-import TanStack.Router (CompiledRouteSpec, clientOnly, defaultStaticLifecycle, defineStaticRoute, useRouteContext)
+import TanStack.Router (CompiledRouteSpec, RouteOutcome(..), clientOnly, defaultStaticLifecycle, defineStaticRoute, useRouteContext)
 import TanStack.Start (getPublicEnv)
 import Type.Proxy (Proxy(..))
 
@@ -41,4 +42,9 @@ route = defineStaticRoute Routes.layoutAuthenticatedDashboard
             ]
         }
   , lifecycle: defaultStaticLifecycle
+      { beforeLoad = Just \{ context } -> pure case context.user.role of
+          Just "member" -> Ok unit
+          _ -> NotFound
+      , headers = Just \_ -> Object.singleton "Cache-Control" "private, no-store"
+      }
   }

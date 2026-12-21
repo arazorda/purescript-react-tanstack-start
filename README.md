@@ -49,6 +49,28 @@ Full-stack, compile-time-safe **TanStack Start + TanStack Router** for **PureScr
 
 ```bash
 pnpm install
-pnpm test          # plugin tests + Vite 8 build + pedantic Spago build + 18 E2E SSR/RPC/splitting/security tests
+pnpm test          # plugin, compile-time, pedantic Spago, and production tests on both backends
 pnpm run dev:example
 ```
+
+## Route and middleware contracts
+
+- Use the generated handle directly in a parent route definition. To narrow SSR, write `defineLayoutRoute (restrictLayoutSSR SSRClientOnly Routes.layoutPrivate)` or the corresponding `restrictSSR` call on an ordinary route. The generator passes the mode to descendants and rejects ambiguous parent definitions.
+- Keep handwritten files separate from generated shims. The plugin identifies files it owns by the generated header and refuses to overwrite a handwritten file.
+- Layout and route contexts must have `Wire` instances. The router stores encoded fields for SSR and decodes them for PureScript hooks and callbacks. Give each stage of a middleware or layout chain distinct field names.
+- A function middleware that returns a raw HTTP response short-circuits the RPC with `Left (ServerError ...)` including its status. Request middleware can return an HTTP response directly. Redirect and not-found signals retain their distinct outcomes.
+- Use `ClientM` through `clientOnly`, `defineClientOnlyRoute`, or `createClientOnlyFn`. The public `runClientM` runner has been removed. A client-only route initializes its component factory when React first renders it in the browser.
+
+### Migrating split routes
+
+`defineSplitRoute` and `defineSplitRouteWithSearch` now return both the compiled route and the API inferred from its loader. Export the two fields from the route module. Import `api` from that module in the view. The old standalone `loadedRouteApi` constructor is private.
+
+```purescript
+postRoute = defineSplitRoute Routes.postsPostId
+  { loader: loadPost, lifecycle: defaultSplitLifecycle }
+
+route = postRoute.route
+api = postRoute.api
+```
+
+Run `pnpm run test:types` for the compiler fixtures. The full `pnpm test` command also builds and tests the example with the standard compiler and `purs-backend-es`.

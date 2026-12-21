@@ -6,7 +6,7 @@ module Routes.LayoutAuthenticated (route) where
 import Prelude
 
 import Data.Either (Either(..))
-import Data.Maybe (Maybe(..))
+import Data.Maybe (Maybe(..), fromMaybe)
 import Functions.Notes (getCurrentSession)
 import Generated.Routes as Routes
 import React.Basic.DOM as R
@@ -30,7 +30,7 @@ route = defineLayoutRoute Routes.layoutAuthenticated
             [ R.div
                 { className: "auth-banner"
                 , children:
-                    [ R.p_ [ R.text ("Signed in as: " <> ctx.user.name <> " (" <> ctx.user.role <> ")") ]
+                    [ R.p_ [ R.text ("Signed in as: " <> ctx.user.name <> " (" <> fromMaybe "guest" ctx.user.role <> ")") ]
                     , R.span { className: "badge", children: [ R.text "Pathless Layout Context" ] }
                     ]
                 }

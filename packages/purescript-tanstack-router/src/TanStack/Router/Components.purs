@@ -15,11 +15,12 @@ module TanStack.Router.Components
 
 import Prelude
 
+import Foreign (Foreign)
 import Prim.Row (class Union)
 import React.Basic (JSX, ReactComponent, element)
 import React.Basic.DOM.Internal (CSS)
 import Record.Unsafe.Union (unsafeUnion)
-import TanStack.Router.ClientM (ClientM, runClientM)
+import TanStack.Router.ClientM (ClientM)
 import TanStack.Router.Route (PreloadStrategy, RouteHandle, preloadStrategyToRaw, routePath, routeSerializeSearch)
 import TanStack.Router.Serializable (class Wire, Deferred, WireValue, fromWire)
 import Unsafe.Coerce (unsafeCoerce)
@@ -28,17 +29,14 @@ foreign import outlet :: JSX
 foreign import headContent :: JSX
 foreign import scripts :: JSX
 
-foreign import clientOnly_ :: { fallback :: JSX, render :: ClientM JSX -> JSX } -> JSX
+foreign import clientOnly_ :: { fallback :: JSX, render :: ClientM JSX } -> JSX
 foreign import await_ :: forall a. { promise :: Deferred a, fallback :: JSX, decode :: WireValue -> a, children :: a -> JSX } -> JSX
 
 -- | Render browser-only UI safely after client hydration (`@tanstack/react-router`'s `<ClientOnly>`).
 -- | `render` executes in `ClientM`, preventing SSR crashes and React hydration mismatches
 -- | from `window`, `localStorage`, local timezones, or `Math.random()`.
 clientOnly :: { fallback :: JSX, render :: ClientM JSX } -> JSX
-clientOnly { fallback, render } =
-  clientOnly_ { fallback, render: \_ -> runClientRender_ (runClientM render) }
-
-foreign import runClientRender_ :: forall eff. eff -> JSX
+clientOnly = clientOnly_
 
 -- | Render a streaming `Deferred a` promise inside React 19 `<Suspense>` (`<Await>`).
 -- | Automatically decodes `WireValue` into `a` without re-wrapping the hydrated promise.
@@ -75,8 +73,7 @@ type LinkExtraProps =
 normalizeLinkAttrs :: forall r. Record r -> Record r
 normalizeLinkAttrs attrs = normalizeLinkAttrs_ preloadStrategyToRaw attrs
 
-foreign import normalizeLinkAttrs_ :: forall r. (PreloadStrategy -> ForeignVal) -> Record r -> Record r
-foreign import data ForeignVal :: Type
+foreign import normalizeLinkAttrs_ :: forall r. (PreloadStrategy -> Foreign) -> Record r -> Record r
 
 -- | Render a type-safe `<Link>` to a known route with its exact required params.
 link

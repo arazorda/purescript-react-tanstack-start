@@ -44,7 +44,7 @@ describe("convention-based PureScript routes", () => {
         path.join(srcDir, "Routes/About.purs"),
         "module Routes.About where\nroute = defineStaticRoute Routes.about { component: c, lifecycle: defaultStaticLifecycle }\n"
       );
-      fs.writeFileSync(path.join(srcDir, "Routes/Posts/ParamPostId.purs"), "module Routes.Posts.ParamPostId where\nroute = defineSplitRoute Routes.postsPostId api {}\n");
+      fs.writeFileSync(path.join(srcDir, "Routes/Posts/ParamPostId.purs"), "module Routes.Posts.ParamPostId where\nroute = defineSplitRoute Routes.postsPostId {}\n");
       fs.writeFileSync(
         path.join(srcDir, "Routes/Posts/ParamPostIdView.purs"),
         "module Routes.Posts.ParamPostIdView where\nview = defineRouteView { component: c, pendingComponent: Nothing, notFoundComponent: Nothing, errorComponent: Nothing }\n"
@@ -349,5 +349,86 @@ export function make() {
         "index.js"
       )
     ).not.toThrow();
+  });
+});
+
+describe("route generation regressions", () => {
+  function fixture(run) {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "purs-route-regression-"));
+    const src = path.join(root, "src");
+    const shims = path.join(root, "generated/routes");
+    const write = (file, body) => {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, body);
+    };
+    const route = (name, body) => write(path.join(src, "Routes", name + ".purs"), body);
+    const sync = () => syncPureScriptRoutes({
+      pursSrcDir: src, pursOutputDir: path.join(root, "output"), shimRoutesDir: shims,
+    });
+    try {
+      run({ root, src, shims, write, route, sync });
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }
+
+  it("keeps lifecycle updates despite line breaks, comments, and misleading literals", () => {
+    fixture(({ route, sync, shims }) => {
+      for (const separator of [" ", "\n    ", " -- defaults\n    ", " {- nested {- comment -} -} "]) {
+        route("Guarded", `
+-- lifecycle: defaultStaticLifecycle }
+text = "lifecycle: defaultStaticLifecycle }"
+route = defineStaticRoute Routes.guarded
+  { component: page
+  , lifecycle: defaultStaticLifecycle${separator}{ beforeLoad = Just guard }
+  }`);
+        sync();
+        const shim = fs.readFileSync(path.join(shims, "guarded.tsx"), "utf8");
+        expect(shim).toContain("__psRoute.beforeLoad");
+        expect(shim).toContain("__psRoute.headers");
+      }
+    });
+  });
+
+  it("propagates explicit restrictions through layouts and regular ancestors", () => {
+    fixture(({ route, sync, src }) => {
+      route("Blog", "route = defineRoute (restrictSSR SSRDataOnly Routes.blog) {}");
+      route("Blog/LayoutAuth", "route = defineLayoutRoute (R.restrictLayoutSSR R.SSRClientOnly Routes.blogLayoutAuth) {}");
+      route("Blog/LayoutAuth/Posts", "route = defineStaticRoute Routes.blogLayoutAuthPosts {}");
+      route("Blog/LayoutAuth/Posts/Index", "route = defineStaticRoute Routes.blogLayoutAuthPostsIndex {}");
+      sync();
+      const handles = fs.readFileSync(path.join(src, "Generated/Routes.purs"), "utf8");
+      expect(handles).toMatch(/blogLayoutAuth :: LayoutHandle .* SSRDataOnly\n/);
+      expect(handles).toMatch(/blogLayoutAuthPostsIndex :: RouteHandle .* SSRClientOnly\n/);
+    });
+  });
+
+  it("refuses to guess the effective mode of an indirect parent", () => {
+    fixture(({ route, sync }) => {
+      route("Blog", "route = makePage (restrictSSR SSRClientOnly Routes.blog)");
+      route("Blog/Index", "route = defineStaticRoute Routes.blogIndex {}");
+      expect(sync).toThrow(/Cannot infer SSR for Routes.Blog/);
+    });
+  });
+
+  it("only removes stale generated files and refuses to overwrite handwritten routes", () => {
+    fixture(({ root, src, route, write, sync, shims }) => {
+      const manual = path.join(shims, "nested/manual.tsx");
+      const start = path.join(root, "generated/start.js");
+      const generated = path.join(shims, "old.tsx");
+      write(manual, "manual route");
+      write(start, "manual entry");
+      route("Old", "route = defineStaticRoute Routes.old {}");
+      sync();
+      expect(fs.existsSync(generated)).toBe(true);
+      fs.unlinkSync(path.join(src, "Routes/Old.purs"));
+      sync();
+      expect(fs.existsSync(generated)).toBe(false);
+      expect(fs.readFileSync(start, "utf8")).toBe("manual entry");
+      expect(fs.readFileSync(manual, "utf8")).toBe("manual route");
+      route("Nested/Manual", "route = defineStaticRoute Routes.nestedManual {}");
+      expect(sync).toThrow(/Refusing to overwrite/);
+      expect(fs.readFileSync(manual, "utf8")).toBe("manual route");
+    });
   });
 });

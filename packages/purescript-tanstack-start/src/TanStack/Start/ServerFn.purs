@@ -56,7 +56,7 @@ import Effect.Exception (Error)
 import Effect.Uncurried (EffectFn1, EffectFn2, EffectFn3, runEffectFn1, runEffectFn2, runEffectFn3)
 import Foreign (Foreign)
 import React.Basic.Hooks (Hook, unsafeHook)
-import TanStack.Router.ClientM (ClientM, mkClientM, runClientM)
+import TanStack.Router.ClientM (ClientM, mkClientM)
 import TanStack.Router.Route (AbortSignal, RouteOutcome(..), rawRedirect)
 import TanStack.Router.Serializable (class Wire, WireValue, fromWire, toWire)
 import TanStack.Start.FormData (FormData)
@@ -321,7 +321,7 @@ createServerOnlyFn fn =
 createClientOnlyFn :: forall a b. (a -> ClientM b) -> (a -> ClientM b)
 createClientOnlyFn fn =
   let
-    wrapped = runtimeCreateClientOnlyFn_ (runClientM <<< fn)
+    wrapped = runtimeCreateClientOnlyFn_ fn
   in
     \a -> mkClientM (runEffectFn1 wrapped a)
 
@@ -380,7 +380,7 @@ foreign import runtimeCreateServerOnlyFn_
   :: forall a b. (a -> Effect (Promise b)) -> EffectFn1 a (Promise b)
 
 foreign import runtimeCreateClientOnlyFn_
-  :: forall a b. (a -> Effect b) -> EffectFn1 a b
+  :: forall a b. (a -> ClientM b) -> EffectFn1 a b
 
 foreign import runtimeCreateIsomorphicFn_
   :: forall a b. Fn2 (a -> b) (a -> b) (a -> b)

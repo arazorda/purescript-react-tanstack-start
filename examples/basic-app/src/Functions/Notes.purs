@@ -18,7 +18,7 @@ import Prelude
 
 import Data.Array as Array
 import Data.Either (Either(..))
-import Data.Maybe (Maybe(..))
+import Data.Maybe (Maybe(..), isJust)
 import Data.String (trim)
 import Generated.Routes as Routes
 import Routes.LayoutAuthenticatedContext (SessionUser)
@@ -118,7 +118,7 @@ getCurrentSession =
     { handler: do
         mUser <- getCookie "ps_demo_user"
         pure case mUser of
-          Just name | trim name /= "" -> Just { name: trim name, role: "member" }
+          Just name | trim name /= "" -> Just { name: trim name, role: Just "member" }
           _ -> Nothing
     }
 
@@ -135,13 +135,14 @@ setDemoSessionCookie =
 -- | Demonstrate type-safe TanStack Router redirect thrown directly from inside a `ServerFn`.
 redirectToAboutFn :: ServerFn GET Unit String
 redirectToAboutFn =
-  createServerFn GET
-    { handler: throwServerRedirect (redirectTo Routes.about {})
+  createServerFnWithMiddleware GET
+    { middleware: singleMiddleware requestTagMiddleware
+    , handler: \_ -> throwServerRedirect (redirectTo Routes.about {})
     }
 
--- | Read a server-only environment variable safely inside `ServerM`.
-readServerEnvDemo :: ServerFn GET Unit (Maybe String)
+-- | Only expose whether the demo setting exists.
+readServerEnvDemo :: ServerFn GET Unit Boolean
 readServerEnvDemo =
   createServerFn GET
-    { handler: getServerEnv "PS_DEMO_SERVER_SECRET"
+    { handler: isJust <$> getServerEnv "PS_DEMO_SERVER_SECRET"
     }

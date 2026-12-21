@@ -18,10 +18,6 @@ function ClientOnlyInner({ render }) {
   return render();
 }
 
-export function runClientRender_(eff) {
-  return eff();
-}
-
 export function clientOnly_({ fallback, render }) {
   return React.createElement(
     ClientOnly,

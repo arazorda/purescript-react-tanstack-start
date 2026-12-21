@@ -6,9 +6,11 @@ module Routes.LayoutAuthenticatedContext
   , Context
   ) where
 
+import Data.Maybe (Maybe)
+
 type SessionUser =
   { name :: String
-  , role :: String
+  , role :: Maybe String
   }
 
 type Context r = ( user :: SessionUser | r )

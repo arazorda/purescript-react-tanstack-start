@@ -3,17 +3,21 @@ import viteReact from "@vitejs/plugin-react";
 import { tanstackStart } from "@tanstack/react-start/plugin/vite";
 import { purescriptTanStackStart } from "vite-plugin-purescript-start";
 
+const useEs = process.env.PURS_BACKEND_ES === "1";
+const generatedDir = useEs ? ".tanstack-purs/es" : ".tanstack-purs";
+
 export default defineConfig({
   plugins: [
     purescriptTanStackStart({
       pursSrcDir: "src",
-      pursOutputDir: "../../output",
-      generatedDir: ".tanstack-purs",
+      pursOutputDir: useEs ? "../../output-es" : "../../output",
+      autoBuild: !useEs,
+      generatedDir,
       spagoCwd: "../..",
       spagoPackage: "basic-app",
     }),
     tanstackStart({
-      srcDirectory: ".tanstack-purs",
+      srcDirectory: generatedDir,
     }),
     viteReact(),
   ],

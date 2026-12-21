@@ -16,6 +16,11 @@ function wrapRouterSignal(val) {
     err[NOT_FOUND_TAG] = true;
     throw err;
   }
+  // Wire values cannot be raw HTTP responses. A middleware short circuit
+  // must never be interpreted as the handler's successful output.
+  if (val instanceof Response) {
+    throw new Error(`Server function returned HTTP ${val.status} ${val.statusText}`.trim());
+  }
   return val;
 }
 

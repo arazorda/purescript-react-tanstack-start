@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll } from "vitest";
+import { describe, it, expect, beforeAll, vi } from "vitest";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -45,6 +45,7 @@ beforeAll(async () => {
 function makeHttpRpcClient(rpcPath, method) {
   return async (opts = {}) => {
     const headers = {
+      "x-tsr-serverfn": "true",
       accept: "application/json",
       origin: "http://localhost:3000",
       "sec-fetch-site": "same-origin",
@@ -163,6 +164,62 @@ describe("Wire codec (minification-safe ADTs, O(1) identity fast path, safeFromW
     expect(rightDecoded.value0 instanceof DataTuple.Tuple).toBe(true);
     expect(rightDecoded.value0.value0).toBe(7);
     expect(rightDecoded.value0.value1).toBe(true);
+  });
+});
+
+describe("router and middleware boundaries", () => {
+  it("defers a ClientM factory through SSR and initializes it once on the client", async () => {
+    const Route = await import("../../../output/TanStack.Router.Route/index.js");
+    const { clientWidget } = await import("../../../output/Generated.Routes/index.js");
+    const factory = vi.fn(() => {
+      window.localStorage.getItem("setting");
+      return () => null;
+    });
+    const handle = Route.restrictSSR()(Route.isSSRModeSSRClientOnly)(Route.SSRClientOnly.value)(clientWidget);
+    const route = Route.defineClientOnlyRoute(Serializable.wireRecord()(Serializable.wireRowListNil))(handle)({
+      component: () => factory,
+      lifecycle: Route.defaultStaticLifecycle,
+    });
+    expect(route.component()).toBeNull();
+    expect(factory).not.toHaveBeenCalled();
+    vi.stubGlobal("window", { localStorage: { getItem: vi.fn() } });
+    try {
+      expect(route.component().type).toBe(route.component().type);
+      expect(factory).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("preserves redirect and notFound across two middleware continuations", async () => {
+    const mw = await import("../../../output/TanStack.Start.Middleware/index.js");
+    const { redirect, notFound } = await import("@tanstack/react-router");
+    const pass = (next) => () => mw.runMiddlewareServer(mw.continue(mw.awaitNext(next)))();
+    for (const [signal, type] of [
+      [redirect({ to: "/about" }), ServerFnMod.RedirectError],
+      [notFound(), ServerFnMod.NotFoundError],
+    ]) {
+      const fn = pass(pass(async () => { throw signal; }));
+      await expect(fn()).rejects.toBe(signal);
+      const result = await ControlPromise.fromAff(ServerFnMod.callServerFn(Serializable.wireString)(fn))();
+      expect(result).toBeInstanceOf(DataEither.Left);
+      expect(result.value0).toBeInstanceOf(type);
+    }
+  });
+
+  it("rejects short-circuit HTTP responses before any Wire decoder can run", async () => {
+    const mw = await import("../../../output/TanStack.Start.Middleware/index.js");
+    const http = await import("../../../output/TanStack.Start.Http/index.js");
+    const res = http.textResponse(http.StatusUnauthorized.value)("Denied");
+    const action = mw.runMiddlewareOutcome(new mw.ShortCircuitResponse(res));
+    const fn = ServerFnMod.runServerMToPromise(action);
+    for (const wire of [Serializable.wireString, Serializable.wireMaybe(Serializable.wireString),
+      Serializable.wireArray(Serializable.wireMaybe(Serializable.wireString))]) {
+      const result = await ControlPromise.fromAff(ServerFnMod.callServerFn(wire)(fn))();
+      expect(result).toBeInstanceOf(DataEither.Left);
+      expect(result.value0).toBeInstanceOf(ServerFnMod.ServerError);
+      expect(result.value0.value0).toContain("401");
+    }
   });
 });
 
@@ -287,6 +344,7 @@ describe("purescript-react-tanstack-start E2E (production build)", () => {
     );
     const html = await authRes.text();
     expect(authRes.status).toBe(200);
+    expect(authRes.headers.get("cache-control")).toBe("private, no-store");
     expect(html).toContain("Signed in as: Alice (member)");
     expect(html).toContain("Dashboard for Alice");
     expect(html).toContain("Client widget loading...");
@@ -474,20 +532,24 @@ describe("purescript-react-tanstack-start E2E (production build)", () => {
     expect(goodFormRes.value0.id).toBe(4);
   });
 
-  it("reads server-only env via getServerEnv inside ServerM and round-trips Maybe Post via GET RPC", async () => {
-    process.env.PS_DEMO_SERVER_SECRET = "server-secret-value-42";
+  it("returns only the presence of the server setting over RPC", async () => {
+    const original = process.env.PS_DEMO_SERVER_SECRET;
     const clientEnvFn = makeHttpRpcClient(
       rpcHandlers.readServerEnvDemo_createServerFn_handler.url,
       "GET"
     );
-    const maybeStrWire = Serializable.wireMaybe(Serializable.wireString);
-    const envRes = await ControlPromise.fromAff(
-      ServerFnMod.callServerFn(maybeStrWire)(clientEnvFn)
-    )();
-    expect(envRes instanceof DataEither.Right).toBe(true);
-    expect(envRes.value0 instanceof DataMaybe.Just).toBe(true);
-    expect(envRes.value0.value0).toBe("server-secret-value-42");
+    try {
+      delete process.env.PS_DEMO_SERVER_SECRET;
+      expect(await clientEnvFn()).toBe(false);
+      process.env.PS_DEMO_SERVER_SECRET = "server-secret-value-42";
+      expect(await clientEnvFn()).toBe(true);
+    } finally {
+      if (original === undefined) delete process.env.PS_DEMO_SERVER_SECRET;
+      else process.env.PS_DEMO_SERVER_SECRET = original;
+    }
+  });
 
+  it("round-trips Maybe Post via GET RPC", async () => {
     const clientGetPost = makeHttpRpcClient(rpcHandlers.getPostById_createServerFn_handler.url, "GET");
     const postIdInWire = Serializable.wireRecord()({
       wireRowListEncoders: () => [{ key: "postId", fn: Serializable.wireString.toWire }],

@@ -116,6 +116,20 @@ function walkAst(node, visit, ancestors = []) {
  */
 function getReplacementSpan(node, ancestors) {
   const n = ancestors.length;
+  // purs-backend-es emits a concise arrow IIFE instead of a function block.
+  const arrow = ancestors[n - 1];
+  const invocation = ancestors[n - 2];
+  if (
+    arrow?.type === "ArrowFunctionExpression" &&
+    !arrow.async &&
+    arrow.params.length === 0 &&
+    arrow.body === node &&
+    invocation?.type === "CallExpression" &&
+    invocation.callee === arrow &&
+    invocation.arguments.length === 0
+  ) {
+    return { start: invocation.start, end: invocation.end, outerParent: ancestors[n - 3] };
+  }
   if (n >= 4) {
     const ret = ancestors[n - 1];
     const block = ancestors[n - 2];
@@ -259,6 +273,7 @@ export function transformPureScriptStart(code, id) {
       boundArgs = args;
     } else if (rootCallee.type === "Identifier" && hoistedPartials.has(rootCallee.name)) {
       const parentPartial = hoistedPartials.get(rootCallee.name);
+      parentPartial.usedCount += 1;
       resolvedFn = parentPartial.fnName;
       boundArgs = [...parentPartial.boundArgs, ...args];
       handledIdentNodes.add(rootCallee);
@@ -557,11 +572,10 @@ export function transformPureScriptStart(code, id) {
       const mwType = fnName === "createRequestMiddleware" ? "request" : "function";
       neededStartImports.add("createMiddleware");
       if (member) handledCalleeNodes.add(rootCallee);
-      needsAffBridge = true;
       ms.overwrite(
         span.start,
         span.end,
-        `createMiddleware({ type: "${mwType}" }).server(async ({ next, context }) => ${middlewareNs}.runMiddlewareServer((${props.server})({ context: context ?? {}, next: (added) => __tss_toAffE(() => next({ context: added })) }))())`
+        `createMiddleware({ type: "${mwType}" }).server(async ({ next, context }) => ${middlewareNs}.runMiddlewareServer((${props.server})({ context: context ?? {}, next: (added) => ${middlewareNs}.awaitNext(() => next({ context: added })) }))())`
       );
       transformed = true;
       return false;

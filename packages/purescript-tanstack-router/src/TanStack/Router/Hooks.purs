@@ -50,7 +50,7 @@ import Foreign (Foreign)
 import React.Basic.Hooks (Hook, unsafeHook)
 import TanStack.Router.Route (class HasRouteApi, LoadedRouteApi, Location, RouteHandle, decodeLoaderWire, routeApiId, routeApiParseSearch, routeId, routeParseSearch, routePath, routeSerializeSearch)
 import TanStack.Router.Route (Location) as LocationReexport
-import TanStack.Router.Serializable (WireValue)
+import TanStack.Router.Serializable (class Wire, WireValue, fromWire)
 
 foreign import data UseParams :: Type -> Type
 
@@ -107,23 +107,25 @@ foreign import data UseRouteContext :: Type -> Type
 useRouteContext
   :: forall api path params search ctx
    . HasRouteApi api path params search ctx
+  => Wire (Record ctx)
   => api
   -> Hook UseRouteContext (Record ctx)
-useRouteContext api = unsafeHook (runEffectFn1 useRouteContext_ (routeApiId api))
+useRouteContext api = unsafeHook (fromWire <$> runEffectFn1 useRouteContext_ (routeApiId api))
 
-foreign import useRouteContext_ :: forall ctx. EffectFn1 String (Record ctx)
+foreign import useRouteContext_ :: EffectFn1 String WireValue
 
 foreign import data UseOptionalRouteContext :: Type -> Type
 
 -- | Safely read route context from another route handle (`Nothing` if not matched).
 useOptionalRouteContextFrom
   :: forall path params search ctx ssr
-   . RouteHandle path params search ctx ssr
+   . Wire (Record ctx)
+  => RouteHandle path params search ctx ssr
   -> Hook UseOptionalRouteContext (Maybe (Record ctx))
 useOptionalRouteContextFrom handle =
-  unsafeHook (toMaybe <$> runEffectFn1 useOptionalRouteContext_ (routeId handle))
+  unsafeHook (map fromWire <<< toMaybe <$> runEffectFn1 useOptionalRouteContext_ (routeId handle))
 
-foreign import useOptionalRouteContext_ :: forall ctx. EffectFn1 String (Nullable (Record ctx))
+foreign import useOptionalRouteContext_ :: EffectFn1 String (Nullable WireValue)
 
 foreign import data UseLoaderData :: Type -> Type
 

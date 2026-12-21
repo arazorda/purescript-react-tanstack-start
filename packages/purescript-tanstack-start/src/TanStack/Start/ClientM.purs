@@ -3,4 +3,4 @@ module TanStack.Start.ClientM
   ( module ClientM
   ) where
 
-import TanStack.Router.ClientM (ClientM, mkClientM, runClientM) as ClientM
+import TanStack.Router.ClientM (ClientM, mkClientM) as ClientM

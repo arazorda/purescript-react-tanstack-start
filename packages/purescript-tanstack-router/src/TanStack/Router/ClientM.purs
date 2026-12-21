@@ -5,7 +5,6 @@
 -- | Use with `<ClientOnly>` (`TanStack.Router.Components.clientOnly`) or `createClientOnlyFn`.
 module TanStack.Router.ClientM
   ( ClientM
-  , runClientM
   , mkClientM
   ) where
 
@@ -26,9 +25,6 @@ derive newtype instance Monad ClientM
 derive newtype instance MonadEffect ClientM
 derive newtype instance MonadThrow Error ClientM
 derive newtype instance MonadError Error ClientM
-
-runClientM :: forall a. ClientM a -> Effect a
-runClientM (ClientM eff) = eff
 
 mkClientM :: forall a. Effect a -> ClientM a
 mkClientM = ClientM

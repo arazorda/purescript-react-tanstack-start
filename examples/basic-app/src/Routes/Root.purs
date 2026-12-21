@@ -8,7 +8,7 @@ import Foreign.Object as Object
 import Generated.Routes as Routes
 import React.Basic.DOM as R
 import React.Basic.Hooks (ReactComponent, reactComponent)
-import TanStack.Router (CompiledRouteSpec, PreloadStrategy(..), defineRootRoute, emptyHeadMeta, headContent, link, linkWithProps, linkWithSearchAndProps, outlet, scripts)
+import TanStack.Router (CompiledRouteSpec, PreloadStrategy(..), defineRootRoute, emptyHeadMeta, headContent, linkWithProps, linkWithSearchAndProps, outlet, scripts)
 
 navLinkProps
   :: { className :: String

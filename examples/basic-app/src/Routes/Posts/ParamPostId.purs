@@ -17,7 +17,7 @@ import Foreign.Object as Object
 import Functions.Notes (getPostById)
 import Generated.Routes as Routes
 import Server.SecretStore (Post)
-import TanStack.Router (CompiledRouteSpec, Deferred, LoadedRouteApi, RouteOutcome(..), defaultSplitLifecycle, defer, defineSplitRoute, emptyHeadMeta, loadedRouteApi)
+import TanStack.Router (CompiledRouteSpec, Deferred, LoadedRouteApi, RouteOutcome(..), defaultSplitLifecycle, defer, defineSplitRoute, emptyHeadMeta)
 import TanStack.Start (callServerFnWith, serverFnToRouteOutcome)
 
 type PostLoaderData =
@@ -27,10 +27,13 @@ type PostLoaderData =
   }
 
 api :: LoadedRouteApi "/posts/$postId" ( postId :: String ) Unit () PostLoaderData
-api = loadedRouteApi Routes.postsPostId
+api = postRoute.api
 
 route :: CompiledRouteSpec
-route = defineSplitRoute Routes.postsPostId api
+route = postRoute.route
+
+postRoute :: { route :: CompiledRouteSpec, api :: LoadedRouteApi "/posts/$postId" ( postId :: String ) Unit () PostLoaderData }
+postRoute = defineSplitRoute Routes.postsPostId
   { loader: \{ params } -> do
       res <- callServerFnWith getPostById { postId: params.postId }
       case serverFnToRouteOutcome res of

@@ -26,13 +26,17 @@ module TanStack.Start.Middleware
   , toRawMiddlewareArray
   , toRawRequestMiddlewareArray
   , runMiddlewareOutcome
+  , awaitNext
   , runMiddlewareServer
   ) where
 
 import Prelude
 
-import Control.Promise (Promise, fromAff, toAffE)
+import Control.Promise (Promise, fromAff, toAff')
 import Effect (Effect)
+import Effect.Class (liftEffect)
+import Effect.Exception (Error)
+import Foreign (Foreign)
 import Prim.Row (class Nub, class Union)
 import TanStack.Router.Route (RedirectTarget)
 import TanStack.Start.Http (ApiResponse, WebResponse, toWebResponse)
@@ -77,9 +81,17 @@ runMiddlewareOutcome = case _ of
   ShortCircuitNotFound -> throwServerNotFound
   ShortCircuitResponse apiRes -> pure (responseAsNextResult_ (toWebResponse apiRes))
 
+-- | TanStack rejects next() with the original redirect Response or notFound
+-- | object. Preserve it across Aff so the outer router can recognize it.
+awaitNext :: Effect (Promise NextResult) -> ServerM NextResult
+awaitNext next = unsafeMkServerM (liftEffect next >>= toAff' nextError_)
+
 -- | Internal bridge helper used by `vite-plugin-purescript-start` transformed middleware.
 runMiddlewareServer :: ServerM MiddlewareOutcome -> Effect (Promise NextResult)
-runMiddlewareServer m = fromAff (unsafeRunServerM (m >>= runMiddlewareOutcome))
+runMiddlewareServer m = restoreNextError_ <$> fromAff (unsafeRunServerM (m >>= runMiddlewareOutcome))
+
+foreign import nextError_ :: Foreign -> Error
+foreign import restoreNextError_ :: Promise NextResult -> Promise NextResult
 
 foreign import responseAsNextResult_ :: WebResponse -> NextResult
 
@@ -96,11 +108,10 @@ createFunctionMiddleware
 createFunctionMiddleware spec =
   createFunctionMiddleware_
     { server: \{ context, next } ->
-        fromAff $ unsafeRunServerM $
-          spec.server
-            { context
-            , next: \added -> unsafeMkServerM (toAffE (next added))
-            } >>= runMiddlewareOutcome
+        runMiddlewareServer $ spec.server
+          { context
+          , next: \added -> awaitNext (next added)
+          }
     }
 
 foreign import createFunctionMiddleware_
@@ -127,11 +138,10 @@ createRequestMiddleware
 createRequestMiddleware spec =
   createRequestMiddleware_
     { server: \{ context, next } ->
-        fromAff $ unsafeRunServerM $
-          spec.server
-            { context
-            , next: \added -> unsafeMkServerM (toAffE (next added))
-            } >>= runMiddlewareOutcome
+        runMiddlewareServer $ spec.server
+          { context
+          , next: \added -> awaitNext (next added)
+          }
     }
 
 foreign import createRequestMiddleware_
@@ -148,12 +158,12 @@ foreign import createRequestMiddleware_
 singleMiddleware :: forall addedCtx. FunctionMiddleware () addedCtx -> MiddlewareChain addedCtx
 singleMiddleware mw = MiddlewareChain [ unsafeCoerce mw ]
 
--- | Append a function middleware to a chain, statically verifying `reqCtx ⊆ prevCtx`.
+-- | Append a function middleware to a chain, checking requirements and rejecting duplicate fields.
 composeMiddleware
-  :: forall prevCtx reqCtx rest addedCtx merged nextCtx
+  :: forall prevCtx reqCtx rest addedCtx nextCtx
    . Union reqCtx rest prevCtx
-  => Union prevCtx addedCtx merged
-  => Nub merged nextCtx
+  => Union prevCtx addedCtx nextCtx
+  => Nub nextCtx nextCtx
   => MiddlewareChain prevCtx
   -> FunctionMiddleware reqCtx addedCtx
   -> MiddlewareChain nextCtx
@@ -164,12 +174,12 @@ composeMiddleware (MiddlewareChain mws) mw =
 singleRequestMiddleware :: forall addedCtx. RequestMiddleware () addedCtx -> RequestMiddlewareChain addedCtx
 singleRequestMiddleware mw = RequestMiddlewareChain [ unsafeCoerce mw ]
 
--- | Append a request middleware to a chain, statically verifying `reqCtx ⊆ prevCtx`.
+-- | Append a request middleware to a chain, checking requirements and rejecting duplicate fields.
 composeRequestMiddleware
-  :: forall prevCtx reqCtx rest addedCtx merged nextCtx
+  :: forall prevCtx reqCtx rest addedCtx nextCtx
    . Union reqCtx rest prevCtx
-  => Union prevCtx addedCtx merged
-  => Nub merged nextCtx
+  => Union prevCtx addedCtx nextCtx
+  => Nub nextCtx nextCtx
   => RequestMiddlewareChain prevCtx
   -> RequestMiddleware reqCtx addedCtx
   -> RequestMiddlewareChain nextCtx

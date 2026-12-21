@@ -10,7 +10,7 @@ module TanStack.Start
   , module Config
   ) where
 
-import TanStack.Start.ClientM (ClientM, mkClientM, runClientM) as ClientM
+import TanStack.Start.ClientM (ClientM, mkClientM) as ClientM
 import TanStack.Start.Config (CompiledStartOptions, CsrfProtection(..), StartOptions, csrfProtectionToRaw, defaultStartOptions, defineStartOptions) as Config
 import TanStack.Start.Env (getPublicEnv) as Env
 import TanStack.Start.FormData (FormData, appendFormField, hasFormField, newFormData, readAllFormFields, readFormField, setFormField) as FormData
