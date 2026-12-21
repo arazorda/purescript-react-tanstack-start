@@ -9,7 +9,7 @@
     "dev:example": "pnpm --filter @purescript-tanstack-start/basic-app dev",
     "build:example": "pnpm --filter @purescript-tanstack-start/basic-app build",
     "test:example": "pnpm --filter @purescript-tanstack-start/basic-app test",
-    "test": "pnpm run build:purs && pnpm run test:plugin && pnpm run build:example && pnpm run test:example"
+    "test": "pnpm run test:plugin && pnpm run build:example && pnpm run build:purs && pnpm run test:example"
   },
   "devDependencies": {
     "@tanstack/react-router": "^1.171.0",

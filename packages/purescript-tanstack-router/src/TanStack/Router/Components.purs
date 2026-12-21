@@ -3,6 +3,8 @@ module TanStack.Router.Components
   ( outlet
   , headContent
   , scripts
+  , PreloadStrategy(..)
+  , preloadStrategyToRaw
   , LinkExtraProps
   , link
   , linkWithProps
@@ -16,7 +18,7 @@ import Prim.Row (class Union)
 import React.Basic (JSX, ReactComponent, element)
 import React.Basic.DOM.Internal (CSS)
 import Record.Unsafe.Union (unsafeUnion)
-import TanStack.Router.Route (RouteHandle, routePath)
+import TanStack.Router.Route (RouteHandle, routePath, routeSerializeSearch)
 import Unsafe.Coerce (unsafeCoerce)
 
 foreign import outlet :: JSX
@@ -25,18 +27,40 @@ foreign import scripts :: JSX
 
 foreign import linkComponent :: forall props. ReactComponent props
 
+-- | Exhaustive preload strategy ADT (invalid string preload values are unrepresentable).
+data PreloadStrategy
+  = PreloadIntent
+  | PreloadViewport
+  | PreloadRender
+  | PreloadFalse
+
+derive instance Eq PreloadStrategy
+
+preloadStrategyToRaw :: PreloadStrategy -> forall a. a
+preloadStrategyToRaw = case _ of
+  PreloadIntent -> unsafeCoerce "intent"
+  PreloadViewport -> unsafeCoerce "viewport"
+  PreloadRender -> unsafeCoerce "render"
+  PreloadFalse -> unsafeCoerce false
+
 type LinkExtraProps =
   ( className :: String
   , style :: CSS
   , activeProps :: { className :: String }
   , inactiveProps :: { className :: String }
-  , preload :: String
+  , preload :: PreloadStrategy
   , replace :: Boolean
   , resetScroll :: Boolean
   , hash :: String
   , target :: String
   , rel :: String
   )
+
+normalizeLinkAttrs :: forall r. Record r -> Record r
+normalizeLinkAttrs attrs = normalizeLinkAttrs_ preloadStrategyToRaw attrs
+
+foreign import normalizeLinkAttrs_ :: forall r. (PreloadStrategy -> ForeignVal) -> Record r -> Record r
+foreign import data ForeignVal :: Type
 
 -- | Render a type-safe `<Link>` to a known route with its exact required params.
 link
@@ -68,9 +92,9 @@ linkWithProps handle params attrs children =
       , params
       , children
       }
-      (unsafeCoerce attrs)
+      (unsafeCoerce (normalizeLinkAttrs attrs))
 
--- | Render a type-safe `<Link>` with both required params and validated search state.
+-- | Render a type-safe `<Link>` with both required params and cleanly serialized URL search state.
 linkWithSearch
   :: forall path params search
    . RouteHandle path params search
@@ -82,7 +106,7 @@ linkWithSearch handle params search children =
   element linkComponent
     { to: routePath handle
     , params
-    , search
+    , search: routeSerializeSearch handle search
     , children
     }
 
@@ -101,7 +125,7 @@ linkWithSearchAndProps handle params search attrs children =
     unsafeUnion
       { to: routePath handle
       , params
-      , search
+      , search: routeSerializeSearch handle search
       , children
       }
-      (unsafeCoerce attrs)
+      (unsafeCoerce (normalizeLinkAttrs attrs))

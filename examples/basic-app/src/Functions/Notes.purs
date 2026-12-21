@@ -1,7 +1,8 @@
--- | Full-stack TanStack Start server functions and middleware written in PureScript.
+-- | Full-stack TanStack Start server functions and chained middleware written in PureScript.
 module Functions.Notes
   ( NotesPayload
   , requestTagMiddleware
+  , auditMiddleware
   , getNotes
   , addNote
   , getPostById
@@ -9,18 +10,21 @@ module Functions.Notes
 
 import Prelude
 
+import Data.Array as Array
 import Data.Either (Either(..))
 import Data.Maybe (Maybe(..))
 import Data.Nullable (Nullable, toMaybe)
 import Data.String (trim)
 import Foreign (Foreign)
 import Server.SecretStore (Note, Post, appendNote, lookupPost, readNotes, readServerMeta)
-import TanStack.Start (FunctionMiddleware, GET(..), InputValidator, POST(..), ServerFn, createFunctionMiddleware, createServerFnWithMiddleware, createValidatedServerFn, setResponseHeader, singleMiddleware)
+import TanStack.Start (FunctionMiddleware, GET(..), InputValidator, POST(..), ServerFn, composeMiddleware, createFunctionMiddleware, createServerFnWithMiddleware, createValidatedServerFn, setResponseHeader, singleMiddleware)
 
 type NotesPayload =
   { notes :: Array Note
+  , featured :: Maybe Note
   , serverPid :: Int
   , tag :: String
+  , audit :: String
   }
 
 requestTagMiddleware :: FunctionMiddleware () ( requestTag :: String )
@@ -31,17 +35,27 @@ requestTagMiddleware =
         next { requestTag: "ps-mw-ok" }
     }
 
+-- | Downstream middleware statically requiring `requestTag :: String` from upstream middleware.
+auditMiddleware :: FunctionMiddleware ( requestTag :: String ) ( auditId :: String )
+auditMiddleware =
+  createFunctionMiddleware
+    { server: \{ context, next } ->
+        next { auditId: "audit:" <> context.requestTag }
+    }
+
 getNotes :: ServerFn GET Unit NotesPayload
 getNotes =
   createServerFnWithMiddleware GET
-    { middleware: singleMiddleware requestTagMiddleware
+    { middleware: composeMiddleware (singleMiddleware requestTagMiddleware) auditMiddleware
     , handler: \{ context } -> do
         notes <- readNotes
         meta <- readServerMeta
         pure
           { notes
+          , featured: Array.head notes
           , serverPid: meta.pid
           , tag: context.requestTag
+          , audit: context.auditId
           }
     }
 

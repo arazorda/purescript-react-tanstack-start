@@ -60,14 +60,19 @@ export function runtimeCreateIsomorphicFn_(serverFn, clientFn) {
   return mkIsomorphic().server(serverFn).client(clientFn);
 }
 
+const VALIDATION_PREFIX = "__PS_VALIDATION_ERROR__:";
+
 export function throwValidationError_(msg) {
-  const err = new Error(msg);
+  const err = new Error(VALIDATION_PREFIX + msg);
   err.name = "ValidationError";
   throw err;
 }
 
 export function classifyError_(mkValidation, mkServer, err) {
   const msg = err && err.message ? String(err.message) : String(err);
+  if (msg.startsWith(VALIDATION_PREFIX)) {
+    return mkValidation(msg.slice(VALIDATION_PREFIX.length));
+  }
   if (err && err.name === "ValidationError") {
     return mkValidation(msg);
   }

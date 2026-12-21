@@ -2,6 +2,7 @@ import {
   useParams,
   useSearch,
   useLoaderData,
+  useMatch,
   useNavigate,
   useLocation,
   useCanGoBack,
@@ -13,8 +14,18 @@ export function useParams_(from) {
   return useParams({ from });
 }
 
+export function useOptionalParams_(from) {
+  const match = useMatch({ from, shouldThrow: false });
+  return match ? match.params : null;
+}
+
 export function useSearch_(from) {
   return useSearch({ from });
+}
+
+export function useOptionalSearch_(from) {
+  const match = useMatch({ from, shouldThrow: false });
+  return match ? match.search : null;
 }
 
 export function useLoaderData_(from) {

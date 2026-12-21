@@ -3,14 +3,14 @@ module Routes.Root (route) where
 import Prelude
 
 import Data.Maybe (Maybe(..))
+import Effect (Effect)
 import Generated.Routes as Routes
 import React.Basic.DOM as R
 import React.Basic.Hooks (ReactComponent, reactComponent)
-import TanStack.Router (CompiledRouteSpec, defineRootRoute, emptyHeadMeta, headContent, link, outlet, scripts)
-import Effect.Unsafe (unsafePerformEffect)
+import TanStack.Router (CompiledRouteSpec, PreloadStrategy(..), defineRootRoute, emptyHeadMeta, headContent, link, linkWithProps, linkWithSearch, outlet, scripts)
 
-rootComponent :: ReactComponent {}
-rootComponent = unsafePerformEffect $ reactComponent "RootLayout" \_ -> pure do
+rootComponent :: Effect (ReactComponent {})
+rootComponent = reactComponent "RootLayout" \_ -> pure do
   R.html
     { lang: "en"
     , children:
@@ -18,7 +18,9 @@ rootComponent = unsafePerformEffect $ reactComponent "RootLayout" \_ -> pure do
         , R.body_
             [ R.header_
                 [ R.nav_
-                    [ link Routes.index {} [ R.text "Home" ]
+                    [ linkWithProps Routes.index {} { preload: PreloadIntent } [ R.text "Home" ]
+                    , R.text " | "
+                    , linkWithSearch Routes.index {} { filter: Just "SSR" } [ R.text "SSR Notes" ]
                     , R.text " | "
                     , link Routes.about {} [ R.text "About" ]
                     , R.text " | "
@@ -35,7 +37,7 @@ route :: CompiledRouteSpec
 route = defineRootRoute
   { component: rootComponent
   , head: Just $ pure $ emptyHeadMeta { title = Just "PureScript + TanStack Start" }
-  , notFoundComponent: Just $ unsafePerformEffect $ reactComponent "NotFound" \_ -> pure $
+  , notFoundComponent: Just $ reactComponent "NotFound" \_ -> pure $
       R.div_ [ R.h1_ [ R.text "404 — Not Found" ] ]
   , errorComponent: Nothing
   }

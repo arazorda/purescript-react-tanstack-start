@@ -1,11 +1,44 @@
 import path from "node:path";
 import { spawnSync, spawn } from "node:child_process";
-import { scanPureScriptRoutes, syncPureScriptRoutes } from "./routes.js";
+import {
+  scanPureScriptRoutes,
+  syncPureScriptRoutes,
+  validateRouteHandleBinding,
+} from "./routes.js";
 import { transformPureScriptStart } from "./transform.js";
 
-export { scanPureScriptRoutes, syncPureScriptRoutes, transformPureScriptStart };
+export {
+  scanPureScriptRoutes,
+  syncPureScriptRoutes,
+  validateRouteHandleBinding,
+  transformPureScriptStart,
+};
 
 const builtKeys = new Set();
+
+const FORBIDDEN_CLIENT_MODULE_PATTERNS = [
+  /TanStack\.Start\.Server\/(index|foreign)\.js$/,
+  /@tanstack\/react-start\/server/,
+  /^node:/,
+];
+
+/**
+ * Verify that no server-only PureScript module, `@tanstack/react-start/server`,
+ * or `node:*` built-in survived dead-code elimination into a client bundle chunk.
+ */
+export function assertNoServerModulesInClientBundle(moduleIds, chunkName = "client") {
+  for (const modId of moduleIds) {
+    const clean = modId.split("?")[0].replace(/\\/g, "/");
+    for (const pat of FORBIDDEN_CLIENT_MODULE_PATTERNS) {
+      if (pat.test(clean)) {
+        throw new Error(
+          `[vite-plugin-purescript-start] Server-only module leaked into client bundle chunk "${chunkName}": ${clean}. ` +
+            `Move server-only logic inside a \`createServerFn*\`, \`createServerOnlyFn\`, or middleware \`.server\` block.`
+        );
+      }
+    }
+  }
+}
 
 /**
  * Vite plugin bridging PureScript ES module output (`output/` or `output-es/`)
@@ -106,7 +139,6 @@ export function purescriptTanStackStart(options = {}) {
 
     config(userConfig) {
       resolvePaths(userConfig.root ? path.resolve(userConfig.root) : process.cwd());
-      // Run early so .tanstack-purs/routes and Generated.Routes.purs exist before tanstackStart() scans
       syncAll();
       runInitialBuildOnce();
       initialized = true;
@@ -137,6 +169,15 @@ export function purescriptTanStackStart(options = {}) {
       const cleanId = id.split("?")[0];
       if (!cleanId.endsWith(".js")) return null;
       return transformPureScriptStart(code, cleanId);
+    },
+
+    generateBundle(_options, bundle) {
+      if (this.environment?.name !== "client") return;
+      for (const [fileName, output] of Object.entries(bundle)) {
+        if (output.type === "chunk" && Array.isArray(output.moduleIds)) {
+          assertNoServerModulesInClientBundle(output.moduleIds, fileName);
+        }
+      }
     },
   };
 }

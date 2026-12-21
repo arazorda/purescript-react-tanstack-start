@@ -1,11 +1,19 @@
--- | Type-safe React hooks for TanStack Router, compatible with `purescript-react-basic-hooks`.
+-- | Type-safe, crash-free React hooks for TanStack Router.
+-- |
+-- | - `useParams` & `useSearch` are bound to a route's own `StaticRouteApi` or `LoadedRouteApi`.
+-- | - `useLoaderData` ONLY accepts `LoadedRouteApi` (compile error on static routes!) and
+-- |   automatically decodes `Wire` ADTs (`Maybe`, `Either`, `Tuple`).
+-- | - Cross-route lookups (`useOptionalParamsFrom`, `useOptionalSearchFrom`) return `Maybe`
+-- |   via `shouldThrow: false` and can never crash if the target route is not mounted.
 module TanStack.Router.Hooks
   ( UseParams
   , useParams
-  , useParamsFrom
+  , UseOptionalParams
+  , useOptionalParamsFrom
   , UseSearch
   , useSearch
-  , useSearchFrom
+  , UseOptionalSearch
+  , useOptionalSearchFrom
   , UseLoaderData
   , useLoaderData
   , Navigate
@@ -29,59 +37,75 @@ module TanStack.Router.Hooks
 import Prelude
 
 import Control.Promise (Promise, toAffE)
+import Data.Maybe (Maybe)
+import Data.Nullable (Nullable, toMaybe)
 import Effect (Effect)
 import Effect.Aff (Aff)
 import Effect.Uncurried (EffectFn1, EffectFn2, runEffectFn1, runEffectFn2)
+import Foreign (Foreign)
 import React.Basic.Hooks (Hook, unsafeHook)
-import TanStack.Router.Route (RouteApi, RouteHandle, routeApiPath, routePath)
+import TanStack.Router.Route (class HasRouteApi, LoadedRouteApi, RouteHandle, decodeLoaderWire, routeApiParseSearch, routeApiPath, routeParseSearch, routePath, routeSerializeSearch)
+import TanStack.Router.Serializable (WireValue)
 
 foreign import data UseParams :: Type -> Type
 
--- | Read the exact typed path parameters bound to this route's `RouteApi`.
+-- | Read the exact typed path parameters bound to this route's API handle.
 useParams
-  :: forall path params search loaderData
-   . RouteApi path params search loaderData
+  :: forall api path params search
+   . HasRouteApi api path params search
+  => api
   -> Hook UseParams (Record params)
 useParams api = unsafeHook (runEffectFn1 useParams_ (routeApiPath api))
 
--- | Read the exact typed path parameters for an ancestor/target `RouteHandle`.
-useParamsFrom
+foreign import useParams_ :: forall params. EffectFn1 String (Record params)
+
+foreign import data UseOptionalParams :: Type -> Type
+
+-- | Safely read path parameters from another route handle (returns `Nothing` if not matched).
+useOptionalParamsFrom
   :: forall path params search
    . RouteHandle path params search
-  -> Hook UseParams (Record params)
-useParamsFrom handle = unsafeHook (runEffectFn1 useParams_ (routePath handle))
+  -> Hook UseOptionalParams (Maybe (Record params))
+useOptionalParamsFrom handle =
+  unsafeHook (toMaybe <$> runEffectFn1 useOptionalParams_ (routePath handle))
 
-foreign import useParams_ :: forall params. EffectFn1 String (Record params)
+foreign import useOptionalParams_ :: forall params. EffectFn1 String (Nullable (Record params))
 
 foreign import data UseSearch :: Type -> Type
 
--- | Read the exact validated search parameters bound to this route's `RouteApi`.
+-- | Read the exact parsed search parameters bound to this route's API handle.
 useSearch
-  :: forall path params search loaderData
-   . RouteApi path params search loaderData
+  :: forall api path params search
+   . HasRouteApi api path params search
+  => api
   -> Hook UseSearch search
-useSearch api = unsafeHook (runEffectFn1 useSearch_ (routeApiPath api))
+useSearch api = unsafeHook (routeApiParseSearch api <$> runEffectFn1 useSearch_ (routeApiPath api))
 
--- | Read the exact validated search parameters for an ancestor/target `RouteHandle`.
-useSearchFrom
+foreign import useSearch_ :: EffectFn1 String Foreign
+
+foreign import data UseOptionalSearch :: Type -> Type
+
+-- | Safely read parsed search parameters from another route handle (`Nothing` if not matched).
+useOptionalSearchFrom
   :: forall path params search
    . RouteHandle path params search
-  -> Hook UseSearch search
-useSearchFrom handle = unsafeHook (runEffectFn1 useSearch_ (routePath handle))
+  -> Hook UseOptionalSearch (Maybe search)
+useOptionalSearchFrom handle =
+  unsafeHook (map (routeParseSearch handle) <<< toMaybe <$> runEffectFn1 useOptionalSearch_ (routePath handle))
 
-foreign import useSearch_ :: forall search. EffectFn1 String search
+foreign import useOptionalSearch_ :: EffectFn1 String (Nullable Foreign)
 
 foreign import data UseLoaderData :: Type -> Type
 
--- | Read the loader data statically bound to this route's `RouteApi`.
--- | Impossible to read with a mismatched type or from the wrong route.
+-- | Read the loader data statically bound to a `LoadedRouteApi`.
+-- | Calling this on a `defineStaticRoute`'s `StaticRouteApi` is a compile-time error.
 useLoaderData
   :: forall path params search loaderData
-   . RouteApi path params search loaderData
+   . LoadedRouteApi path params search loaderData
   -> Hook UseLoaderData loaderData
-useLoaderData api = unsafeHook (runEffectFn1 useLoaderData_ (routeApiPath api))
+useLoaderData api = unsafeHook (decodeLoaderWire api <$> runEffectFn1 useLoaderData_ (routeApiPath api))
 
-foreign import useLoaderData_ :: forall loaderData. EffectFn1 String loaderData
+foreign import useLoaderData_ :: EffectFn1 String WireValue
 
 foreign import data Navigate :: Type
 foreign import data UseNavigate :: Type -> Type
@@ -101,7 +125,7 @@ navigateTo
 navigateTo nav handle params =
   toAffE $ runEffectFn2 navigate_ nav { to: routePath handle, params }
 
--- | Programmatically navigate to a known route with both params and search state.
+-- | Programmatically navigate to a known route with both params and encoded URL search state.
 navigateToWithSearch
   :: forall path params search
    . Navigate
@@ -110,7 +134,7 @@ navigateToWithSearch
   -> search
   -> Aff Unit
 navigateToWithSearch nav handle params search =
-  toAffE $ runEffectFn2 navigate_ nav { to: routePath handle, params, search }
+  toAffE $ runEffectFn2 navigate_ nav { to: routePath handle, params, search: routeSerializeSearch handle search }
 
 foreign import navigate_ :: forall opts. EffectFn2 Navigate (Record opts) (Promise Unit)
 

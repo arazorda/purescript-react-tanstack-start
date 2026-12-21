@@ -2,12 +2,14 @@ module Routes.Index (route) where
 
 import Prelude
 
+import Data.Array as Array
 import Data.Either (Either(..))
 import Data.Maybe (Maybe(..))
+import Data.String (Pattern(..), contains)
 import Data.Tuple.Nested ((/\))
+import Effect (Effect)
 import Effect.Aff (launchAff_)
 import Effect.Class (liftEffect)
-import Effect.Unsafe (unsafePerformEffect)
 import Functions.Notes (NotesPayload, addNote, getNotes)
 import Generated.Routes as Routes
 import React.Basic.DOM as R
@@ -15,16 +17,26 @@ import React.Basic.DOM.Events (preventDefault, targetValue)
 import React.Basic.Events (handler, handler_)
 import React.Basic.Hooks (ReactComponent, reactComponent, useState')
 import React.Basic.Hooks as React
-import TanStack.Router (CompiledRouteSpec, RouteApi, RouteOutcome(..), defineRoute, invalidateRouter, useLoaderData, useRouter)
+import Routes.IndexSearch (Search)
+import TanStack.Router (CompiledRouteSpec, LoadedRouteApi, RouteOutcome(..), defineRouteWithSearch, invalidateRouter, useLoaderData, useRouter, useSearch)
 import TanStack.Start (callServerFn, callServerFnWith)
 
-mkIndexPage :: RouteApi "/" () Unit NotesPayload -> ReactComponent {}
-mkIndexPage api = unsafePerformEffect $ reactComponent "IndexPage" \_ -> React.do
+mkIndexPage :: LoadedRouteApi "/" () Search NotesPayload -> Effect (ReactComponent {})
+mkIndexPage api = reactComponent "IndexPage" \_ -> React.do
   payload <- useLoaderData api
+  search <- useSearch api
   router <- useRouter
   title /\ setTitle <- useState' ""
   status /\ setStatus <- useState' ""
   let
+    visibleNotes = case search.filter of
+      Nothing -> payload.notes
+      Just q -> Array.filter (\n -> contains (Pattern q) n.title) payload.notes
+
+    featuredText = case payload.featured of
+      Nothing -> "none"
+      Just n -> n.title
+
     onSubmit = handler preventDefault \_ -> launchAff_ do
       res <- callServerFnWith addNote { title }
       case res of
@@ -36,8 +48,18 @@ mkIndexPage api = unsafePerformEffect $ reactComponent "IndexPage" \_ -> React.d
           invalidateRouter router
   pure $ R.div_
     [ R.h1_ [ R.text "PureScript + TanStack Start" ]
-    , R.p_ [ R.text ("Middleware tag: " <> payload.tag <> " | Server PID: " <> show payload.serverPid) ]
-    , R.ul_ $ map (\n -> R.li { key: show n.id, children: [ R.text n.title ] }) payload.notes
+    , R.p_
+        [ R.text
+            ( "Middleware tag: " <> payload.tag
+                <> " | Audit: " <> payload.audit
+                <> " | Server PID: " <> show payload.serverPid
+            )
+        ]
+    , R.p_ [ R.text ("Featured: " <> featuredText) ]
+    , case search.filter of
+        Nothing -> mempty
+        Just q -> R.p_ [ R.text ("Filter active: " <> q) ]
+    , R.ul_ $ map (\n -> R.li { key: show n.id, children: [ R.text n.title ] }) visibleNotes
     , R.form
         { onSubmit
         , children:
@@ -58,7 +80,7 @@ mkIndexPage api = unsafePerformEffect $ reactComponent "IndexPage" \_ -> React.d
     ]
 
 route :: CompiledRouteSpec
-route = defineRoute Routes.index
+route = defineRouteWithSearch Routes.index
   { component: mkIndexPage
   , loader: \_ -> do
       res <- callServerFn getNotes

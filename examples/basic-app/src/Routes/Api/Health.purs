@@ -4,11 +4,11 @@ import Prelude
 
 import Data.Maybe (Maybe(..))
 import Generated.Routes as Routes
-import TanStack.Start (CompiledApiRouteSpec, defineApiRoute, jsonResponse)
+import TanStack.Start (CompiledApiRouteSpec, HttpStatus(..), defineApiRoute, jsonResponse)
 
 apiRoute :: CompiledApiRouteSpec
 apiRoute = defineApiRoute Routes.apiHealth
-  { get: Just \_ -> pure $ jsonResponse 200
+  { get: Just \_ -> pure $ jsonResponse StatusOK
       { ok: true
       , framework: "purescript-tanstack-start"
       }

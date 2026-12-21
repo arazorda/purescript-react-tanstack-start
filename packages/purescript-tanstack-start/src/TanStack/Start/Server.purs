@@ -1,8 +1,10 @@
--- | Server-only HTTP request, response, cookie, and API route handler utilities.
+-- | Server-only HTTP request, response, cookie, status, and API route handler utilities.
 -- |
 -- | All operations run in `ServerM` so they cannot be invoked from client components.
 module TanStack.Start.Server
-  ( getRequestHeader
+  ( HttpStatus(..)
+  , statusCode
+  , getRequestHeader
   , getRequestHeaders
   , getRequestUrl
   , setResponseHeader
@@ -30,10 +32,56 @@ import Effect.Class (liftEffect)
 import Effect.Uncurried (EffectFn1, EffectFn2, runEffectFn1, runEffectFn2)
 import Foreign.Object (Object)
 import Foreign.Object as Object
-import TanStack.Router.Route (RouteHandle)
-import TanStack.Router.Serializable (class Serializable)
+import TanStack.Router.Route (RouteHandle, routePath)
+import TanStack.Router.Serializable (class Wire, toWire)
 import TanStack.Start.ServerM (ServerM, unsafeRunServerM)
 import Unsafe.Coerce (unsafeCoerce)
+
+-- | Exhaustive HTTP status ADT so invalid status codes (e.g. -1, 99999) are unrepresentable.
+data HttpStatus
+  = StatusOK
+  | StatusCreated
+  | StatusAccepted
+  | StatusNoContent
+  | StatusMovedPermanently
+  | StatusFound
+  | StatusSeeOther
+  | StatusNotModified
+  | StatusBadRequest
+  | StatusUnauthorized
+  | StatusForbidden
+  | StatusNotFound
+  | StatusMethodNotAllowed
+  | StatusConflict
+  | StatusUnprocessableEntity
+  | StatusTooManyRequests
+  | StatusInternalServerError
+  | StatusBadGateway
+  | StatusServiceUnavailable
+
+derive instance Eq HttpStatus
+
+statusCode :: HttpStatus -> Int
+statusCode = case _ of
+  StatusOK -> 200
+  StatusCreated -> 201
+  StatusAccepted -> 202
+  StatusNoContent -> 204
+  StatusMovedPermanently -> 301
+  StatusFound -> 302
+  StatusSeeOther -> 303
+  StatusNotModified -> 304
+  StatusBadRequest -> 400
+  StatusUnauthorized -> 401
+  StatusForbidden -> 403
+  StatusNotFound -> 404
+  StatusMethodNotAllowed -> 405
+  StatusConflict -> 409
+  StatusUnprocessableEntity -> 422
+  StatusTooManyRequests -> 429
+  StatusInternalServerError -> 500
+  StatusBadGateway -> 502
+  StatusServiceUnavailable -> 503
 
 getRequestHeader :: String -> ServerM (Maybe String)
 getRequestHeader name = liftEffect (toMaybe <$> runEffectFn1 getRequestHeader_ name)
@@ -50,8 +98,8 @@ setResponseHeader name value = liftEffect (runEffectFn2 setResponseHeader_ name 
 appendResponseHeader :: String -> String -> ServerM Unit
 appendResponseHeader name value = liftEffect (runEffectFn2 appendResponseHeader_ name value)
 
-setResponseStatus :: Int -> ServerM Unit
-setResponseStatus status = liftEffect (runEffectFn1 setResponseStatus_ status)
+setResponseStatus :: HttpStatus -> ServerM Unit
+setResponseStatus status = liftEffect (runEffectFn1 setResponseStatus_ (statusCode status))
 
 getCookie :: String -> ServerM (Maybe String)
 getCookie name = liftEffect (toMaybe <$> runEffectFn1 getCookie_ name)
@@ -63,21 +111,21 @@ deleteCookie :: String -> ServerM Unit
 deleteCookie name = liftEffect (runEffectFn1 deleteCookie_ name)
 
 type ApiResponse =
-  { status :: Int
+  { status :: HttpStatus
   , headers :: Object String
   , body :: String
   }
 
--- | Create a JSON HTTP response from any `Serializable` PureScript value.
-jsonResponse :: forall a. Serializable a => Int -> a -> ApiResponse
+-- | Create a JSON HTTP response from any `Wire`-safe PureScript value.
+jsonResponse :: forall a. Wire a => HttpStatus -> a -> ApiResponse
 jsonResponse status value =
   { status
   , headers: Object.singleton "content-type" "application/json; charset=utf-8"
-  , body: jsonStringify_ value
+  , body: jsonStringify_ (toWire value)
   }
 
 -- | Create a plain-text HTTP response.
-textResponse :: Int -> String -> ApiResponse
+textResponse :: HttpStatus -> String -> ApiResponse
 textResponse status body =
   { status
   , headers: Object.singleton "content-type" "text/plain; charset=utf-8"
@@ -104,9 +152,10 @@ defineApiRoute
    . RouteHandle path params search
   -> ApiRouteSpec params
   -> CompiledApiRouteSpec
-defineApiRoute _ spec =
+defineApiRoute handle spec =
   unsafeCoerce
-    { get: toNullable $ map wrapHandler spec.get
+    { routePath: routePath handle
+    , get: toNullable $ map wrapHandler spec.get
     , post: toNullable $ map wrapHandler spec.post
     , put: toNullable $ map wrapHandler spec.put
     , delete: toNullable $ map wrapHandler spec.delete
@@ -117,7 +166,14 @@ defineApiRoute _ spec =
     -> ApiContext params
     -> Effect (Promise WebResponse)
   wrapHandler fn ctx =
-    fromAff (map toWebResponse_ (unsafeRunServerM (fn ctx)))
+    fromAff (map toRawResponse (unsafeRunServerM (fn ctx)))
+
+  toRawResponse :: ApiResponse -> WebResponse
+  toRawResponse res = toWebResponse_
+    { status: statusCode res.status
+    , headers: res.headers
+    , body: res.body
+    }
 
 foreign import getRequestHeader_ :: EffectFn1 String (Nullable String)
 foreign import getRequestHeaders_ :: Effect (Object String)
@@ -128,5 +184,5 @@ foreign import setResponseStatus_ :: EffectFn1 Int Unit
 foreign import getCookie_ :: EffectFn1 String (Nullable String)
 foreign import setCookie_ :: EffectFn2 String String Unit
 foreign import deleteCookie_ :: EffectFn1 String Unit
-foreign import toWebResponse_ :: ApiResponse -> WebResponse
+foreign import toWebResponse_ :: { status :: Int, headers :: Object String, body :: String } -> WebResponse
 foreign import jsonStringify_ :: forall a. a -> String
