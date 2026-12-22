@@ -20,6 +20,6 @@ it.each(["Server.Db", "App.Server", "TanStack.Start.Server"])("fails the build, 
   write("output/Fns.Auth/index.js", `import * as Server from "../${serverModule}/index.js";\nexport const user = Server.getCookie("user");`);
   write(`output/${serverModule}/index.js`, "export const getCookie = (name) => globalThis.cookies[name];");
 
-  await expect(build({ root, configFile: false, logLevel: "silent", plugins: [purescriptTanStackStart({ autoBuild: false })] }))
+  await expect(build({ root, configFile: false, logLevel: "silent", plugins: [purescriptTanStackStart({ pursOutputDir: "output", autoBuild: false })] }))
     .rejects.toThrow(/Importer: output\/Fns\.Auth\/index\.js/);
 });

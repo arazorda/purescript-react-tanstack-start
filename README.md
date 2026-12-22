@@ -108,9 +108,11 @@ pure $ R.a { href: localizedHref locales French localization, children: [ R.text
 
 This uses TanStack Router's [`rewrite`](https://tanstack.com/router/latest/docs/guide/url-rewrites) option.
 
-## Your own build command
+## Development and builds
 
-By default the plugin runs `spago build` at the start and after each change to a `.purs` file. Set `buildCommand` to run something else both times, for example to use `purs-backend-es` output:
+`vite dev` compiles with `purs` into `output` when you save, and updates the page once the whole build has finished. A compile error shows over the page and keeps its state, also when the first build fails.
+
+`vite build` runs `spago build`. Set `buildCommand` to run something else, for example to use `purs-backend-es` output:
 
 ```ts
 purescriptTanStackStart({
@@ -119,12 +121,9 @@ purescriptTanStackStart({
 }),
 ```
 
-- The command runs in a shell, in `spagoCwd` (the Vite root by default). `spagoPackage` does not apply to it.
-- The page reloads once, after the build succeeds. If it fails, the terminal shows its error and the page stays as it is. If the first build fails, Vite does not start.
-- Vite ignores changes to files in `pursOutputDir` until the build ends. Do not write to that folder from another process.
-- `autoBuild: false` still turns off all builds.
-
-The example uses this option when `PURS_BACKEND_ES=1` is set: `PURS_BACKEND_ES=1 pnpm run dev:example`.
+- The command runs in a shell, in the folder of the spago workspace. `spagoPackage` does not apply to it.
+- `vite dev` does not run it, so development always uses the output of `purs`.
+- `autoBuild: false` turns off all builds.
 
 ## Route and middleware contracts
 

@@ -403,74 +403,60 @@ route = defineStaticRoute Routes.guarded
 });
 
 describe("development rebuilds", () => {
-  // Compiles src/Message.purs into out/Message/index.js the way purs-backend-es does: the
-  // output passes through a broken state, and a second step completes it.
+  // Compiles src/Message.purs the way `purs` does: the output passes through a broken state.
   const compiler = `
 import fs from "node:fs";
-fs.appendFileSync("builds.log", "build\\n");
 const text = fs.readFileSync("src/Message.purs", "utf8").trim();
-fs.mkdirSync("out/Message", { recursive: true });
-fs.writeFileSync("out/Message/index.js", "export const message = ");
-await new Promise((done) => setTimeout(done, 300));
-if (text === "broken") {
-  console.error("Compiler error");
-  process.exit(1);
+const done = (errors) => console.log(JSON.stringify({ warnings: [], errors }));
+if (text !== "broken") {
+  fs.mkdirSync("output/Message", { recursive: true });
+  fs.writeFileSync("output/Message/index.js", "export const message = ");
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  fs.writeFileSync("output/Message/index.js", "export const message = " + JSON.stringify(text) + ";");
+  done([]);
+} else {
+  done([{ filename: "src/Message.purs", position: { startLine: 3, startColumn: 1 }, errorCode: "TypesDoNotUnify", message: "Oh no" }]);
 }
-fs.writeFileSync("out/Message/index.js", "export const message = " + JSON.stringify(text) + ";");
 `;
 
-  const custom = { buildCommand: "node compile.mjs && echo done >> finished.log" };
-
-  async function devServer(run, options = custom) {
-    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "purs-build-command-")));
-    const write = (file, body) => {
+  async function devServer(source, run) {
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "purs-dev-")));
+    const write = (file, body, mode) => {
       fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
-      fs.writeFileSync(path.join(root, file), body);
+      fs.writeFileSync(path.join(root, file), body, { mode });
     };
+    write("spago.yaml", "workspace: {}\n");
     write("compile.mjs", compiler);
-    write("src/Message.purs", "first");
-    write("bin/spago", `#!/bin/sh\n${custom.buildCommand}\n`);
-    fs.chmodSync(path.join(root, "bin/spago"), 0o755);
+    write("src/Message.purs", source);
+    write("bin/spago", "#!/bin/sh\necho 'src/**/*.purs'\n", 0o755);
+    write("bin/purs", "#!/bin/sh\nexec node compile.mjs\n", 0o755);
     vi.stubEnv("PATH", path.join(root, "bin") + path.delimiter + process.env.PATH);
-    const errors = [];
     const server = await createServer({
       root,
       configFile: false,
-      customLogger: {
-        info() {}, warn() {}, warnOnce() {}, clearScreen() {},
-        hasErrorLogged: () => false, hasWarned: false,
-        error: (message) => errors.push(message),
-      },
+      logLevel: "silent",
       server: { port: 0, host: "127.0.0.1" },
-      plugins: [
-        purescriptTanStackStart({
-          pursOutputDir: "out",
-          ...options,
-        })[0],
-      ],
+      plugins: [purescriptTanStackStart()[0]],
     });
     let socket;
     try {
       await server.listen();
       const { port } = server.httpServer.address();
+      const browserModule = async () => (await fetch(`http://127.0.0.1:${port}/output/Message/index.js`)).text();
+      const serverModule = async () => (await server.environments.ssr.runner.import("/output/Message/index.js")).message;
       const reloads = [];
+      const errors = [];
       socket = new WebSocket(`ws://127.0.0.1:${port}/?token=${server.config.webSocketToken}`, "vite-hmr");
+      socket.onmessage = async ({ data }) => {
+        const message = JSON.parse(data);
+        if (message.type === "full-reload") reloads.push(await browserModule());
+        if (message.type === "error") errors.push(message.err);
+      };
       await new Promise((resolve, reject) => {
         socket.onopen = resolve;
         socket.onerror = reject;
       });
-      socket.onmessage = async ({ data }) => {
-        if (JSON.parse(data).type === "full-reload") reloads.push(await browserModule());
-      };
-      const browserModule = async () =>
-        (await fetch(`http://127.0.0.1:${port}/out/Message/index.js`)).text();
-      const serverModule = async () =>
-        (await server.environments.ssr.runner.import("/out/Message/index.js")).message;
-      const lines = (file) => {
-        const full = path.join(root, file);
-        return fs.existsSync(full) ? fs.readFileSync(full, "utf8").trim().split("\n").length : 0;
-      };
-      await run({ write, errors, reloads, browserModule, serverModule, lines });
+      await run({ write, errors, reloads, browserModule, serverModule });
     } finally {
       socket?.close();
       await server.close();
@@ -479,9 +465,8 @@ fs.writeFileSync("out/Message/index.js", "export const message = " + JSON.string
     }
   }
 
-  it.each([["buildCommand", custom], ["spago build", {}]])("%s reloads once, on complete output", async (_, options) => {
-    await devServer(async ({ write, reloads, browserModule, serverModule, lines }) => {
-      expect(lines("finished.log")).toBe(1);
+  it("reloads once, on complete output", async () => {
+    await devServer("first", async ({ write, reloads, browserModule, serverModule }) => {
       expect(await browserModule()).toContain('"first"');
       expect(await serverModule()).toBe("first");
 
@@ -489,22 +474,19 @@ fs.writeFileSync("out/Message/index.js", "export const message = " + JSON.string
       await vi.waitFor(() => expect(reloads).toHaveLength(1), { timeout: 5000 });
       expect(reloads[0]).toContain('"second"');
       expect(await serverModule()).toBe("second");
-      expect(lines("finished.log")).toBe(2);
 
       // Watcher events for the output can arrive after the build.
       await new Promise((done) => setTimeout(done, 500));
       expect(reloads).toHaveLength(1);
-    }, options);
+    });
   }, 15000);
 
-  it("reports a failed rebuild, does not reload, and recovers", async () => {
-    await devServer(async ({ write, errors, reloads, browserModule, lines }) => {
-      await browserModule();
-      write("src/Message.purs", "broken");
-      await vi.waitFor(() => expect(errors.join()).toMatch(/buildCommand .* failed with exit code 1/), { timeout: 5000 });
-      await new Promise((done) => setTimeout(done, 500));
+  it("starts after a failed first build, shows the error in the browser, and recovers", async () => {
+    await devServer("broken", async ({ write, errors, reloads }) => {
+      await vi.waitFor(() => expect(errors).toHaveLength(1), { timeout: 5000 });
+      expect(errors[0].message).toContain("Oh no");
+      expect(errors[0].loc).toMatchObject({ line: 3, column: 1 });
       expect(reloads).toHaveLength(0);
-      expect(lines("builds.log")).toBe(2);
 
       write("src/Message.purs", "fixed");
       await vi.waitFor(() => expect(reloads).toHaveLength(1), { timeout: 5000 });
@@ -512,14 +494,13 @@ fs.writeFileSync("out/Message/index.js", "export const message = " + JSON.string
     });
   }, 15000);
 
-  it("stops startup when the first build fails", () => {
+  it("stops `vite build` when its buildCommand fails", async () => {
     const [plugin] = purescriptTanStackStart({ buildCommand: "exit 3" });
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "purs-build-command-"));
     try {
-      expect(() => plugin.config({ root })).toThrow(/buildCommand "exit 3" failed with exit code 3/);
+      await expect(plugin.config({ root }, { command: "build" })).rejects.toThrow(/buildCommand "exit 3" failed with exit code 3/);
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }
-    expect(() => purescriptTanStackStart({ buildCommand: " " })).toThrow(/non-empty string/);
   });
 });

@@ -915,11 +915,14 @@ export function syncPureScriptRoutes({
   generatedPursFile = path.join(pursSrcDir, "Generated", "Routes.purs"),
   generatedRouterFile = path.join(path.dirname(shimRoutesDir), "router.js"),
   generatedStartFile = path.join(path.dirname(shimRoutesDir), "start.js"),
+  pursOnly = false,
 }) {
   const routes = scanPureScriptRoutes(pursSrcDir);
 
   const pursContent = renderGeneratedRoutesPurs(routes);
   const pursChanged = writeIfChanged(generatedPursFile, pursContent);
+  // `vite dev` writes the rest after the modules it imports are compiled.
+  if (pursOnly) return { routes, pursChanged };
 
   const routerContent = renderGeneratedRouterJs({
     pursSrcDir,

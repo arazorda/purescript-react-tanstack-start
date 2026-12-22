@@ -1,0 +1,191 @@
+// `vite dev`: compiles PureScript when it's saved, and updates the server and the browser
+// once `purs` has written all its output.
+import { spawn } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import { normalizePath } from "vite";
+
+const run = (command, args, cwd, showProgress) =>
+  new Promise((resolve, reject) => {
+    const stdio = ["ignore", "pipe", showProgress ? "inherit" : "ignore"];
+    const child = spawn(command, args, { cwd, shell: process.platform === "win32", stdio });
+    let output = "";
+    child.stdout.on("data", (chunk) => (output += chunk));
+    child.on("error", (error) => reject(error.code === "ENOENT" ? new Error(`${command} isn't on the PATH`) : error));
+    child.on("close", (code) => resolve({ code, output }));
+  });
+
+const describe = ({ filename, position, errorCode, message }) => {
+  const place = [filename, position?.startLine, position?.startColumn].filter(Boolean).join(":");
+  return `${place} ${errorCode}\n\n${message.trimEnd()}`;
+};
+
+// Vite removes the comment before `transform` gets the code.
+const withoutSourceMap = (code) => code.replace(/^\/\/# sourceMappingURL=.*/m, "").trimEnd();
+
+// Runs `action` once a burst of calls is over.
+const settled = (action, delay) => {
+  let timer;
+  return () => {
+    clearTimeout(timer);
+    timer = setTimeout(action, delay);
+  };
+};
+
+/**
+ * `paths()` returns `{ workspace, output, generated }`. `sync({ pursOnly })` writes the
+ * generated files.
+ */
+export function createDevServer({ paths, spagoPackage, autoBuild, sync }) {
+  let sources = [];
+  let sourcesChanged = true;
+  let logger = console;
+  let server;
+  let failure;
+  let failureShown = false;
+  let everCompiled = !autoBuild;
+  let compiling = false;
+  let again = false;
+
+  // The code that each environment was last given.
+  const loaded = {};
+
+  const isOutput = (file) => normalizePath(file).startsWith(`${normalizePath(paths().output)}/`);
+  const isLocal = (glob) => !glob.startsWith(".spago");
+  const folders = () => sources.filter(isLocal).map((glob) => path.resolve(paths().workspace, glob.split("*")[0]));
+  const configFiles = () => [paths().workspace, ...folders().map((folder) => path.dirname(folder))].map((dir) => path.join(dir, "spago.yaml"));
+
+  const findSources = async (showProgress) => {
+    const { workspace } = paths();
+    const selected = spagoPackage ? ["-p", spagoPackage] : [];
+    const { code, output } = await run("spago", ["sources", "--quiet", ...selected], workspace, showProgress);
+    if (code !== 0) throw new Error(`spago sources failed:\n${output}`);
+    sources = output.trim().split(/\r?\n/);
+    const missing = () => sources.some((glob) => !isLocal(glob) && !fs.existsSync(path.resolve(workspace, glob.split("*")[0])));
+    if (missing()) {
+      // Downloads the packages, and then fails if the app has a type error.
+      const install = await run("spago", ["install", ...selected], workspace, showProgress);
+      if (missing()) throw new Error(`spago install failed:\n${install.output}`);
+    }
+    if (fs.existsSync(path.join(workspace, ".spago/BuildInfo.purs"))) sources.push(".spago/BuildInfo.purs");
+    sourcesChanged = false;
+    server?.watcher.add([...folders(), ...configFiles()]);
+  };
+
+  // `purs` itself, because `spago build` is slower. With other `--codegen` targets than
+  // spago uses, each would recompile everything after the other.
+  const runCompiler = async (showProgress) => {
+    sync({ pursOnly: true });
+    if (sourcesChanged) await findSources(showProgress);
+    const { workspace, output: outputDir } = paths();
+    const args = ["compile", "--codegen", "corefn,docs,js,sourcemaps", "--json-errors", "--output", outputDir];
+    const { output } = await run("purs", [...args, ...sources], workspace, showProgress);
+    if (!output.includes("{")) throw new Error(`purs compile failed:\n${output}`);
+    const { warnings, errors } = JSON.parse(output.slice(output.indexOf("{")));
+    for (const warning of warnings) if (isLocal(warning.filename ?? "")) logger.warn(`\n${describe(warning)}`);
+    if (errors.length === 0) {
+      sync();
+      return;
+    }
+    const [{ filename, position }] = errors;
+    const loc = filename && { file: path.resolve(workspace, filename), line: position?.startLine ?? 1, column: position?.startColumn ?? 1 };
+    return { message: errors.map(describe).join("\n\n"), loc };
+  };
+
+  const compile = async (showProgress) => {
+    const found = await runCompiler(showProgress).catch((error) => ({ message: error.message }));
+    failure = found && { ...found, stack: "", plugin: "vite-plugin-purescript-start" };
+    if (failure) logger.error(`\n${failure.message}`);
+  };
+
+  // Vite's client reloads the page at the first update after an error. An empty update
+  // before the error counts as the first one, which keeps the page.
+  const showFailure = (channel) => {
+    channel.send({ type: "update", updates: [] });
+    channel.send({ type: "error", err: failure });
+    failureShown = true;
+  };
+
+  const refresh = () => {
+    let changed = false;
+    // The browser asks the server for the page, so the server comes first.
+    const { client, ...others } = server.environments;
+    for (const environment of [...Object.values(others), client]) {
+      const files = loaded[environment.name] ?? new Map();
+      const changedFiles = [...files].filter(([file, code]) => fs.existsSync(file) && code !== withoutSourceMap(fs.readFileSync(file, "utf8")));
+      for (const [file] of changedFiles) {
+        files.delete(file);
+        environment.moduleGraph.onFileChange(normalizePath(file));
+      }
+      changed ||= changedFiles.length > 0;
+      if (changed) environment.hot.send({ type: "full-reload" });
+    }
+  };
+
+  const update = async () => {
+    again = compiling;
+    if (compiling) return;
+    compiling = true;
+    await compile();
+    compiling = false;
+    if (again) return update();
+    const { client } = server.environments;
+    if (failure) return showFailure(client.hot);
+    if (failureShown) client.hot.send({ type: "update", updates: [] });
+    failureShown = false;
+    refresh();
+    if (!everCompiled) client.hot.send({ type: "full-reload" });
+    everCompiled = true;
+  };
+  const updateSoon = settled(update, 20);
+  const refreshSoon = settled(() => compiling || failure || refresh(), 100);
+
+  const isSource = (file) => {
+    if (file === paths().generated || !folders().some((folder) => file.startsWith(folder))) return false;
+    return file.endsWith(".purs") || (file.endsWith(".js") && fs.existsSync(file.replace(/js$/, "purs")));
+  };
+
+  return {
+    async start() {
+      sync();
+      if (!autoBuild) return;
+      await compile(true);
+      everCompiled = !failure;
+    },
+
+    load(environment, file, code) {
+      if (!isOutput(file)) return;
+      loaded[environment] ??= new Map();
+      loaded[environment].set(file, withoutSourceMap(code));
+    },
+
+    configureServer(devServer) {
+      server = devServer;
+      logger = server.config.logger;
+      if (!autoBuild) return;
+      server.watcher.add([...folders(), ...configFiles()]);
+      server.watcher.on("all", (_, changed) => {
+        const file = path.resolve(changed);
+        if (configFiles().includes(file)) sourcesChanged = true;
+        else if (!isSource(file)) return;
+        updateSoon();
+      });
+      server.environments.client.hot.on("vite:client:connect", (_, client) => failure && showFailure(client));
+      // Until something has compiled there is no app to render, only the error overlay.
+      server.middlewares.use((request, response, next) => {
+        if (everCompiled || !request.headers.accept?.includes("text/html")) return next();
+        response.writeHead(500, { "content-type": "text/html" });
+        response.end(`<script type="module" src="${server.config.base}@vite/client"></script>`);
+      });
+    },
+
+    // A build writes its files one by one. Without this, Vite would load a new module next
+    // to an old one it depends on, or the output of a failed build. The refresh is for a
+    // build by something else, such as `spago build` in a terminal or an editor.
+    hotUpdate({ file }) {
+      if (!isOutput(file)) return;
+      refreshSoon();
+      return [];
+    },
+  };
+}
