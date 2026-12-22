@@ -1,4 +1,3 @@
-import { createElement } from "react";
 import { redirect, notFound } from "@tanstack/react-router";
 
 export function isAborted_(signal) {
@@ -50,15 +49,16 @@ export function makeRouteView_(view) {
   return view;
 }
 
-// Constructing the route happens on both sides. Only React rendering this
-// ssr:false component on the client may force the ClientM thunk.
-export function clientComponent_(factory) {
+export function once_(factory) {
   let Component;
-  return function ClientRoute() {
-    if (typeof window === "undefined") return null;
-    Component ??= factory();
-    return createElement(Component);
-  };
+  return () => (Component ??= factory());
+}
+
+const Nothing = () => null;
+
+export function clientOnce_(factory) {
+  const component = once_(factory);
+  return () => (typeof window === "undefined" ? Nothing : component());
 }
 
 export function withView_(route) {

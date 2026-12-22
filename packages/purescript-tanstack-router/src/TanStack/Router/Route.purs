@@ -121,7 +121,6 @@ import Effect (Effect)
 import Effect.Aff (Aff)
 import Effect.Class (liftEffect)
 import Effect.Uncurried (EffectFn1, EffectFn2, runEffectFn1, runEffectFn2)
-import Effect.Unsafe (unsafePerformEffect)
 import Foreign (Foreign)
 import Foreign.Object (Object)
 import Foreign.Object as Object
@@ -573,7 +572,10 @@ foreign import data CompiledRouteSpec :: Type
 -- | Opaque compiled lazy UI view consumed by generated split-route shims (`*View.purs`).
 foreign import data CompiledRouteView :: Type
 
-foreign import clientComponent_ :: ClientM (ReactComponent {}) -> ReactComponent {}
+-- Run a component factory at most once, on first render. Running it at import would let
+-- one route that reads `window` break every page of the app.
+foreign import once_ :: forall p. Effect (ReactComponent p) -> Effect (ReactComponent p)
+foreign import clientOnce_ :: ClientM (ReactComponent {}) -> Effect (ReactComponent {})
 foreign import isAborted_ :: EffectFn1 AbortSignal Boolean
 foreign import onAbort_ :: EffectFn2 AbortSignal (Effect Unit) (Effect Unit)
 foreign import throwRedirect :: forall r a. Record r -> Effect a
@@ -756,12 +758,12 @@ defineLocalizedRootRoute :: LocalizedRootRouteConfig -> CompiledRouteSpec
 defineLocalizedRootRoute cfg = makeRouteOptions_
   { routePath: "__root__"
   , routeId: "__root__"
-  , component: unsafePerformEffect cfg.component
+  , component: once_ cfg.component
   , head: compileRootHead cfg.head
   , headers: toNullable cfg.headers
-  , pendingComponent: toNullable (map unsafePerformEffect cfg.pendingComponent)
-  , notFoundComponent: toNullable (map unsafePerformEffect cfg.notFoundComponent)
-  , errorComponent: toNullable (map unsafePerformEffect cfg.errorComponent)
+  , pendingComponent: toNullable (map once_ cfg.pendingComponent)
+  , notFoundComponent: toNullable (map once_ cfg.notFoundComponent)
+  , errorComponent: toNullable (map once_ cfg.errorComponent)
   }
 
 type StaticRouteConfig (path :: Symbol) (params :: Row Type) (search :: Type) (ctx :: Row Type) =
@@ -779,7 +781,7 @@ defineStaticRoute
   -> CompiledRouteSpec
 defineStaticRoute handle cfg =
   compileStaticRoute handle (routeSsrOverride handle) Nothing
-    (unsafePerformEffect (cfg.component (staticRouteApi handle))) cfg.lifecycle
+    (once_ (cfg.component (staticRouteApi handle))) cfg.lifecycle
 
 -- | Define a static route with its paired `*Search.purs` codec and no loader.
 defineStaticRouteWithSearch
@@ -791,7 +793,7 @@ defineStaticRouteWithSearch
 defineStaticRouteWithSearch handle cfg =
   compileStaticRoute handle (routeSsrOverride handle)
     (Just (routeSerializeSearch handle <<< routeParseSearch handle))
-    (unsafePerformEffect (cfg.component (staticRouteApi handle))) cfg.lifecycle
+    (once_ (cfg.component (staticRouteApi handle))) cfg.lifecycle
 
 compileStaticRoute
   :: forall path params search ctx ssr
@@ -799,7 +801,7 @@ compileStaticRoute
   => RouteHandle path params search ctx ssr
   -> Maybe Foreign
   -> Maybe (Foreign -> Foreign)
-  -> ReactComponent {}
+  -> Effect (ReactComponent {})
   -> StaticRouteLifecycle params search ctx
   -> CompiledRouteSpec
 compileStaticRoute handle ssr validate component lc =
@@ -814,13 +816,13 @@ compileStaticRoute handle ssr validate component lc =
     , loader: toNullable (Nothing :: Maybe (Foreign -> Effect (Promise WireValue)))
     , head: compileStaticHead lc.head
     , headers: compileStatic lc.headers
-    , pendingComponent: toNullable (map unsafePerformEffect lc.pendingComponent)
+    , pendingComponent: toNullable (map once_ lc.pendingComponent)
     , pendingMs: toNullable lc.pendingMs
     , pendingMinMs: toNullable lc.pendingMinMs
     , staleTime: toNullable lc.staleTime
     , gcTime: toNullable lc.gcTime
-    , notFoundComponent: toNullable (map unsafePerformEffect lc.notFoundComponent)
-    , errorComponent: toNullable (map unsafePerformEffect lc.errorComponent)
+    , notFoundComponent: toNullable (map once_ lc.notFoundComponent)
+    , errorComponent: toNullable (map once_ lc.errorComponent)
     }
 
 type ClientOnlyRouteConfig (path :: Symbol) (params :: Row Type) (search :: Type) (ctx :: Row Type) =
@@ -839,7 +841,7 @@ defineClientOnlyRoute
   -> CompiledRouteSpec
 defineClientOnlyRoute handle cfg =
   compileStaticRoute handle (Just (staticSsrToRaw SSRClientOnly)) Nothing
-    (clientComponent_ (cfg.component (staticRouteApi handle))) cfg.lifecycle
+    (clientOnce_ (cfg.component (staticRouteApi handle))) cfg.lifecycle
 
 type RouteConfig (path :: Symbol) (params :: Row Type) (ctx :: Row Type) (loaderData :: Type) =
   { component :: LoadedRouteApi path params Unit ctx loaderData -> Effect (ReactComponent {})
@@ -1093,10 +1095,10 @@ type RouteViewConfig =
 
 defineRouteView :: RouteViewConfig -> CompiledRouteView
 defineRouteView cfg = makeRouteView_
-  { component: unsafePerformEffect cfg.component
-  , pendingComponent: toNullable (map unsafePerformEffect cfg.pendingComponent)
-  , notFoundComponent: toNullable (map unsafePerformEffect cfg.notFoundComponent)
-  , errorComponent: toNullable (map unsafePerformEffect cfg.errorComponent)
+  { component: once_ cfg.component
+  , pendingComponent: toNullable (map once_ cfg.pendingComponent)
+  , notFoundComponent: toNullable (map once_ cfg.notFoundComponent)
+  , errorComponent: toNullable (map once_ cfg.errorComponent)
   }
 
 -- | Pathless layout route (`Routes/Layout<Name>.purs` -> `_<name>.tsx`).

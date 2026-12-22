@@ -591,24 +591,24 @@ ${cssImports.length > 0 ? cssImports.join("\n") + "\n" : ""}${
       hasCss ? `\nconst __psStyleLinks = [\n${cssLinkEntries.join("\n")}\n];\n` : ""
     }
 function RouteComponent() {
-  return React.createElement(__psRoute.component, null);
+  return React.createElement(__psRoute.component(), null);
 }
 
 function PendingComponent() {
   return __psRoute.pendingComponent
-    ? React.createElement(__psRoute.pendingComponent, null)
+    ? React.createElement(__psRoute.pendingComponent(), null)
     : null;
 }
 
 function NotFoundComponent() {
   return __psRoute.notFoundComponent
-    ? React.createElement(__psRoute.notFoundComponent, null)
+    ? React.createElement(__psRoute.notFoundComponent(), null)
     : null;
 }
 
 function ErrorComponent(props) {
   return __psRoute.errorComponent
-    ? React.createElement(__psRoute.errorComponent, {
+    ? React.createElement(__psRoute.errorComponent(), {
         error: props.error,
         reset: () => props.reset(),
       })
@@ -669,7 +669,7 @@ import { createFileRoute } from "@tanstack/react-router";
 import { route as __psRoute } from "${importSpec}";
 
 function RouteComponent() {
-  return React.createElement(__psRoute.component, null);
+  return React.createElement(__psRoute.component(), null);
 }
 
 export const Route = createFileRoute("${route.routeId}")({
@@ -695,19 +695,19 @@ export const Route = createFileRoute("${route.routeId}")({
     const extraRouteFields = [];
     if (hasPending) {
       extraViewFns.push(`function PendingComponent() {
-  return React.createElement(__psView.pendingComponent, null);
+  return React.createElement(__psView.pendingComponent(), null);
 }`);
       extraRouteFields.push(`  pendingComponent: PendingComponent,`);
     }
     if (hasNotFound) {
       extraViewFns.push(`function NotFoundComponent() {
-  return React.createElement(__psView.notFoundComponent, null);
+  return React.createElement(__psView.notFoundComponent(), null);
 }`);
       extraRouteFields.push(`  notFoundComponent: NotFoundComponent,`);
     }
     if (hasError) {
       extraViewFns.push(`function ErrorComponent(props) {
-  return React.createElement(__psView.errorComponent, {
+  return React.createElement(__psView.errorComponent(), {
     error: props.error,
     reset: () => props.reset(),
   });
@@ -722,7 +722,7 @@ import { route as __psRoute } from "${importSpec}";
 import { view as __psView } from "${viewImportSpec}";
 
 function RouteComponent() {
-  return React.createElement(__psView.component, null);
+  return React.createElement(__psView.component(), null);
 }
 ${extraViewFns.length > 0 ? "\n" + extraViewFns.join("\n\n") + "\n" : ""}
 export const Route = createFileRoute("${route.routeId}")({
@@ -740,24 +740,24 @@ import { createFileRoute } from "@tanstack/react-router";
 import { route as __psRoute } from "${importSpec}";
 
 function RouteComponent() {
-  return React.createElement(__psRoute.component, null);
+  return React.createElement(__psRoute.component(), null);
 }
 
 function PendingComponent() {
   return __psRoute.pendingComponent
-    ? React.createElement(__psRoute.pendingComponent, null)
+    ? React.createElement(__psRoute.pendingComponent(), null)
     : null;
 }
 
 function NotFoundComponent() {
   return __psRoute.notFoundComponent
-    ? React.createElement(__psRoute.notFoundComponent, null)
+    ? React.createElement(__psRoute.notFoundComponent(), null)
     : null;
 }
 
 function ErrorComponent(props) {
   return __psRoute.errorComponent
-    ? React.createElement(__psRoute.errorComponent, {
+    ? React.createElement(__psRoute.errorComponent(), {
         error: props.error,
         reset: () => props.reset(),
       })

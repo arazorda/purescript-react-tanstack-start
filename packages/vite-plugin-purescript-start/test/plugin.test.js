@@ -97,7 +97,7 @@ describe("convention-based PureScript routes", () => {
       // Split route with *View.purs imports __psView separately & omits unused NotFoundComponent
       const postShim = fs.readFileSync(path.join(shimDir, "posts/$postId.tsx"), "utf8");
       expect(postShim).toContain('Routes.Posts.ParamPostIdView/index.js');
-      expect(postShim).toContain("React.createElement(__psView.component, null)");
+      expect(postShim).toContain("React.createElement(__psView.component(), null)");
       expect(postShim).not.toContain("notFoundComponent");
       expect(postShim).toContain("__psRoute.loaderDeps");
 

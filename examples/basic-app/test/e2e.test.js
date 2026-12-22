@@ -182,15 +182,30 @@ describe("router and middleware boundaries", () => {
       component: () => factory,
       lifecycle: Route.defaultStaticLifecycle,
     });
-    expect(route.component()).toBeNull();
+    expect(route.component()()).toBeNull();
     expect(factory).not.toHaveBeenCalled();
     vi.stubGlobal("window", { localStorage: { getItem: vi.fn() } });
     try {
-      expect(route.component().type).toBe(route.component().type);
+      expect(route.component()).toBe(route.component());
       expect(factory).toHaveBeenCalledTimes(1);
     } finally {
       vi.unstubAllGlobals();
     }
+  });
+
+  // Every route module is imported on the server, so a factory that ran on import would
+  // turn a `window` read in one route into a 500 on every page.
+  it("does not run a component factory until its route renders", async () => {
+    const Route = await import("../../../output/TanStack.Router.Route/index.js");
+    const factory = vi.fn(() => window.innerWidth);
+    const view = Route.defineRouteView({
+      component: factory,
+      pendingComponent: new DataMaybe.Just(factory),
+      notFoundComponent: new DataMaybe.Just(factory),
+      errorComponent: new DataMaybe.Just(factory),
+    });
+    expect(factory).not.toHaveBeenCalled();
+    expect(view.component).toThrow("window is not defined");
   });
 
   it("preserves redirect and notFound across two middleware continuations", async () => {
