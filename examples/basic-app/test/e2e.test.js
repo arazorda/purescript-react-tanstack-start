@@ -3,7 +3,9 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { JSDOM, VirtualConsole } from "jsdom";
-import { createMemoryHistory, createRootRoute, createRoute, createRouter } from "@tanstack/react-router";
+import { createElement, useState } from "react";
+import { renderToString } from "react-dom/server";
+import { createMemoryHistory, createRootRoute, createRoute, createRouter, RouterProvider } from "@tanstack/react-router";
 import { defaultSerovalDeserializerPlugins } from "@tanstack/react-start";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -711,6 +713,29 @@ describe("one set of route files in several languages", () => {
       vi.unstubAllGlobals();
       window.close();
     }
+  });
+});
+
+describe("hooks", () => {
+  // A new value on every render would run an effect that depends on it every time.
+  it("return the same search value until the search changes", async () => {
+    const Hooks = await import("../../../output/TanStack.Router.Hooks/index.js");
+    const Route = await import("../../../output/TanStack.Router.Route/index.js");
+    const { index } = await import("../../../output/Generated.Routes/index.js");
+    const seen = [];
+    const component = () => {
+      const [renders, setRenders] = useState(1);
+      seen.push(Hooks.useSearch(Route.hasRouteApiStaticRouteApi)(Route.staticRouteApi(index))());
+      if (renders < 2) setRenders(2);
+      return null;
+    };
+    const root = createRootRoute();
+    const routeTree = root.addChildren([createRoute({ getParentRoute: () => root, path: "/", component })]);
+    const router = createRouter({ routeTree, isServer: true, history: createMemoryHistory({ initialEntries: ["/"] }) });
+    await router.load();
+    renderToString(createElement(RouterProvider, { router }));
+    expect(seen).toHaveLength(2);
+    expect(seen[1]).toBe(seen[0]);
   });
 });
 

@@ -266,6 +266,36 @@ route = defineStaticRoute Routes.guarded
     });
   });
 
+  it.each([
+    ["a helper module", { Page: "route = page", Helpers: "help = 1" }, /Routes\.Helpers has no `route`/],
+    ["a view without its route", { PagView: "view = page" }, /Routes\.PagView belongs to Routes\.Pag, which doesn't exist/],
+    ["two routes with one handle", { "Posts/New": "route = page", PostsNew: "route = page" }, /both be `postsNew`/],
+  ])("explains %s", (_, files, message) => {
+    fixture(({ route, sync }) => {
+      for (const [name, body] of Object.entries(files)) route(name, body);
+      expect(sync).toThrow(message);
+    });
+  });
+
+  it("keeps a page whose name ends like a companion module", () => {
+    fixture(({ route, sync, shims }) => {
+      route("UserSearch", "type Search = {}\nroute = defineStaticRoute Routes.userSearch {}");
+      sync();
+      expect(fs.readdirSync(shims, { recursive: true }).join()).toMatch(/user/);
+    });
+  });
+
+  it("uses a view's pending component that isn't written as `Just`", () => {
+    fixture(({ route, sync, shims }) => {
+      route("Page", "route = defineStaticRoute Routes.page {}");
+      route("PageView", "view = defineRouteView { component: page, pendingComponent: spinner, notFoundComponent:\n  Nothing }");
+      sync();
+      const shim = fs.readFileSync(path.join(shims, "page.tsx"), "utf8");
+      expect(shim).toContain("pendingComponent");
+      expect(shim).not.toContain("notFoundComponent");
+    });
+  });
+
   it("only removes stale generated files and refuses to overwrite handwritten routes", () => {
     fixture(({ root, src, route, write, sync, shims }) => {
       const manual = path.join(shims, "nested/manual.tsx");

@@ -88,9 +88,9 @@ useSearch
    . HasRouteApi api path params search ctx
   => api
   -> Hook UseSearch search
-useSearch api = unsafeHook (routeApiParseSearch api <$> runEffectFn1 useSearch_ (routeApiId api))
+useSearch api = unsafeHook (runEffectFn2 useSearch_ (routeApiParseSearch api) (routeApiId api))
 
-foreign import useSearch_ :: EffectFn1 String Foreign
+foreign import useSearch_ :: forall search. EffectFn2 (Foreign -> search) String search
 
 foreign import data UseOptionalSearch :: Type -> Type
 
@@ -100,9 +100,9 @@ useOptionalSearchFrom
    . RouteHandle path params search ctx ssr
   -> Hook UseOptionalSearch (Maybe search)
 useOptionalSearchFrom handle =
-  unsafeHook (map (routeParseSearch handle) <<< toMaybe <$> runEffectFn1 useOptionalSearch_ (routeId handle))
+  unsafeHook (runEffectFn2 useOptionalSearch_ (map (routeParseSearch handle) <<< toMaybe) (routeId handle))
 
-foreign import useOptionalSearch_ :: EffectFn1 String (Nullable Foreign)
+foreign import useOptionalSearch_ :: forall search. EffectFn2 (Nullable Foreign -> Maybe search) String (Maybe search)
 
 foreign import data UseRouteContext :: Type -> Type
 
@@ -114,9 +114,9 @@ useRouteContext
   => Wire (Record ctx)
   => api
   -> Hook UseRouteContext (Record ctx)
-useRouteContext api = unsafeHook (fromWire <$> runEffectFn1 useRouteContext_ (routeApiId api))
+useRouteContext api = unsafeHook (runEffectFn2 useRouteContext_ fromWire (routeApiId api))
 
-foreign import useRouteContext_ :: EffectFn1 String WireValue
+foreign import useRouteContext_ :: forall ctx. EffectFn2 (WireValue -> Record ctx) String (Record ctx)
 
 foreign import data UseOptionalRouteContext :: Type -> Type
 
@@ -127,9 +127,9 @@ useOptionalRouteContextFrom
   => RouteHandle path params search ctx ssr
   -> Hook UseOptionalRouteContext (Maybe (Record ctx))
 useOptionalRouteContextFrom handle =
-  unsafeHook (map fromWire <<< toMaybe <$> runEffectFn1 useOptionalRouteContext_ (routeId handle))
+  unsafeHook (runEffectFn2 useOptionalRouteContext_ (map fromWire <<< toMaybe) (routeId handle))
 
-foreign import useOptionalRouteContext_ :: EffectFn1 String (Nullable WireValue)
+foreign import useOptionalRouteContext_ :: forall ctx. EffectFn2 (Nullable WireValue -> Maybe (Record ctx)) String (Maybe (Record ctx))
 
 foreign import data UseLoaderData :: Type -> Type
 
@@ -139,9 +139,9 @@ useLoaderData
   :: forall path params search ctx loaderData
    . LoadedRouteApi path params search ctx loaderData
   -> Hook UseLoaderData loaderData
-useLoaderData api = unsafeHook (decodeLoaderWire api <$> runEffectFn1 useLoaderData_ (routeApiId api))
+useLoaderData api = unsafeHook (runEffectFn2 useLoaderData_ (decodeLoaderWire api) (routeApiId api))
 
-foreign import useLoaderData_ :: EffectFn1 String WireValue
+foreign import useLoaderData_ :: forall loaderData. EffectFn2 (WireValue -> loaderData) String loaderData
 
 foreign import data Navigate :: Type
 foreign import data UseNavigate :: Type -> Type
