@@ -40,7 +40,8 @@ try {
   syncPureScriptRoutes({ pursSrcDir: src, pursOutputDir: out, shimRoutesDir: path.join(tmp, "routes") });
 
   compile("Hoisted", `
-import TanStack.Start (GET(..), ServerFn, createServerFn)
+import Data.Tuple (Tuple(..))
+import TanStack.Start (GET(..), ServerFn, createPublicGetFn, createServerFn)
 a :: ServerFn GET Unit String
 a = createServerFn GET { handler: \\_ -> pure "a" }
 b :: ServerFn GET Unit String
@@ -48,16 +49,22 @@ b = createServerFn GET { handler: \\_ -> pure "b" }
 c :: ServerFn GET Unit Int
 c = createServerFn GET { handler: \\_ -> pure 1 }
 d :: ServerFn GET Unit Int
-d = createServerFn GET { handler: \\_ -> pure 2 }`);
+d = createServerFn GET { handler: \\_ -> pure 2 }
+p1 :: ServerFn GET Unit String
+p1 = createPublicGetFn { cacheHeaders: [ Tuple "Cache-Control" "public, s-maxage=60" ], handler: \\_ -> pure "p1" }
+p2 :: ServerFn GET Unit String
+p2 = createPublicGetFn { cacheHeaders: [ Tuple "Cache-Control" "public, s-maxage=60" ], handler: \\_ -> pure "p2" }`);
   const compiled = path.join(out, "Hoisted/index.js");
   const transformed = transformPureScriptStart(fs.readFileSync(compiled, "utf8"), compiled);
-  assert.equal(transformed.code.match(/createServerFn\(\{ method: "GET" \}\)/g)?.length, 4);
+  assert.equal(transformed.code.match(/createServerFn\(\{ method: "GET" \}\)/g)?.length, 6);
+  assert.equal(transformed.code.match(/runPublicServerMToWirePromise/g)?.length, 2);
 
   // Every server/client primitive, compiled by purs and by purs-backend-es, must reach the
   // forms that TanStack Start can split.
   compile("Primitives", `
 import Data.Either (Either(..))
 import Data.Maybe (Maybe(..))
+import Data.Tuple (Tuple(..))
 import Effect.Aff (Aff)
 import Effect.Class (liftEffect)
 import Effect.Console (log)
@@ -90,6 +97,22 @@ rawValidated = createRawServerFn POST
   , inputValidator: safeFromWire
   , handler: \\{ data: input, context } -> pure (textResponse StatusOK (context.tag <> show input.id))
   }
+publicPlain :: ServerFn GET Unit String
+publicPlain = createPublicGetFn
+  { cacheHeaders: [ Tuple "Cache-Control" "public, s-maxage=60" ]
+  , handler: \\_ -> do
+      _ <- getServerEnv "PUBLIC_MODE"
+      _ <- getRequestSignal
+      pure "ok"
+  }
+publicFull :: ServerFn GET { id :: Int } Int
+publicFull = createPublicGetFn
+  { inputValidator: safeFromWire
+  , cacheHeaders: [ Tuple "Cache-Control" "public, s-maxage=60" ]
+  , notFoundCacheHeaders: [ Tuple "Cache-Control" "public, s-maxage=15" ]
+  , handler: \\{ data: input } ->
+      if input.id == 0 then throwServerNotFound else pure input.id
+  }
 serverOnly = createServerOnlyFn \\(name :: String) -> pure name
 clientOnlyFn = createClientOnlyFn \\(line :: String) -> liftEffect (log line)
 isomorphic :: Unit -> Aff (Maybe String)
@@ -99,15 +122,17 @@ isomorphic = createIsomorphicFn { server: \\_ -> getCookie "theme", client: \\_ 
   for (const dir of [out, esOut]) {
     const hoistedFile = path.join(dir, "Hoisted/index.js");
     const hoistedTransformed = transformPureScriptStart(fs.readFileSync(hoistedFile, "utf8"), hoistedFile);
-    assert.equal(hoistedTransformed.code.match(/createServerFn\(\{ method: "GET" \}\)/g)?.length, 4);
+    assert.equal(hoistedTransformed.code.match(/createServerFn\(\{ method: "GET" \}\)/g)?.length, 6);
+    assert.equal(hoistedTransformed.code.match(/runPublicServerMToWirePromise/g)?.length, 2);
 
     const file = path.join(dir, "Primitives/index.js");
     const { code } = transformPureScriptStart(fs.readFileSync(file, "utf8"), file);
     const count = (re) => code.match(re)?.length ?? 0;
-    assert.equal(count(/createServerFn\(\{ method: "GET" \}\)/g), 4);
+    assert.equal(count(/createServerFn\(\{ method: "GET" \}\)/g), 6);
     assert.equal(count(/createServerFn\(\{ method: "POST" \}\)/g), 4);
     assert.equal(count(/runServerMToWebResponse/g), 2);
-    assert.equal(count(/\.validator\(/g), 5);
+    assert.equal(count(/runPublicServerMToWirePromise/g), 2);
+    assert.equal(count(/\.validator\(/g), 6);
     assert.equal(count(/\.middleware\(/g), 4);
     assert.equal(count(/createMiddleware\(\{ type: "(function|request)" \}\)/g), 2);
     assert.equal(count(/createServerOnlyFn\(\(a\)/g), 1);
@@ -291,6 +316,117 @@ import Data.Either (Either(..))
 import TanStack.Start (FormData, POST, ServerFn, createFormServerFn)
 bad :: ServerFn POST FormData String
 bad = createFormServerFn { formValidator: \\_ -> Right unit, inputValidator: \\_ -> Right unit, handler: \\_ -> pure "ok" }`, /only optional field/);
+
+  compile("PublicServerMAndHttpCookies", `
+import Data.Either (Either)
+import Data.Maybe (Maybe)
+import Data.Tuple (Tuple(..))
+import Foreign.Object (Object)
+import TanStack.Start (ApiRequest, ApiResponse, HttpStatus(..), PublicServerM, ServerM, ServerRef, WebResponse, apiRequestCookie, apiRequestCookies, clearCookie, clearCookieWithOptions, createPublicGetFn, createServerRef, defaultSecureCookieOptions, devCookieOptions, emptyResponse, getRequestSignal, getServerEnv, isSecureApiRequest, liftPublicServerM, modifyServerRef, readServerRef, requireServerEnv, throwServerNotFound, webResponseSetCookies, withCookie, withCookieOptions, writeServerRef)
+ref :: ServerRef Int
+ref = createServerRef 0
+pubHelper :: PublicServerM (Either String String)
+pubHelper = do
+  _ <- getRequestSignal
+  _ <- readServerRef ref
+  _ <- writeServerRef 1 ref
+  _ <- modifyServerRef (_ + 1) ref
+  _ <- getServerEnv "A"
+  requireServerEnv "B"
+inServerM :: ServerM (Either String String)
+inServerM = liftPublicServerM pubHelper
+pubFn = createPublicGetFn
+  { cacheHeaders: [ Tuple "Cache-Control" "public, s-maxage=60" ]
+  , notFoundCacheHeaders: [ Tuple "Cache-Control" "public, s-maxage=10" ]
+  , handler: \\_ -> throwServerNotFound :: PublicServerM String
+  }
+cookieChecks :: ApiRequest -> { one :: Maybe String, all :: Object String, secure :: Boolean, res :: ApiResponse }
+cookieChecks req =
+  { one: apiRequestCookie "sid" req
+  , all: apiRequestCookies req
+  , secure: isSecureApiRequest { xForwardedProto: true } req
+  , res: emptyResponse StatusNoContent
+      # withCookie "a" "1"
+      # withCookieOptions "b" "2" (devCookieOptions { path = "/api" })
+      # clearCookie "a"
+      # clearCookieWithOptions "b" (defaultSecureCookieOptions { path = "/api" })
+  }
+readSetCookies :: WebResponse -> Array String
+readSetCookies = webResponseSetCookies`);
+
+  compile("PublicGetRejectsCookieRead", `
+import Data.Maybe (Maybe)
+import Data.Tuple (Tuple(..))
+import TanStack.Start (createPublicGetFn, getCookie)
+bad = createPublicGetFn
+  { cacheHeaders: [ Tuple "Cache-Control" "public" ]
+  , handler: \\_ -> getCookie "session" :: _ (Maybe String)
+  }`, /PublicServerM|ServerM/);
+
+  compile("PublicGetRejectsSetCookie", `
+import Data.Tuple (Tuple(..))
+import TanStack.Start (createPublicGetFn, setCookie)
+bad = createPublicGetFn
+  { cacheHeaders: [ Tuple "Cache-Control" "public" ]
+  , handler: \\_ -> setCookie "session" "x"
+  }`, /PublicServerM|ServerM/);
+
+  compile("PublicGetRejectsSetResponseHeader", `
+import Data.Tuple (Tuple(..))
+import TanStack.Start (createPublicGetFn, setResponseHeader)
+bad = createPublicGetFn
+  { cacheHeaders: [ Tuple "Cache-Control" "public" ]
+  , handler: \\_ -> setResponseHeader "x-foo" "bar"
+  }`, /PublicServerM|ServerM/);
+
+  compile("PublicGetRejectsRequestHeader", `
+import Data.Tuple (Tuple(..))
+import TanStack.Start (createPublicGetFn, getRequestHeader)
+bad = createPublicGetFn
+  { cacheHeaders: [ Tuple "Cache-Control" "public" ]
+  , handler: \\_ -> getRequestHeader "authorization"
+  }`, /PublicServerM|ServerM/);
+
+  compile("PublicGetRejectsMiddleware", `
+import Data.Tuple (Tuple(..))
+import TanStack.Start (createPublicGetFn, noFunctionMiddleware)
+bad = createPublicGetFn
+  { cacheHeaders: [ Tuple "Cache-Control" "public" ]
+  , middleware: noFunctionMiddleware
+  , handler: \\_ -> pure "ok"
+  }`, /do not accept/);
+
+  compile("PublicGetCannotBePost", `
+import Data.Tuple (Tuple(..))
+import TanStack.Start (POST, ServerFn, createPublicGetFn)
+bad :: ServerFn POST Unit String
+bad = createPublicGetFn
+  { cacheHeaders: [ Tuple "Cache-Control" "public" ]
+  , handler: \\_ -> pure "ok"
+  }`, /GET|POST/);
+
+  compile("CannotForgeMonadServer", `
+import Effect.Aff (Aff)
+import Effect.Aff.Class (class MonadAff)
+import Effect.Class (class MonadEffect)
+import TanStack.Start (class MonadServer)
+newtype FakeServer a = FakeServer (Aff a)
+derive newtype instance Functor FakeServer
+derive newtype instance Apply FakeServer
+derive newtype instance Applicative FakeServer
+derive newtype instance Bind FakeServer
+derive newtype instance Monad FakeServer
+derive newtype instance MonadEffect FakeServer
+derive newtype instance MonadAff FakeServer
+instance MonadServer FakeServer where
+  serverToken_ _ = unit`, /ServerToken|Unit|serverToken_|Could not match/);
+
+  compile("ServerEnvDisallowedInPlainAff", `
+import Data.Maybe (Maybe)
+import Effect.Aff (Aff)
+import TanStack.Start (getServerEnv)
+bad :: Aff (Maybe String)
+bad = getServerEnv "SECRET"`, /MonadServer/);
 
   compile("StartContextCollision", `
 import TanStack.Start (FunctionMiddleware, RequestMiddleware, continue, createFunctionMiddleware, createRequestMiddleware, defaultStartOptions, defineStart, singleMiddleware, singleRequestMiddleware)

@@ -4,7 +4,12 @@ import MagicString from "magic-string";
 const SERVER_FN_MODULE_RE = /TanStack\.Start\.ServerFn\/index\.js$/;
 const MIDDLEWARE_MODULE_RE = /TanStack\.Start\.Middleware\/index\.js$/;
 
-const SERVER_RPC_NAMES = new Set(["createServerFn", "createFormServerFn", "createRawServerFn"]);
+const SERVER_RPC_NAMES = new Set([
+  "createServerFn",
+  "createFormServerFn",
+  "createRawServerFn",
+  "createPublicGetFn",
+]);
 
 const SERVER_FN_NAMES = new Set([
   ...SERVER_RPC_NAMES,
@@ -288,6 +293,7 @@ export function transformPureScriptStart(code, id) {
   const ms = new MagicString(code);
   const neededStartImports = new Set();
   let needsAffBridge = false;
+  let needsServerBridge = false;
   let transformed = false;
 
   const assertTopLevelVar = (fnName, node, span) => {
@@ -365,15 +371,32 @@ export function transformPureScriptStart(code, id) {
 
         const isForm = fnName === "createFormServerFn";
         const isRaw = fnName === "createRawServerFn";
-        const method = isForm ? "POST" : detectHttpMethod(args.slice(0, -1), code);
+        const isPublic = fnName === "createPublicGetFn";
+        const method = isForm ? "POST" : isPublic ? "GET" : detectHttpMethod(args.slice(0, -1), code);
         if (!method) {
           failTransform(id, node, `${fnName} requires a static HTTP method (GET or POST).`);
+        }
+        if (!props.handler) {
+          failTransform(id, node, `${fnName} requires a \`handler\` field in its inline record literal.`);
+        }
+        if (isPublic && !props.cacheHeaders) {
+          failTransform(id, node, `createPublicGetFn requires a \`cacheHeaders\` field in its inline record literal.`);
+        }
+        if (isPublic && props.middleware) {
+          failTransform(id, node, `createPublicGetFn does not allow \`middleware\`.`);
         }
         const check = isForm ? "runFormValidatorOrThrow" : "runValidatorOrThrow";
         const validator = isForm ? props.formValidator : props.inputValidator;
         let handlerExpr;
         if (isRaw) {
           handlerExpr = `.handler(async (ctx) => ${serverFnNs}.runServerMToWebResponse((${props.handler})(ctx))())`;
+        } else if (isPublic) {
+          needsServerBridge = true;
+          // The `Wire output` dictionary comes right before the record.
+          const wireOutArg = args[args.length - 2];
+          const wireOutSrc = code.slice(wireOutArg.start, wireOutArg.end);
+          const notFoundHeaders = props.notFoundCacheHeaders ?? "[]";
+          handlerExpr = `.handler(async (ctx) => __tss_Server.runPublicServerMToWirePromise(${wireOutSrc})(${props.cacheHeaders})(${notFoundHeaders})((${props.handler})({ data: ctx.data }))())`;
         } else {
           // The `Wire output` dictionary comes right before the method and the record.
           const wireOutArg = args[args.length - (isForm ? 2 : 3)];
@@ -387,7 +410,7 @@ export function transformPureScriptStart(code, id) {
           span.start,
           span.end,
           `createServerFn({ method: "${method}" })` +
-            (props.middleware ? `.middleware(${props.middleware})` : "") +
+            (!isPublic && props.middleware ? `.middleware(${props.middleware})` : "") +
             (validator ? `.validator((raw) => ${serverFnNs}.${check}(${validator})(raw))` : "") +
             handlerExpr
         );
@@ -558,6 +581,13 @@ export function transformPureScriptStart(code, id) {
       "Control.Promise/index.js"
     );
     imports.push(`import { toAffE as __tss_toAffE } from "${promiseSpec}";`);
+  }
+  if (needsServerBridge) {
+    const serverSpec = serverFnImportSpec.replace(
+      /TanStack\.Start\.ServerFn\/index\.js$/,
+      "TanStack.Start.Server/index.js"
+    );
+    imports.push(`import * as __tss_Server from "${serverSpec}";`);
   }
 
   if (imports.length > 0) {

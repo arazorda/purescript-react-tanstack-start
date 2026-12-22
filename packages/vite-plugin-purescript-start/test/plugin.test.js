@@ -1,4 +1,5 @@
 import { describe, it, expect, vi } from "vitest";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -7,6 +8,7 @@ import {
   syncPureScriptRoutes,
   validateRouteHandleBinding,
 } from "../src/routes.js";
+import { runCli } from "../src/cli.js";
 import { checkSources } from "../src/strict.js";
 import { transformPureScriptStart } from "../src/transform.js";
 import { createServer } from "vite";
@@ -193,6 +195,52 @@ describe("convention-based PureScript routes", () => {
     expect(prot.include.some((re) => re.test("/app/.tanstack-purs/es/routes/index.tsx"))).toBe(true);
     expect(prot.include.some((re) => re.test("/app/node_modules/lodash-es/es/index.js"))).toBe(false);
     expect(prot.include.some((re) => re.test("/workspace/output-es/Routes.Index/index.js"))).toBe(true);
+
+    // Broadened foreign[^/]*\.js pattern matches multi-chunk foreign files in Server.* / *.Server
+    const serverFileRe = prot.client.files.find((f) => f instanceof RegExp);
+    expect(serverFileRe.test("/workspace/output/Server.Db/index.js")).toBe(true);
+    expect(serverFileRe.test("/workspace/output/Server.Db/foreign.js")).toBe(true);
+    expect(serverFileRe.test("/workspace/output/Server.Db/foreign-chunk.js")).toBe(true);
+    expect(serverFileRe.test("/workspace/output/App.Server/foreign_1.js")).toBe(true);
+    expect(serverFileRe.test("/workspace/output/Client.View/foreign.js")).toBe(false);
+  });
+
+  it("supports `purs-start sync` CLI (full sync and --purs-only) and PURS_START_SKIP_BUILD=1", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "purs-ts-cli-"));
+    try {
+      const appDir = path.join(tmp, "apps/web");
+      fs.writeFileSync(path.join(tmp, "spago.yaml"), "workspace: {}\n");
+      fs.mkdirSync(path.join(appDir, "src/Routes"), { recursive: true });
+      fs.writeFileSync(
+        path.join(appDir, "src/Routes/Index.purs"),
+        "module Routes.Index where\nroute = defineRoute Routes.index defaultRoute {}\n"
+      );
+
+      // --purs-only generates Generated/Routes.purs without .tanstack-purs shims
+      const resOnly = runCli(["sync", "--root", appDir, "--purs-only"]);
+      expect(resOnly.command).toBe("sync");
+      expect(fs.existsSync(path.join(appDir, "src/Generated/Routes.purs"))).toBe(true);
+      expect(fs.existsSync(path.join(appDir, ".tanstack-purs/routes/index.tsx"))).toBe(false);
+
+      // Full sync via subprocess CLI generates shims pointing at workspace/output
+      const cliPath = path.resolve(import.meta.dirname, "../src/cli.js");
+      execFileSync(process.execPath, [cliPath, "sync", "--root", appDir], { stdio: "pipe" });
+      expect(fs.existsSync(path.join(appDir, ".tanstack-purs/routes/index.tsx"))).toBe(true);
+
+      // Unknown command throws cleanly
+      expect(() => runCli(["unknown"])).toThrow(/Unknown command/);
+
+      // PURS_START_SKIP_BUILD=1 skips buildCommand while still running sync() and check()
+      vi.stubEnv("PURS_START_SKIP_BUILD", "1");
+      try {
+        const [plugin] = purescriptTanStackStart({ buildCommand: "exit 42" });
+        await expect(plugin.config({ root: appDir }, { command: "build" })).resolves.toBeUndefined();
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
   });
 
   it("supports RootContext, path-bearing parent *Context, layout *Search, and explicit routePattern (dotted & breakout routes)", () => {
@@ -390,6 +438,35 @@ export var getPost = TanStack_Start_ServerFn.createServerFn(TanStack_Start_Serve
     expect(code).toContain('new URL(request.url, "http://localhost").pathname');
     expect(code).toContain("runRequestMiddlewareServer(__isServerFn)");
     expect(code).toContain('createServerFn({ method: "GET" })');
+  });
+
+  it("rewrites createPublicGetFn with server bridge import and rejects middleware / missing cacheHeaders", () => {
+    const src = `
+import * as TanStack_Start_ServerFn from "../TanStack.Start.ServerFn/index.js";
+export var getCatalog = TanStack_Start_ServerFn.createPublicGetFn(dictRow)(dictOpts)(wireString)({
+  cacheHeaders: myCacheHeaders,
+  notFoundCacheHeaders: my404Headers,
+  inputValidator: myValidator,
+  handler: myHandler
+});
+`;
+    const { code } = transformPureScriptStart(src, "/app/output/Catalog/index.js");
+    expect(code).toContain('import * as __tss_Server from "../TanStack.Start.Server/index.js";');
+    expect(code).toContain('createServerFn({ method: "GET" })');
+    expect(code).toContain(".validator((raw) => TanStack_Start_ServerFn.runValidatorOrThrow(myValidator)(raw))");
+    expect(code).toContain("__tss_Server.runPublicServerMToWirePromise(wireString)(myCacheHeaders)(my404Headers)((myHandler)({ data: ctx.data }))()");
+
+    const missingHeaders = `
+import * as TanStack_Start_ServerFn from "../TanStack.Start.ServerFn/index.js";
+export var bad = TanStack_Start_ServerFn.createPublicGetFn(dictRow)(dictOpts)(wireString)({ handler: myHandler });
+`;
+    expect(() => transformPureScriptStart(missingHeaders, "/app/output/Bad/index.js")).toThrow(/cacheHeaders/);
+
+    const withMw = `
+import * as TanStack_Start_ServerFn from "../TanStack.Start.ServerFn/index.js";
+export var bad = TanStack_Start_ServerFn.createPublicGetFn(dictRow)(dictOpts)(wireString)({ cacheHeaders: [], middleware: mw, handler: myHandler });
+`;
+    expect(() => transformPureScriptStart(withMw, "/app/output/Bad/index.js")).toThrow(/does not allow `middleware`/);
   });
 });
 

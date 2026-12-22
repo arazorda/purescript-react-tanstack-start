@@ -9,6 +9,9 @@
     "LICENSE"
   ],
   "types": "./src/index.d.ts",
+  "bin": {
+    "purs-start": "./src/cli.js"
+  },
   "exports": {
     ".": {
       "types": "./src/index.d.ts",

@@ -337,6 +337,226 @@ describe("purescript-react-tanstack-start E2E (production build)", () => {
     expect(appRes.status).toBe(200);
     expect(await appRes.text()).toContain("User-agent: *");
 
+    // Testing helpers: mkTestBytesRequest, withTestServerEnv, runTestPublicServerM, runTestApiRoute
+    const rawBytes = new Uint8Array([1, 2, 3, 250, 255]);
+    const bytesReq = Testing.mkTestBytesRequest({
+      method: "POST",
+      url: "http://localhost:3000/api/webhook",
+      headers: { "content-type": "application/octet-stream" },
+      body: rawBytes,
+    });
+    const echoedBytes = await ControlPromise.fromAff(
+      Testing.runTestServerM(Server.readApiRequestBytes(bytesReq))
+    )();
+    expect(echoedBytes).toEqual(rawBytes);
+
+    // withTestServerEnv sets/unsets env vars and restores on both success and failure
+    const ServerM = await import("../../../output/TanStack.Start.ServerM/index.js");
+    const prevEnvKey = "PS_TEST_SCOPED_ENV_DEMO";
+    const existedBefore = Object.prototype.hasOwnProperty.call(process.env, prevEnvKey);
+    const prevVal = process.env[prevEnvKey];
+    process.env.PS_TEST_KEEP_ENV = "original";
+    try {
+      const envInside = await ControlPromise.fromAff(
+        Testing.withTestServerEnv({
+          [prevEnvKey]: new DataMaybe.Just("scoped-val"),
+          PS_TEST_KEEP_ENV: DataMaybe.Nothing.value,
+        })(
+          Testing.runTestPublicServerM(
+            EffectAff.bindAff.bind(Server.getServerEnv(ServerM.monadServerPublicServerM)(prevEnvKey))((a) =>
+              EffectAff.bindAff.bind(Server.getServerEnv(ServerM.monadServerPublicServerM)("PS_TEST_KEEP_ENV"))((b) =>
+                EffectAff.applicativeAff.pure({ a, b })
+              )
+            )
+          )
+        )
+      )();
+      expect(envInside.a).toBeInstanceOf(DataMaybe.Just);
+      expect(envInside.a.value0).toBe("scoped-val");
+      expect(envInside.b).toBeInstanceOf(DataMaybe.Nothing);
+      expect(process.env[prevEnvKey]).toBe(existedBefore ? prevVal : undefined);
+      expect(process.env.PS_TEST_KEEP_ENV).toBe("original");
+
+      await expect(
+        ControlPromise.fromAff(
+          Testing.withTestServerEnv({ PS_TEST_KEEP_ENV: new DataMaybe.Just("transient") })(
+            EffectAff.monadThrowAff.throwError(new Error("env-boom"))
+          )
+        )()
+      ).rejects.toThrow("env-boom");
+      expect(process.env.PS_TEST_KEEP_ENV).toBe("original");
+    } finally {
+      delete process.env.PS_TEST_KEEP_ENV;
+    }
+
+    // runTestApiRoute & runTestApiRouteWithContext dispatch CompiledApiRouteSpec, return 405+Allow, and run middleware
+    const demoApiSpec = {
+      middleware: [
+        {
+          options: {
+            server: async ({ request, context, next }) => {
+              if (request.headers.get("x-block") === "1") {
+                return new Response("blocked", { status: 403 });
+              }
+              return next({ context: { fromMw: "mw-ok" } });
+            },
+          },
+        },
+      ],
+      get: (ctx) => () =>
+        ControlPromise.fromAff(
+          EffectAff.bindAff.bind(Server.setResponseHeader("x-from-serverm")("yes"))(() =>
+            EffectAff.applicativeAff.pure(
+              Http.toWebResponse(
+                Http.withCookie("c2")("v2")(
+                  Http.withCookie("c1")("v1")(
+                    Http.textResponse(Http.StatusOK.value)(`${ctx.params.id}:${ctx.context.fromMw}:${ctx.context.seeded}`)
+                  )
+                )
+              )
+            )
+          )
+        )(),
+      post: null,
+      put: null,
+      patch: null,
+      delete: null,
+      head: null,
+      options: null,
+    };
+
+    const routeGetRes = await ControlPromise.fromAff(
+      Testing.runTestApiRouteWithContext(demoApiSpec)({
+        params: { id: "42" },
+        request: Testing.mkTestRequest(Testing.defaultTestRequest),
+        context: { seeded: "init" },
+      })
+    )();
+    expect(routeGetRes.status).toBe(200);
+    expect(routeGetRes.headers.get("x-from-serverm")).toBe("yes");
+    expect(Http.webResponseSetCookies(routeGetRes)).toHaveLength(2);
+    expect(await routeGetRes.text()).toBe("42:mw-ok:init");
+
+    const routeBlockedRes = await ControlPromise.fromAff(
+      Testing.runTestApiRoute(demoApiSpec)({
+        params: { id: "42" },
+        request: Testing.mkTestRequest({
+          ...Testing.defaultTestRequest,
+          headers: { "x-block": "1" },
+        }),
+      })
+    )();
+    expect(routeBlockedRes.status).toBe(403);
+    expect(await routeBlockedRes.text()).toBe("blocked");
+
+    const route405Res = await ControlPromise.fromAff(
+      Testing.runTestApiRoute(demoApiSpec)({
+        params: {},
+        request: Testing.mkTestRequest({ ...Testing.defaultTestRequest, method: "DELETE" }),
+      })
+    )();
+    expect(route405Res.status).toBe(405);
+    expect(route405Res.headers.get("allow")).toBe("GET");
+
+    // Pure HTTP cookie helpers & isSecureApiRequest
+    const cookieReq = Testing.mkTestRequest({
+      ...Testing.defaultTestRequest,
+      url: "http://example.com/api/cart",
+      headers: {
+        cookie: 'a=hello%20world; b="quoted=val"; bad=%E0%A4%A; a=second; __proto__=safe',
+        "x-forwarded-proto": "https, http",
+      },
+    });
+    expect(Http.apiRequestCookie("a")(cookieReq)).toEqual(new DataMaybe.Just("hello world"));
+    expect(Http.apiRequestCookie("b")(cookieReq)).toEqual(new DataMaybe.Just("quoted=val"));
+    expect(Http.apiRequestCookie("bad")(cookieReq)).toEqual(new DataMaybe.Just("%E0%A4%A"));
+    expect(Http.apiRequestCookie("missing")(cookieReq)).toBeInstanceOf(DataMaybe.Nothing);
+    const parsedCookies = Http.apiRequestCookies(cookieReq);
+    expect(parsedCookies.a).toBe("hello world");
+    expect(Object.prototype.hasOwnProperty.call(parsedCookies, "__proto__")).toBe(true);
+    expect(Http.isSecureApiRequest({ xForwardedProto: false })(cookieReq)).toBe(false);
+    expect(Http.isSecureApiRequest({ xForwardedProto: true })(cookieReq)).toBe(true);
+    const httpsReq = Testing.mkTestRequest({ ...Testing.defaultTestRequest, url: "https://example.com/" });
+    expect(Http.isSecureApiRequest({ xForwardedProto: false })(httpsReq)).toBe(true);
+
+    const multiCookieRes = Http.toWebResponse(
+      Http.clearCookieWithOptions("session")({ ...Http.devCookieOptions, path: "/shop" })(
+        Http.withCookieOptions("part")("p")({ ...Http.devCookieOptions, partitioned: true })(
+          Http.withCookie("browser_id")("bid-1")(
+            Http.emptyResponse(Http.StatusNoContent.value)
+          )
+        )
+      )
+    );
+    const setCookies = Http.webResponseSetCookies(multiCookieRes);
+    expect(setCookies).toHaveLength(3);
+    expect(setCookies[0]).toBe("browser_id=bid-1; Path=/; HttpOnly; Secure; SameSite=Lax");
+    expect(setCookies[1]).toContain("part=p");
+    expect(setCookies[1]).toContain("Partitioned");
+    expect(setCookies[1]).toContain("Secure");
+    expect(setCookies[2]).toBe("session=; Max-Age=0; Path=/shop; HttpOnly; SameSite=Lax");
+
+    // createPublicGetFn E2E: cache headers attached ONLY on success, short-TTL on NotFound, NEVER on error
+    const pubPostUrl = rpcHandlers.getPublicPostById_createServerFn_handler.url;
+    const pubPayloadOk = await toJSONAsync({ data: { postId: "1" } });
+    const pubOkRes = await fetchApp(
+      serverHandler,
+      `${pubPostUrl}?payload=${encodeURIComponent(JSON.stringify(pubPayloadOk))}`,
+      { headers: { "x-tsr-serverfn": "true", accept: "application/json" } }
+    );
+    expect(pubOkRes.status).toBe(200);
+    expect(pubOkRes.headers.get("cache-control")).toBe("public, max-age=60, s-maxage=300");
+    expect(pubOkRes.headers.get("vercel-cdn-cache-control")).toBe(
+      "public, s-maxage=300, stale-while-revalidate=600"
+    );
+
+    const pubPayloadNf = await toJSONAsync({ data: { postId: "999" } });
+    const pubNfRes = await fetchApp(
+      serverHandler,
+      `${pubPostUrl}?payload=${encodeURIComponent(JSON.stringify(pubPayloadNf))}`,
+      { headers: { "x-tsr-serverfn": "true", accept: "application/json" } }
+    );
+    expect(pubNfRes.status).toBe(404);
+    expect(pubNfRes.headers.get("cache-control")).toBe("public, max-age=0, s-maxage=30");
+    expect(pubNfRes.headers.get("vercel-cdn-cache-control")).toBeNull();
+
+    // Verify client RPC decoding of createPublicGetFn NotFoundError via callServerFn
+    const rpcPubPost = await createRpcTestClient(
+      serverHandler,
+      rpcHandlers.getPublicPostById_createServerFn_handler,
+      "GET"
+    );
+    const postIdWire = record({ postId: Serializable.wireString });
+    const postWireDict = record({ id: Serializable.wireString, title: Serializable.wireString, body: Serializable.wireString });
+    const pubNfEither = await ControlPromise.fromAff(
+      ServerFnMod.callServerFn(ServerFnMod.serverFnInput(postIdWire))(postWireDict)(rpcPubPost)({ postId: "999" })
+    )();
+    expect(pubNfEither).toBeInstanceOf(DataEither.Left);
+    expect(pubNfEither.value0).toBeInstanceOf(ServerFnMod.NotFoundError);
+
+    const pubFailUrl = rpcHandlers.getPublicFailingFn_createServerFn_handler.url;
+    const pubPayloadEmpty = await toJSONAsync({ data: undefined });
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const pubFailRes = await fetchApp(
+        serverHandler,
+        `${pubFailUrl}?payload=${encodeURIComponent(JSON.stringify(pubPayloadEmpty))}`,
+        { headers: { "x-tsr-serverfn": "true", accept: "application/json" } }
+      );
+      expect(pubFailRes.status).toBe(500);
+      expect(pubFailRes.headers.get("cache-control")).toBeNull();
+      expect(pubFailRes.headers.get("vercel-cdn-cache-control")).toBeNull();
+
+      // Rejects Set-Cookie in public cacheHeaders
+      await expect(
+        Server.runPublicServerMToWirePromise(Serializable.wireString)([
+          new DataTuple.Tuple("Set-Cookie", "sid=bad"),
+        ])([])(EffectAff.applicativeAff.pure("ok"))()
+      ).rejects.toThrow();
+    } finally {
+      errSpy.mockRestore();
+    }
+
     const rpcGetPost = await createRpcTestClient(serverHandler, rpcHandlers.getPostById_createServerFn_handler, "GET");
     const postWire = await rpcGetPost({ data: { postId: "1" } });
     expect(postWire.__ps).toBe("J");

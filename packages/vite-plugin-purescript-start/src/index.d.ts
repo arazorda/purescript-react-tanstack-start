@@ -17,7 +17,7 @@ export interface PureScriptTanStackStartOptions {
   generatedDir?: string;
   /** Spago workspace package to build (passed to `spago -p`). */
   spagoPackage?: string;
-  /** Compile PureScript automatically in `vite dev` and `vite build`. Defaults to `true`. */
+  /** Compile PureScript automatically in `vite dev` and `vite build`. Defaults to `true`. Set `PURS_START_SKIP_BUILD=1` to skip the `vite build` compile step when pre-built. */
   autoBuild?: boolean;
   /** Custom shell command replacing `spago build` during `vite build` (runs in spago workspace). */
   buildCommand?: string;

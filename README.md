@@ -239,7 +239,8 @@ Each module under `src/Routes` is a page or an API route. The plugin writes `Gen
 - **Input:** without `inputValidator` a server function takes `Unit`. `safeFromWire` checks that the input has the right type. Anyone can call a server function with any input, so check permissions in the function itself.
 - **`GET` or `POST`:** the types can't tell whether a function writes. A `GET` can run without a click, for example when a link is preloaded, and browsers can repeat it. Use `POST` for anything that changes data.
 - **Errors:** a call returns `Left` with a `ValidationError`, `HttpError`, `ServerError`, `RedirectError` or `NotFoundError`. An uncaught error is logged on the server, and in production the browser only gets a general message. Return failures that the user should see as data.
-- **Headers, cancel & raw HTTP:** `callServerFnWith` / `useServerFnWith` pass custom `headers` and `signal` (`callServerFnWithSignal` is a shorthand). Use `createRawServerFn` to return a binary, streaming, SSE, or custom `ApiResponse` (`bytesResponse`, `streamResponse`, `sseResponse`, `htmlResponse`, `redirectResponse`, `appendApiResponseHeader`), or return `RawStream` for binary/text streaming.
+- **Headers, cancel & raw HTTP:** `callServerFnWith` / `useServerFnWith` pass custom `headers` and `signal` (`callServerFnWithSignal` is a shorthand). Use `createRawServerFn` to return a binary, streaming, SSE, or custom `ApiResponse` (`bytesResponse`, `streamResponse`, `sseResponse`, `htmlResponse`, `redirectResponse`, `appendApiResponseHeader`, `withCookie`, `withCookieOptions`, `clearCookie`, `clearCookieWithOptions`, `apiRequestCookie`, `apiRequestCookies`, `isSecureApiRequest`), or return `RawStream` for binary/text streaming.
+- **Public CDN-cacheable `GET` server functions:** `createPublicGetFn` runs its handler in `PublicServerM` (which allows `getServerEnv`, `readServerRef`, `getRequestSignal`, `throwServerNotFound`, and `MonadAff`, while statically forbidding cookies, request headers, response-header mutation, and `middleware`). `cacheHeaders` are attached only after the handler succeeds, optional `notFoundCacheHeaders` are attached only on `throwServerNotFound`, and errors never receive cache headers. Use `liftPublicServerM` to call a `PublicServerM` helper from `ServerM`.
 - **Middleware & global context:** `createFunctionMiddleware` and `createRequestMiddleware` add typed fields to `context` and can inspect/modify downstream response headers on `NextResult`. Use `defineStart` (or `defineStartWith` when global `functionMiddleware` depends on global `requestMiddleware` context) in `src/Start.purs` to export an unforgeable `StartContext` token for `getGlobalRequestContext`, `globalRequestMiddleware`, and `globalFunctionMiddleware`. Attach per-route server middleware to page, layout, or root routes with `withServerMiddleware`.
 - **Other sites** can't call your server functions. This check does not cover API routes.
 
@@ -319,9 +320,10 @@ purescriptTanStackStart({
 }),
 ```
 
-- The command runs in a shell, in the folder of the spago workspace. `spagoPackage` does not apply to it.
+- The command runs in a shell, in the folder of the spago workspace. `spagoPackage` does not apply to it — pass `-p <pkg>` inside `buildCommand` if you only need one package.
 - `vite dev` does not run it, so development always uses the output of `purs`.
 - `autoBuild: false` turns off all builds.
+- In monorepo or CI scripts that compile PureScript before `vite build`, run `pnpm exec purs-start sync --purs-only` to generate `Generated/Routes.purs` first, then run `PURS_START_SKIP_BUILD=1 vite build` to skip re-running `spago build` / `buildCommand` while still syncing shims and running `strict` checks.
 
 ## Code that the types can't check
 
@@ -336,7 +338,7 @@ Once you have reviewed a module, allow it with `strict: { allow: ["My.Module", "
 
 ## Testing
 
-- **PureScript unit tests (`test/`):** import `TanStack.Start.Testing` for `mkTestRequest`, `runTestServerM`, `runTestServerMWithRequest`, and `runTestApiHandler` (executes inside a real TanStack Start request scope so `getCookie`/`getRequestHeader`/`setResponseHeader` work).
+- **PureScript unit tests (`test/`):** import `TanStack.Start.Testing` for `mkTestRequest`, `mkTestBytesRequest`, `withTestServerEnv`, `runTestServerM`, `runTestPublicServerM`, `runTestServerMWithRequest`, `runTestApiHandler`, `runTestApiRoute`, and `runTestApiRouteWithContext` (executes inside a real TanStack Start request scope so `getCookie`/`getRequestHeader`/`setResponseHeader` work).
 - **Vitest integration tests:** import `{ fetchApp, createRpcTestClient } from "vite-plugin-purescript-start/testing"` to exercise built SSR pages, API routes, and server functions.
 
 ## Your own types in loader data and server functions

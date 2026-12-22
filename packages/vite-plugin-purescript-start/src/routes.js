@@ -1,6 +1,18 @@
 import fs from "node:fs";
 import path from "node:path";
 
+/**
+ * Walk upward from `from` to find the nearest Spago workspace root (`spago.yaml`
+ * containing a `workspace:` section). Falls back to `path.resolve(from)`.
+ */
+export function findSpagoWorkspace(from) {
+  for (let dir = path.resolve(from); ; dir = path.dirname(dir)) {
+    const file = path.join(dir, "spago.yaml");
+    if (fs.existsSync(file) && /^workspace:/m.test(fs.readFileSync(file, "utf8"))) return dir;
+    if (dir === path.dirname(dir)) return path.resolve(from);
+  }
+}
+
 function toKebab(str) {
   return str
     .replace(/([a-z0-9])([A-Z])/g, "$1-$2")

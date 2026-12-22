@@ -11,9 +11,18 @@ module TanStack.Start.Http
   , apiRequestUrl
   , apiRequestHeader
   , apiRequestHeaders
+  , apiRequestCookie
+  , apiRequestCookies
+  , isSecureApiRequest
   , apiRequestSignal
   , apiRequestSearchParam
   , apiRequestBodyStream
+  , SameSitePolicy(..)
+  , CookieOptions
+  , RawCookieOptions
+  , defaultSecureCookieOptions
+  , devCookieOptions
+  , encodeCookieOptions
   , ApiResponseBody(..)
   , ApiResponse
   , WebResponse
@@ -21,6 +30,7 @@ module TanStack.Start.Http
   , webResponseOk
   , webResponseHeader
   , webResponseHeaders
+  , webResponseSetCookies
   , readWebResponseText
   , readWebResponseBytes
   , webResponseBodyStream
@@ -39,6 +49,10 @@ module TanStack.Start.Http
   , emptyResponse
   , withResponseHeader
   , appendApiResponseHeader
+  , withCookie
+  , withCookieOptions
+  , clearCookie
+  , clearCookieWithOptions
   , toWebResponse
   ) where
 
@@ -48,9 +62,10 @@ import Control.Promise (Promise, toAffE)
 import Data.Array as Array
 import Data.ArrayBuffer.Types (Uint8Array)
 import Data.Either (Either(..))
-import Data.Function.Uncurried (Fn2, runFn2)
+import Data.Function.Uncurried (Fn2, Fn3, runFn2, runFn3)
+import Data.JSDate (JSDate)
 import Data.Maybe (Maybe(..))
-import Data.Nullable (Nullable, toMaybe)
+import Data.Nullable (Nullable, toMaybe, toNullable)
 import Data.String as String
 import Data.Tuple (Tuple(..))
 import Effect.Aff (Aff)
@@ -157,6 +172,90 @@ apiRequestHeader name req = toMaybe (runFn2 apiRequestHeader_ name req)
 apiRequestHeaders :: ApiRequest -> Object String
 apiRequestHeaders = apiRequestHeaders_
 
+-- | Parse all cookies from the request's `Cookie` header.
+apiRequestCookies :: ApiRequest -> Object String
+apiRequestCookies req = case apiRequestHeader "cookie" req of
+  Nothing -> parseCookieHeader_ ""
+  Just raw -> parseCookieHeader_ raw
+
+-- | Look up a single cookie by name from the request's `Cookie` header.
+apiRequestCookie :: String -> ApiRequest -> Maybe String
+apiRequestCookie name req = case apiRequestHeader "cookie" req of
+  Nothing -> Nothing
+  Just raw -> toMaybe (runFn2 lookupCookieHeader_ name raw)
+
+-- | Return whether the request arrived over HTTPS. Pass `{ xForwardedProto: true }` only
+-- | behind a trusted reverse proxy or CDN (matches `getRequestProtocol`).
+isSecureApiRequest :: { xForwardedProto :: Boolean } -> ApiRequest -> Boolean
+isSecureApiRequest opts req = runFn2 isSecureApiRequest_ opts req
+
+-- | Exhaustive `SameSite` policy ADT making the browser-invalid combination
+-- | `SameSite=None` without `Secure=true` unrepresentable.
+data SameSitePolicy
+  = SameSiteStrict
+  | SameSiteLax
+  | SameSiteNoneSecure
+
+derive instance Eq SameSitePolicy
+
+type CookieOptions =
+  { httpOnly :: Boolean
+  , secure :: Boolean
+  , sameSite :: SameSitePolicy
+  , path :: String
+  , domain :: Maybe String
+  , maxAge :: Maybe Int
+  , expires :: Maybe JSDate
+  , partitioned :: Boolean
+  }
+
+-- | Secure cookie defaults (`httpOnly: true`, `secure: true`, `sameSite: SameSiteLax`, `path: "/"`).
+defaultSecureCookieOptions :: CookieOptions
+defaultSecureCookieOptions =
+  { httpOnly: true
+  , secure: true
+  , sameSite: SameSiteLax
+  , path: "/"
+  , domain: Nothing
+  , maxAge: Nothing
+  , expires: Nothing
+  , partitioned: false
+  }
+
+-- | Cookie defaults for non-HTTPS local development (`secure: false`). Use `defaultSecureCookieOptions` in production.
+devCookieOptions :: CookieOptions
+devCookieOptions = defaultSecureCookieOptions { secure = false }
+
+type RawCookieOptions =
+  { httpOnly :: Boolean
+  , secure :: Boolean
+  , sameSite :: String
+  , path :: String
+  , domain :: Nullable String
+  , maxAge :: Nullable Int
+  , expires :: Nullable JSDate
+  , partitioned :: Boolean
+  }
+
+encodeCookieOptions :: CookieOptions -> RawCookieOptions
+encodeCookieOptions opts =
+  let
+    sameSiteStr = case opts.sameSite of
+      SameSiteStrict -> "strict"
+      SameSiteLax -> "lax"
+      SameSiteNoneSecure -> "none"
+    effectiveSecure = opts.secure || opts.partitioned || opts.sameSite == SameSiteNoneSecure
+  in
+    { httpOnly: opts.httpOnly
+    , secure: effectiveSecure
+    , sameSite: sameSiteStr
+    , path: opts.path
+    , domain: toNullable opts.domain
+    , maxAge: toNullable opts.maxAge
+    , expires: toNullable opts.expires
+    , partitioned: opts.partitioned
+    }
+
 apiRequestSignal :: ApiRequest -> AbortSignal
 apiRequestSignal = apiRequestSignal_
 
@@ -194,6 +293,10 @@ webResponseHeader name res = toMaybe (runFn2 webResponseHeader_ name res)
 
 webResponseHeaders :: WebResponse -> Object String
 webResponseHeaders = webResponseHeaders_
+
+-- | Read all `Set-Cookie` header values from a `WebResponse` without Fetch's comma-joining.
+webResponseSetCookies :: WebResponse -> Array String
+webResponseSetCookies = webResponseSetCookies_
 
 readWebResponseText :: WebResponse -> Aff String
 readWebResponseText res = toAffE (runEffectFn1 readWebResponseText_ res)
@@ -310,6 +413,25 @@ appendApiResponseHeader :: String -> String -> ApiResponse -> ApiResponse
 appendApiResponseHeader name value res =
   res { headers = Array.snoc res.headers (Tuple name value) }
 
+-- | Append a `Set-Cookie` header to an `ApiResponse` using `defaultSecureCookieOptions`.
+withCookie :: String -> String -> ApiResponse -> ApiResponse
+withCookie name value = withCookieOptions name value defaultSecureCookieOptions
+
+-- | Append a `Set-Cookie` header to an `ApiResponse` with explicit `CookieOptions`.
+-- | Preserves existing `Set-Cookie` headers so multiple cookies can be set on one response.
+withCookieOptions :: String -> String -> CookieOptions -> ApiResponse -> ApiResponse
+withCookieOptions name value opts =
+  appendApiResponseHeader "set-cookie" (runFn3 serializeSetCookie_ name value (encodeCookieOptions opts))
+
+-- | Append a `Set-Cookie` clearing header (`Max-Age=0`) using `defaultSecureCookieOptions`.
+clearCookie :: String -> ApiResponse -> ApiResponse
+clearCookie name = clearCookieWithOptions name defaultSecureCookieOptions
+
+-- | Append a `Set-Cookie` clearing header (`Max-Age=0`, omitting `Expires`) with explicit `CookieOptions`.
+clearCookieWithOptions :: String -> CookieOptions -> ApiResponse -> ApiResponse
+clearCookieWithOptions name opts =
+  withCookieOptions name "" (opts { maxAge = Just 0, expires = Nothing })
+
 toWebResponse :: ApiResponse -> WebResponse
 toWebResponse res = toWebResponse_
   { status: statusCode res.status
@@ -328,6 +450,10 @@ foreign import apiRequestMethod_ :: ApiRequest -> String
 foreign import apiRequestUrl_ :: ApiRequest -> String
 foreign import apiRequestHeader_ :: Fn2 String ApiRequest (Nullable String)
 foreign import apiRequestHeaders_ :: ApiRequest -> Object String
+foreign import parseCookieHeader_ :: String -> Object String
+foreign import lookupCookieHeader_ :: Fn2 String String (Nullable String)
+foreign import isSecureApiRequest_ :: Fn2 { xForwardedProto :: Boolean } ApiRequest Boolean
+foreign import serializeSetCookie_ :: Fn3 String String RawCookieOptions String
 foreign import apiRequestSignal_ :: ApiRequest -> AbortSignal
 foreign import apiRequestSearchParam_ :: Fn2 String ApiRequest (Nullable String)
 foreign import apiRequestBodyStream_ :: ApiRequest -> Nullable ByteStream
@@ -335,6 +461,7 @@ foreign import webResponseStatus_ :: WebResponse -> Int
 foreign import webResponseOk_ :: WebResponse -> Boolean
 foreign import webResponseHeader_ :: Fn2 String WebResponse (Nullable String)
 foreign import webResponseHeaders_ :: WebResponse -> Object String
+foreign import webResponseSetCookies_ :: WebResponse -> Array String
 foreign import readWebResponseText_ :: EffectFn1 WebResponse (Promise String)
 foreign import readWebResponseBytes_ :: EffectFn1 WebResponse (Promise Uint8Array)
 foreign import webResponseBodyStream_ :: WebResponse -> Nullable ByteStream

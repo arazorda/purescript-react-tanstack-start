@@ -7,6 +7,8 @@ module Functions.Notes
   , addNote
   , addNoteForm
   , getPostById
+  , getPublicPostById
+  , getPublicFailingFn
   , getCurrentSession
   , setDemoSessionCookie
   , redirectToAboutFn
@@ -22,12 +24,15 @@ import Data.Array as Array
 import Data.Either (Either(..))
 import Data.Maybe (Maybe(..), isJust)
 import Data.String (trim)
+import Data.Tuple (Tuple(..))
+import Effect.Aff (throwError)
 import Effect.Class (liftEffect)
+import Effect.Exception (error)
 import Generated.Routes as Routes
 import Routes.LayoutAuthenticatedContext (SessionUser)
-import Server.SecretStore (Note, Post, appendNote, lookupPost, readNotes, readServerMeta)
+import Server.SecretStore (Note, Post, appendNote, lookupPost, lookupPublicPost, readNotes, readServerMeta)
 import TanStack.Router (createByteStream, redirectTo, safeFromWire)
-import TanStack.Start (FormData, FormValidator, FunctionMiddleware, GET(..), HttpStatus(..), InputValidator, POST(..), RawServerFn, RawStream, ServerFn, composeMiddleware, continue, createFormServerFn, createFunctionMiddleware, createRawServerFn, createServerFn, getCookie, getServerEnv, jsonResponse, rawTextStream, readFormField, setCookie, setResponseHeader, singleMiddleware, textResponse, throwServerRedirect)
+import TanStack.Start (FormData, FormValidator, FunctionMiddleware, GET(..), HttpStatus(..), InputValidator, POST(..), RawServerFn, RawStream, ServerFn, composeMiddleware, continue, createFormServerFn, createFunctionMiddleware, createPublicGetFn, createRawServerFn, createServerFn, getCookie, getServerEnv, jsonResponse, rawTextStream, readFormField, setCookie, setResponseHeader, singleMiddleware, textResponse, throwServerNotFound, throwServerRedirect)
 
 type NotesPayload =
   { notes :: Array Note
@@ -112,6 +117,37 @@ getPostById =
   createServerFn GET
     { inputValidator: validatePostId
     , handler: \{ data: input } -> lookupPost input.postId
+    }
+
+-- | Public, CDN-cacheable GET server function running in `PublicServerM`.
+-- | Cache headers are attached ONLY after the handler succeeds; short-TTL 404 headers
+-- | are attached on `throwServerNotFound`.
+getPublicPostById :: ServerFn GET { postId :: String } Post
+getPublicPostById =
+  createPublicGetFn
+    { inputValidator: validatePostId
+    , cacheHeaders:
+        [ Tuple "Cache-Control" "public, max-age=60, s-maxage=300"
+        , Tuple "Vercel-CDN-Cache-Control" "public, s-maxage=300, stale-while-revalidate=600"
+        ]
+    , notFoundCacheHeaders:
+        [ Tuple "Cache-Control" "public, max-age=0, s-maxage=30"
+        ]
+    , handler: \{ data: input } ->
+        lookupPublicPost input.postId >>= case _ of
+          Just post -> pure post
+          Nothing -> throwServerNotFound
+    }
+
+-- | Public GET server function that fails so E2E tests can verify cache headers are NOT attached on error.
+getPublicFailingFn :: ServerFn GET Unit String
+getPublicFailingFn =
+  createPublicGetFn
+    { cacheHeaders:
+        [ Tuple "Cache-Control" "public, s-maxage=300"
+        , Tuple "Vercel-CDN-Cache-Control" "public, s-maxage=300"
+        ]
+    , handler: \_ -> throwError (error "db-down")
     }
 
 -- | Read authenticated session user from secure HttpOnly cookie (`ps_demo_user`).

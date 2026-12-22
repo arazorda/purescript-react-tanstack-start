@@ -10,6 +10,7 @@ module Server.SecretStore
   , appendNote
   , readServerMeta
   , lookupPost
+  , lookupPublicPost
   ) where
 
 import Prelude
@@ -22,7 +23,7 @@ import Data.Tuple (Tuple(..))
 import Foreign.Object (Object)
 import Foreign.Object as Object
 import Node.Process as Process
-import TanStack.Start (ServerM, ServerRef, createServerRef, modifyServerRef, readServerRef)
+import TanStack.Start (PublicServerM, ServerM, ServerRef, createServerRef, liftPublicServerM, modifyServerRef, readServerRef)
 
 type Note =
   { id :: Int
@@ -84,5 +85,8 @@ readServerMeta = do
     , secretLength: String.length serverOnlySecret
     }
 
+lookupPublicPost :: String -> PublicServerM (Maybe Post)
+lookupPublicPost id = pure (Object.lookup id posts)
+
 lookupPost :: String -> ServerM (Maybe Post)
-lookupPost id = pure (Object.lookup id posts)
+lookupPost = liftPublicServerM <<< lookupPublicPost

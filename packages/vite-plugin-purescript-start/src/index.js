@@ -5,6 +5,7 @@ import { createDevServer } from "./dev.js";
 import { refreshPlugin } from "./refresh.js";
 import { checkSources } from "./strict.js";
 import {
+  findSpagoWorkspace,
   scanPureScriptRoutes,
   syncPureScriptRoutes,
   validateRouteHandleBinding,
@@ -36,7 +37,7 @@ export const importProtection = (folders) => ({
   client: {
     specifiers: [/^node:/],
     // `Server`, `Server.*` and `*.Server`, which includes `TanStack.Start.Server`.
-    files: ["**/*.server.*", /\/(Server(\.[\w']+)*|[\w.']+\.Server)\/(index|foreign)\.js$/],
+    files: ["**/*.server.*", /\/(Server(\.[\w']+)*|[\w.']+\.Server)\/(index|foreign[^/]*)\.js$/],
   },
 });
 
@@ -57,12 +58,9 @@ export function mergeImportProtection(base, override) {
   };
 }
 
-const findWorkspace = (from) => {
-  for (let dir = path.resolve(from); ; dir = path.dirname(dir)) {
-    const file = path.join(dir, "spago.yaml");
-    if (fs.existsSync(file) && /^workspace:/m.test(fs.readFileSync(file, "utf8"))) return dir;
-    if (dir === path.dirname(dir)) return path.resolve(from);
-  }
+const isSkipBuildEnv = () => {
+  const value = process.env.PURS_START_SKIP_BUILD;
+  return value === "1" || value === "true";
 };
 
 /**
@@ -101,7 +99,7 @@ export function purescriptTanStackStart(options = {}) {
   const builtKeys = new Set();
 
   const resolvePaths = (root, dev) => {
-    const workspace = findWorkspace(root);
+    const workspace = findSpagoWorkspace(root);
     const pursOutput = path.join(workspace, "output");
     paths = {
       root: path.resolve(root),
@@ -130,7 +128,7 @@ export function purescriptTanStackStart(options = {}) {
 
   const build = () => {
     const key = `${paths.workspace}::${buildCommand ?? spagoPackage ?? ""}`;
-    if (!autoBuild || builtKeys.has(key)) return;
+    if (!autoBuild || isSkipBuildEnv() || builtKeys.has(key)) return;
     const options = { cwd: paths.workspace, stdio: "inherit" };
     const label = buildCommand ? `buildCommand "${buildCommand}"` : "spago build";
     const { error, status, signal } = buildCommand

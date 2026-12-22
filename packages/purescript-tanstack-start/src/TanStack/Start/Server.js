@@ -20,6 +20,7 @@ import {
   deleteCookie,
 } from "@tanstack/react-start/server";
 import { getGlobalStartContext } from "@tanstack/react-start";
+import { isNotFound } from "@tanstack/react-router";
 
 function defineOwn(obj, key, value) {
   if (key === "__proto__") {
@@ -182,4 +183,57 @@ export function readApiRequestFormData_(mkLeft, mkRight, req) {
     .formData()
     .then((fd) => mkRight(fd))
     .catch((err) => mkLeft(err && err.message ? String(err.message) : "Invalid FormData body"));
+}
+
+const isPublicError = Symbol.for("purescript-tanstack-start/public-error");
+
+function assertPublicCacheHeaders(headers) {
+  for (let i = 0; i < headers.length; i++) {
+    if (String(headers[i].name).toLowerCase() === "set-cookie") {
+      throw new Error("Public GET server functions cannot set Set-Cookie headers.");
+    }
+  }
+}
+
+function applyPublicCacheHeaders(headers) {
+  for (let i = 0; i < headers.length; i++) {
+    setResponseHeader(headers[i].name, headers[i].value);
+  }
+}
+
+function isServerFnRpcRequest() {
+  try {
+    return getRequestHeader("x-tsr-serverfn") === "true";
+  } catch {
+    return false;
+  }
+}
+
+export function runPublicServerMToWirePromise_(cacheHeaders, notFoundCacheHeaders, runAction) {
+  return (async () => {
+    try {
+      assertPublicCacheHeaders(cacheHeaders);
+      assertPublicCacheHeaders(notFoundCacheHeaders);
+      const wireValue = await runAction();
+      applyPublicCacheHeaders(cacheHeaders);
+      return wireValue;
+    } catch (error) {
+      if (isNotFound(error)) {
+        if (isServerFnRpcRequest()) {
+          setResponseStatus(404);
+        }
+        applyPublicCacheHeaders(notFoundCacheHeaders);
+        throw error;
+      }
+      if (!(error instanceof Error) || error[isPublicError]) throw error;
+      console.error(error);
+      if (isServerFnRpcRequest()) {
+        setResponseStatus(500);
+      }
+      if (import.meta.env?.DEV) throw Object.assign(error, { [isPublicError]: true });
+      throw Object.assign(new Error("Server error. The server log has the details."), {
+        [isPublicError]: true,
+      });
+    }
+  })();
 }

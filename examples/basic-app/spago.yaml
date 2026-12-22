@@ -5,6 +5,7 @@ package:
     - arrays: ">=7.3.1 <8.0.0"
     - effect: ">=4.0.1 <5.0.0"
     - either: ">=6.1.1 <7.0.0"
+    - exceptions: ">=6.0.0 <7.0.0"
     - foreign-object: ">=4.1.1 <5.0.0"
     - maybe: ">=6.0.1 <7.0.0"
     - node-process: ">=11.3.0 <12.0.0"

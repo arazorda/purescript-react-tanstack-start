@@ -7,6 +7,7 @@
 -- @inline export createServerFn never
 -- @inline export createFormServerFn never
 -- @inline export createRawServerFn never
+-- @inline export createPublicGetFn never
 -- @inline export createServerOnlyFn never
 -- @inline export createClientOnlyFn never
 -- @inline export createIsomorphicFn never
@@ -24,9 +25,11 @@ module TanStack.Start.ServerFn
   , rawServerFnUrl
   , class ServerFnOptions
   , class FormServerFnOptions
+  , class PublicGetFnOptions
   , createServerFn
   , createFormServerFn
   , createRawServerFn
+  , createPublicGetFn
   , class ServerFnInput
   , encodeInput
   , CallServerFnOptions
@@ -57,6 +60,7 @@ import Control.Monad.Error.Class (try)
 import Control.Promise (Promise, fromAff, toAffE)
 import Data.Either (Either(..))
 import Data.Function.Uncurried (Fn6, runFn6)
+import Data.Tuple (Tuple)
 import Effect (Effect)
 import Effect.Aff (Aff)
 import Effect.Exception (Error)
@@ -72,7 +76,7 @@ import TanStack.Router.Route (AbortSignal, RouteOutcome(..), rawRedirect)
 import TanStack.Router.Serializable (class Wire, WireValue, fromWire, toWire)
 import TanStack.Start.Http (ApiResponse, WebResponse, toWebResponse)
 import TanStack.Start.Middleware (MiddlewareChain, notRewritten)
-import TanStack.Start.ServerM (ServerM, hideErrors, unsafeRunServerM)
+import TanStack.Start.ServerM (PublicServerM, ServerM, hideErrors, unsafeRunServerM)
 import Web.XHR.FormData (FormData)
 
 data GET = GET
@@ -211,6 +215,38 @@ createRawServerFn
   -> { handler :: { data :: input, context :: Record ctx } -> ServerM ApiResponse | options }
   -> RawServerFn method input
 createRawServerFn _ _ = notRewritten "createRawServerFn"
+
+-- | The optional fields of `createPublicGetFn`: `inputValidator` and `notFoundCacheHeaders`.
+-- | Public cacheable `GET` server functions do not accept `middleware`.
+class PublicGetFnOptions :: RowList Type -> Type -> Constraint
+class PublicGetFnOptions options input | options -> input
+
+instance PublicGetFnOptions Nil Unit
+else instance PublicGetFnOptions (Cons "inputValidator" (Foreign -> Either String input) Nil) input
+else instance PublicGetFnOptions (Cons "notFoundCacheHeaders" (Array (Tuple String String)) Nil) Unit
+else instance PublicGetFnOptions (Cons "inputValidator" (Foreign -> Either String input) (Cons "notFoundCacheHeaders" (Array (Tuple String String)) Nil)) input
+else instance
+  Fail (Text "The optional fields of `createPublicGetFn` are `inputValidator :: InputValidator input` and `notFoundCacheHeaders :: Array (Tuple String String)`. Public GET server functions do not accept `middleware`.") =>
+  PublicGetFnOptions options input
+
+-- | Create a public, CDN-cacheable `GET` server function.
+-- |
+-- | Its handler runs in `PublicServerM`, which statically prevents reading cookies,
+-- | request headers, or mutating response headers/status. `cacheHeaders` are attached
+-- | automatically ONLY after the handler succeeds; optional `notFoundCacheHeaders` are
+-- | attached only when the handler triggers `throwServerNotFound`. Unexpected errors
+-- | never receive cache headers.
+createPublicGetFn
+  :: forall options list input output
+   . RowToList options list
+  => PublicGetFnOptions list input
+  => Wire output
+  => { cacheHeaders :: Array (Tuple String String)
+     , handler :: { data :: input } -> PublicServerM output
+     | options
+     }
+  -> ServerFn GET input output
+createPublicGetFn _ = notRewritten "createPublicGetFn"
 
 -- | What a server function can receive: a form, or a value with a `Wire` instance.
 class ServerFnInput input where

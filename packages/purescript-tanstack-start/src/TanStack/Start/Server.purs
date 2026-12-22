@@ -2,10 +2,6 @@
 -- | API routes. The Vite plugin keeps this module out of the browser's code.
 module TanStack.Start.Server
   ( module Http
-  , SameSitePolicy(..)
-  , CookieOptions
-  , defaultSecureCookieOptions
-  , devCookieOptions
   , getRequestHeader
   , getRequestHeaders
   , getRequestUrl
@@ -47,6 +43,7 @@ module TanStack.Start.Server
   , defaultApiRoute
   , CompiledApiRouteSpec
   , defineApiRoute
+  , runPublicServerMToWirePromise
   ) where
 
 import Prelude
@@ -54,9 +51,9 @@ import Prelude
 import Control.Promise (Promise, fromAff, toAffE)
 import Data.ArrayBuffer.Types (Uint8Array)
 import Data.Either (Either(..))
-import Data.JSDate (JSDate)
 import Data.Maybe (Maybe(..))
 import Data.Nullable (Nullable, toMaybe, toNullable)
+import Data.Tuple (Tuple(..))
 import Effect (Effect)
 import Effect.Class (liftEffect)
 import Effect.Ref (Ref)
@@ -66,80 +63,13 @@ import Effect.Unsafe (unsafePerformEffect)
 import Foreign (Foreign)
 import Foreign.Object (Object)
 import TanStack.Router.Route (AbortSignal, RouteHandle)
-import TanStack.Router.Serializable (class Wire, safeFromWire)
-import TanStack.Start.Http (ApiRequest, ApiResponse, ApiResponseBody(..), CustomStatusCode, HttpStatus(..), RawStream, WebResponse, apiRequestBodyStream, apiRequestHeader, apiRequestHeaders, apiRequestMethod, apiRequestSearchParam, apiRequestSignal, apiRequestUrl, appendApiResponseHeader, bytesResponse, customStatus, customStatusCode, emptyResponse, htmlResponse, jsonRawResponse, jsonResponse, rawStream, rawTextStream, readWebResponseBytes, readWebResponseText, redirectResponse, sseResponse, statusCode, streamResponse, textResponse, toWebResponse, unwrapRawStream, webResponseBodyStream, webResponseHeader, webResponseHeaders, webResponseOk, webResponseStatus, withResponseHeader) as Http
-import TanStack.Start.Http (ApiRequest, ApiResponse, HttpStatus, WebResponse, statusCode, toWebResponse)
+import TanStack.Router.Serializable (class Wire, WireValue, safeFromWire, toWire)
+import TanStack.Start.Http (ApiRequest, ApiResponse, ApiResponseBody(..), CookieOptions, CustomStatusCode, HttpStatus(..), RawStream, SameSitePolicy(..), WebResponse, apiRequestBodyStream, apiRequestCookie, apiRequestCookies, apiRequestHeader, apiRequestHeaders, apiRequestMethod, apiRequestSearchParam, apiRequestSignal, apiRequestUrl, appendApiResponseHeader, bytesResponse, clearCookie, clearCookieWithOptions, customStatus, customStatusCode, defaultSecureCookieOptions, devCookieOptions, emptyResponse, htmlResponse, isSecureApiRequest, jsonRawResponse, jsonResponse, rawStream, rawTextStream, readWebResponseBytes, readWebResponseText, redirectResponse, sseResponse, statusCode, streamResponse, textResponse, toWebResponse, unwrapRawStream, webResponseBodyStream, webResponseHeader, webResponseHeaders, webResponseOk, webResponseSetCookies, webResponseStatus, withCookie, withCookieOptions, withResponseHeader) as Http
+import TanStack.Start.Http (ApiRequest, ApiResponse, CookieOptions, HttpStatus, RawCookieOptions, WebResponse, defaultSecureCookieOptions, encodeCookieOptions, statusCode, toWebResponse)
 import TanStack.Start.Middleware (RequestMiddlewareChain, noRequestMiddleware, toRawRequestMiddlewareArray)
-import TanStack.Start.ServerM (ServerM, unsafeMkServerM, unsafeRunServerM)
+import TanStack.Start.ServerM (class MonadServer, PublicServerM, ServerM, unsafeMkServerM, unsafeRunPublicServerM, unsafeRunServerM)
 import Unsafe.Coerce (unsafeCoerce)
 import Web.XHR.FormData (FormData)
-
--- | Exhaustive `SameSite` policy ADT making the browser-invalid combination
--- | `SameSite=None` without `Secure=true` unrepresentable.
-data SameSitePolicy
-  = SameSiteStrict
-  | SameSiteLax
-  | SameSiteNoneSecure
-
-derive instance Eq SameSitePolicy
-
-type CookieOptions =
-  { httpOnly :: Boolean
-  , secure :: Boolean
-  , sameSite :: SameSitePolicy
-  , path :: String
-  , domain :: Maybe String
-  , maxAge :: Maybe Int
-  , expires :: Maybe JSDate
-  , partitioned :: Boolean
-  }
-
--- | Secure cookie defaults (`httpOnly: true`, `secure: true`, `sameSite: SameSiteLax`, `path: "/"`).
-defaultSecureCookieOptions :: CookieOptions
-defaultSecureCookieOptions =
-  { httpOnly: true
-  , secure: true
-  , sameSite: SameSiteLax
-  , path: "/"
-  , domain: Nothing
-  , maxAge: Nothing
-  , expires: Nothing
-  , partitioned: false
-  }
-
--- | Cookie defaults for non-HTTPS local development (`secure: false`). Use `defaultSecureCookieOptions` in production.
-devCookieOptions :: CookieOptions
-devCookieOptions = defaultSecureCookieOptions { secure = false }
-
-type RawCookieOptions =
-  { httpOnly :: Boolean
-  , secure :: Boolean
-  , sameSite :: String
-  , path :: String
-  , domain :: Nullable String
-  , maxAge :: Nullable Int
-  , expires :: Nullable JSDate
-  , partitioned :: Boolean
-  }
-
-encodeCookieOptions :: CookieOptions -> RawCookieOptions
-encodeCookieOptions opts =
-  let
-    sameSiteStr = case opts.sameSite of
-      SameSiteStrict -> "strict"
-      SameSiteLax -> "lax"
-      SameSiteNoneSecure -> "none"
-    effectiveSecure = opts.secure || opts.partitioned || opts.sameSite == SameSiteNoneSecure
-  in
-    { httpOnly: opts.httpOnly
-    , secure: effectiveSecure
-    , sameSite: sameSiteStr
-    , path: opts.path
-    , domain: toNullable opts.domain
-    , maxAge: toNullable opts.maxAge
-    , expires: toNullable opts.expires
-    , partitioned: opts.partitioned
-    }
 
 getRequestHeader :: String -> ServerM (Maybe String)
 getRequestHeader name = liftEffect (toMaybe <$> runEffectFn1 getRequestHeader_ name)
@@ -154,7 +84,7 @@ getRequestMethod :: ServerM String
 getRequestMethod = liftEffect getRequestMethod_
 
 -- | Read the current HTTP request's `AbortSignal` for cancelling long-running DB/HTTP work.
-getRequestSignal :: ServerM AbortSignal
+getRequestSignal :: forall m. MonadServer m => m AbortSignal
 getRequestSignal = liftEffect getRequestSignal_
 
 -- | Read the client IP address. Pass `{ xForwardedFor: true }` only behind a trusted proxy/CDN.
@@ -217,12 +147,12 @@ deleteCookieWithOptions name opts =
   liftEffect (runEffectFn2 deleteCookieWithOptions_ name (encodeCookieOptions opts))
 
 -- | Read a server-only environment variable (`process.env[name]`).
--- | Strictly isolated to `ServerM` and blocked from client bundles.
-getServerEnv :: String -> ServerM (Maybe String)
+-- | Strictly isolated to server monads (`ServerM` / `PublicServerM`) and blocked from client bundles.
+getServerEnv :: forall m. MonadServer m => String -> m (Maybe String)
 getServerEnv name = liftEffect (toMaybe <$> runEffectFn1 getServerEnv_ name)
 
 -- | Read a required server-only environment variable without ever leaking `process.env` in errors.
-requireServerEnv :: String -> ServerM (Either String String)
+requireServerEnv :: forall m. MonadServer m => String -> m (Either String String)
 requireServerEnv name = do
   mVal <- getServerEnv name
   pure case mVal of
@@ -243,13 +173,13 @@ newtype ServerRef a = ServerRef (Ref a)
 createServerRef :: forall a. a -> ServerRef a
 createServerRef initial = ServerRef (unsafePerformEffect (Ref.new initial))
 
-readServerRef :: forall a. ServerRef a -> ServerM a
+readServerRef :: forall m a. MonadServer m => ServerRef a -> m a
 readServerRef (ServerRef ref) = liftEffect (Ref.read ref)
 
-writeServerRef :: forall a. a -> ServerRef a -> ServerM Unit
+writeServerRef :: forall m a. MonadServer m => a -> ServerRef a -> m Unit
 writeServerRef val (ServerRef ref) = liftEffect (Ref.write val ref)
 
-modifyServerRef :: forall a. (a -> a) -> ServerRef a -> ServerM a
+modifyServerRef :: forall m a. MonadServer m => (a -> a) -> ServerRef a -> m a
 modifyServerRef f (ServerRef ref) = liftEffect (Ref.modify f ref)
 
 -- | Read the raw request body text (e.g. for webhook HMAC signature verification).
@@ -340,6 +270,31 @@ defineApiRoute _ cfg =
   where
   handler :: Maybe (ApiHandler params ctx) -> Nullable (ApiContext params ctx -> Effect (Promise WebResponse))
   handler = toNullable <<< map \fn ctx -> fromAff (map toWebResponse (unsafeRunServerM (fn ctx)))
+
+-- | Internal bridge helper used by transformed `createPublicGetFn` calls.
+-- | Rejects `Set-Cookie` headers, executes the `PublicServerM` handler, attaches
+-- | `cacheHeaders` only after success, or `notFoundCacheHeaders` on `NotFound`.
+runPublicServerMToWirePromise
+  :: forall a
+   . Wire a
+  => Array (Tuple String String)
+  -> Array (Tuple String String)
+  -> PublicServerM a
+  -> Effect (Promise WireValue)
+runPublicServerMToWirePromise cacheHeaders notFoundCacheHeaders action =
+  runEffectFn3 runPublicServerMToWirePromise_
+    (map toHeaderEntry cacheHeaders)
+    (map toHeaderEntry notFoundCacheHeaders)
+    (fromAff (map toWire (unsafeRunPublicServerM action)))
+  where
+  toHeaderEntry (Tuple name value) = { name, value }
+
+foreign import runPublicServerMToWirePromise_
+  :: EffectFn3
+       (Array { name :: String, value :: String })
+       (Array { name :: String, value :: String })
+       (Effect (Promise WireValue))
+       (Promise WireValue)
 
 foreign import getRequestHeader_ :: EffectFn1 String (Nullable String)
 foreign import getRequestHeaders_ :: Effect (Object String)
