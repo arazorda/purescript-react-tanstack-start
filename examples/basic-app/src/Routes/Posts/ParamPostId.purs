@@ -18,7 +18,7 @@ import Functions.Notes (getPostById)
 import Generated.Routes as Routes
 import I18n (copy, locales, siteOrigin)
 import Server.SecretStore (Post)
-import TanStack.Router (CompiledRouteSpec, Deferred, LoadedRouteApi, RouteOutcome(..), alternateLinks, defaultSplitLifecycle, defer, defineSplitRoute, emptyHeadMeta, localeOf)
+import TanStack.Router (CompiledRouteSpec, Deferred, LoadedRouteApi, RouteOutcome(..), alternateLinks, defaultSplitLifecycle, defer, defineSplitRoute, emptyHeadMeta, jsonLd, localeOf)
 import TanStack.Start (callServerFnWith, serverFnToRouteOutcome)
 
 type PostLoaderData =
@@ -52,6 +52,9 @@ postRoute = defineSplitRoute Routes.postsPostId
               { title = Just case loaderData of
                   Just d -> d.post.title <> " — " <> label
                   Nothing -> label
+              , jsonLd = case loaderData of
+                  Just { post } -> [ jsonLd { "@context": "https://schema.org", "@type": "Article", headline: post.title, articleBody: post.body } ]
+                  Nothing -> []
               , links = alternateLinks locales { origin: siteOrigin } localization
               }
       , headers = Just \_ ->

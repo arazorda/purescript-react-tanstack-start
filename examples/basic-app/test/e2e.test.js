@@ -340,6 +340,18 @@ describe("purescript-react-tanstack-start E2E (production build)", () => {
     expect(html).toContain("Streamed summary for 1");
   });
 
+  // Text that could end the tag would let the author of a post run a script on the page.
+  it("escapes </script> in JSON-LD made from loader data", async () => {
+    const html = await (await serverHandler.fetch(new Request("http://localhost:3000/posts/2"))).text();
+    const script = new JSDOM(html).window.document.querySelector('script[type="application/ld+json"]');
+    expect(JSON.parse(script.textContent).articleBody).toContain("text such as </script> stays text");
+  });
+
+  it("does not accept TrustedHtml from the browser", async () => {
+    const decoded = Serializable.wireTrustedHtml.safeFromWire("<img onerror=alert(1)>");
+    expect(decoded).toBeInstanceOf(DataEither.Left);
+  });
+
   it("returns HTTP 404 for unknown post via RouteOutcome.NotFound (root NotFoundComponent preserved on split routes)", async () => {
     const res = await serverHandler.fetch(new Request("http://localhost:3000/posts/999"));
     const html = await res.text();

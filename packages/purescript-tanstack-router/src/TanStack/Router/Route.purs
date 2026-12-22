@@ -66,6 +66,11 @@ module TanStack.Router.Route
   , rawRedirect
   , RouteOutcome(..)
   , HeadMeta
+  , HeadScript
+  , externalScript
+  , inlineScript
+  , JsonLd
+  , jsonLd
   , emptyHeadMeta
   , ErrorComponentProps
   , BeforeLoadContext
@@ -126,9 +131,10 @@ import Foreign.Object (Object)
 import Foreign.Object as Object
 import Prim.Row (class Nub, class Union)
 import React.Basic (ReactComponent)
+import React.Basic.DOM (TrustedHtml)
 import TanStack.Router.ClientM (ClientM)
 import TanStack.Router.Locale (InstallLocales, LocaleRouting, Locales, Localization, RawLocalization, installLocales, localizationFromRaw, localizedHref)
-import TanStack.Router.Serializable (class Wire, WireValue, fromWire, toWire)
+import TanStack.Router.Serializable (class PlainJson, class Wire, WireValue, fromWire, toPlainJson, toWire)
 import Unsafe.Coerce (unsafeCoerce)
 
 type Location =
@@ -512,8 +518,27 @@ type HeadMeta =
   { title :: Maybe String
   , meta :: Array (Object String)
   , links :: Array (Object String)
-  , scripts :: Array (Object String)
+  , scripts :: Array HeadScript
+  , jsonLd :: Array JsonLd
   }
+
+-- | A `<script>` in the document head.
+foreign import data HeadScript :: Type
+
+-- | Load a script from a URL, with extra attributes such as `async`.
+externalScript :: String -> Object String -> HeadScript
+externalScript src attributes = unsafeCoerce (Object.insert "src" src (Object.delete "children" attributes))
+
+-- | Run a script written in the page. A `</script>` in it would end the tag, so it takes
+-- | `TrustedHtml`. For structured data, use `jsonLd`.
+inlineScript :: TrustedHtml -> Object String -> HeadScript
+inlineScript code attributes = unsafeCoerce (Object.insert "children" (unsafeCoerce code) attributes)
+
+-- | Structured data for search engines. TanStack Router escapes the text in it.
+foreign import data JsonLd :: Type
+
+jsonLd :: forall a. PlainJson a => a -> JsonLd
+jsonLd value = unsafeCoerce (Object.singleton "script:ld+json" (toPlainJson value))
 
 emptyHeadMeta :: HeadMeta
 emptyHeadMeta =
@@ -521,6 +546,7 @@ emptyHeadMeta =
   , meta: []
   , links: []
   , scripts: []
+  , jsonLd: []
   }
 
 -- | Props passed to a route `errorComponent`, including TanStack Router's `reset` callback.
@@ -599,21 +625,23 @@ runRouteOutcome = case _ of
         Just code -> throwRedirect { to, params, search, replace, statusCode: code }
         Nothing -> throwRedirect { to, params, search, replace }
 
-formatHeadMeta :: HeadMeta -> { meta :: Array (Object String), links :: Array (Object String), scripts :: Array (Object String) }
+type RawHead = { meta :: Array Foreign, links :: Array (Object String), scripts :: Array HeadScript }
+
+formatHeadMeta :: HeadMeta -> RawHead
 formatHeadMeta h =
   let
     titleMeta = case h.title of
       Nothing -> []
       Just t -> [ unsafeCoerce { title: t } ]
   in
-    { meta: titleMeta <> h.meta
+    { meta: titleMeta <> unsafeCoerce h.meta <> unsafeCoerce h.jsonLd
     , links: h.links
     , scripts: h.scripts
     }
 
 compileRootHead
   :: Maybe (Localization -> Effect HeadMeta)
-  -> Nullable ({ raw :: RawLocalization } -> Effect { meta :: Array (Object String), links :: Array (Object String), scripts :: Array (Object String) })
+  -> Nullable ({ raw :: RawLocalization } -> Effect RawHead)
 compileRootHead = toNullable <<< map \fn { raw } -> formatHeadMeta <$> fn (localizationFromRaw raw)
 
 type RawHeadContext params =
@@ -631,7 +659,7 @@ compileStaticHead
   :: forall params ctx
    . Wire (Record ctx)
   => Maybe (StaticHeadContext params ctx -> Effect HeadMeta)
-  -> Nullable (RawHeadContext params -> Effect { meta :: Array (Object String), links :: Array (Object String), scripts :: Array (Object String) })
+  -> Nullable (RawHeadContext params -> Effect RawHead)
 compileStaticHead = compileStatic <<< map (map formatHeadMeta <<< _)
 
 compileLoaded
@@ -653,7 +681,7 @@ compileLoadedHead
    . Wire (Record ctx)
   => Wire loaderData
   => Maybe (HeadContext params ctx loaderData -> Effect HeadMeta)
-  -> Nullable (RawHeadContext params -> Effect { meta :: Array (Object String), links :: Array (Object String), scripts :: Array (Object String) })
+  -> Nullable (RawHeadContext params -> Effect RawHead)
 compileLoadedHead = compileLoaded <<< map (map formatHeadMeta <<< _)
 
 -- | Optional lifecycle hooks for single-file loaded routes.

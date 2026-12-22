@@ -194,7 +194,7 @@
     "extra_packages": {
       "react-basic-dom": {
         "git": "https://github.com/arazorda/purescript-react-basic-dom.git",
-        "ref": "e2a4801"
+        "ref": "d2b190a4c50bf013790750830b5cccf3a0a0fa7f"
       }
     }
   },
@@ -836,7 +836,7 @@
     "react-basic-dom": {
       "type": "git",
       "url": "https://github.com/arazorda/purescript-react-basic-dom.git",
-      "rev": "e2a4801c3f2b80c1002f2252cdb751804c7c56de",
+      "rev": "d2b190a4c50bf013790750830b5cccf3a0a0fa7f",
       "dependencies": [
         "aff",
         "aff-promise",
