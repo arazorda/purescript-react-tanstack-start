@@ -504,6 +504,17 @@ describe("purescript-react-tanstack-start E2E (production build)", () => {
     expect(outcome.value0 instanceof ServerFnMod.RedirectError).toBe(true);
   });
 
+  it("reads an empty file input as no file", async () => {
+    const { readFormFile, readFormField } = await import("../../../output/TanStack.Start.FormData/index.js");
+    const { Nothing } = await import("../../../output/Data.Maybe/index.js");
+    const fields = new FormData();
+    fields.append("empty", new File([], ""));
+    fields.append("photo", new File(["x"], "photo.png"));
+    expect(readFormFile("empty")(fields)).toBeInstanceOf(Nothing);
+    expect(readFormFile("photo")(fields).value0.name).toBe("photo.png");
+    expect(readFormField("photo")(fields)).toBeInstanceOf(Nothing);
+  });
+
   it("executes real HTTP POST RPC for addNote & POST-only FormData addNoteForm", async () => {
     const rpcUrl = `http://localhost:3000${rpcHandlers.addNote_createServerFn_handler.url}`;
 

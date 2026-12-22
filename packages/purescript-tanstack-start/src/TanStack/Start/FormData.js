@@ -1,24 +1,12 @@
-export function newFormData_() {
-  return new FormData();
-}
-
-export function appendFormField_(name, value, fd) {
-  fd.append(name, value);
-}
-
-export function setFormField_(name, value, fd) {
-  fd.set(name, value);
-}
-
-export function readFormField_(name, fd) {
-  const v = fd.get(name);
-  return typeof v === "string" ? v : null;
-}
-
-export function readAllFormFields_(name, fd) {
+export function readFormFields_(name, fd) {
   return fd.getAll(name).filter((v) => typeof v === "string");
 }
 
-export function hasFormField_(name, fd) {
-  return fd.has(name);
+export function readFormFiles_(name, fd) {
+  // A browser sends a nameless, empty file for a file input that was left empty.
+  return fd.getAll(name).filter((v) => typeof v !== "string" && (v.name !== "" || v.size > 0));
+}
+
+export function submittedForm_(event) {
+  return new FormData(event.currentTarget, event.nativeEvent.submitter);
 }

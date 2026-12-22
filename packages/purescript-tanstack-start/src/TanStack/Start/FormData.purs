@@ -1,47 +1,56 @@
--- | Type-safe Web `FormData` wrapper for POST-only server functions and API routes.
+-- | Reads form fields and connects React forms to form server functions.
 module TanStack.Start.FormData
-  ( FormData
-  , newFormData
-  , appendFormField
-  , setFormField
+  ( module Web.XHR.FormData
   , readFormField
-  , readAllFormFields
-  , hasFormField
+  , readFormFields
+  , readFormFile
+  , readFormFiles
+  , formSubmit
+  , UseFormStatus
+  , useFormStatus
   ) where
 
 import Prelude
 
+import Data.Array (head)
 import Data.Function.Uncurried (Fn2, runFn2)
 import Data.Maybe (Maybe)
-import Data.Nullable (Nullable, toMaybe)
 import Effect (Effect)
-import Effect.Uncurried (EffectFn3, runEffectFn3)
+import React.Basic.DOM.Events (preventDefault)
+import React.Basic.DOM.Form (FormStatus, unsafeUseFormStatus)
+import React.Basic.Events (EventHandler, SyntheticEvent, handler, unsafeEventFn)
+import React.Basic.Hooks (Hook, unsafeHook)
+import Web.File.File (File)
+import Web.XHR.FormData (FormData)
 
-foreign import data FormData :: Type
-
-newFormData :: Effect FormData
-newFormData = newFormData_
-
-appendFormField :: String -> String -> FormData -> Effect Unit
-appendFormField name value fd = runEffectFn3 appendFormField_ name value fd
-
-setFormField :: String -> String -> FormData -> Effect Unit
-setFormField name value fd = runEffectFn3 setFormField_ name value fd
-
--- | Purely read a string field from `FormData` (returns `Nothing` if absent or non-string).
+-- | The first text value of a field.
 readFormField :: String -> FormData -> Maybe String
-readFormField name fd = toMaybe (runFn2 readFormField_ name fd)
+readFormField name = head <<< readFormFields name
 
--- | Read all string values for a multi-value field name.
-readAllFormFields :: String -> FormData -> Array String
-readAllFormFields name fd = runFn2 readAllFormFields_ name fd
+-- | Every text value of a field, for example from checkboxes that share a name.
+readFormFields :: String -> FormData -> Array String
+readFormFields = runFn2 readFormFields_
 
-hasFormField :: String -> FormData -> Boolean
-hasFormField name fd = runFn2 hasFormField_ name fd
+-- | The first file of a field, or `Nothing` if the user didn't choose one.
+readFormFile :: String -> FormData -> Maybe File
+readFormFile name = head <<< readFormFiles name
 
-foreign import newFormData_ :: Effect FormData
-foreign import appendFormField_ :: EffectFn3 String String FormData Unit
-foreign import setFormField_ :: EffectFn3 String String FormData Unit
-foreign import readFormField_ :: Fn2 String FormData (Nullable String)
-foreign import readAllFormFields_ :: Fn2 String FormData (Array String)
-foreign import hasFormField_ :: Fn2 String FormData Boolean
+readFormFiles :: String -> FormData -> Array File
+readFormFiles = runFn2 readFormFiles_
+
+-- | Use as a form's `onSubmit`. It stops the page load and passes on the form's fields.
+-- |
+-- | `React.Basic.DOM.Form.formActionAff` also accepts a form server function, but React
+-- | clears the form's uncontrolled fields after every action, even a failed one.
+formSubmit :: (FormData -> Effect Unit) -> EventHandler
+formSubmit = handler (preventDefault >>> unsafeEventFn submittedForm_)
+
+foreign import data UseFormStatus :: Type -> Type
+
+-- | The state of the form action around this component.
+useFormStatus :: Hook UseFormStatus FormStatus
+useFormStatus = unsafeHook unsafeUseFormStatus
+
+foreign import readFormFields_ :: Fn2 String FormData (Array String)
+foreign import readFormFiles_ :: Fn2 String FormData (Array File)
+foreign import submittedForm_ :: SyntheticEvent -> FormData
