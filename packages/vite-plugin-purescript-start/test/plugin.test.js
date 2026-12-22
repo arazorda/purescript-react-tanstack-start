@@ -436,7 +436,7 @@ route = defineStaticRoute Routes.guarded
   });
 });
 
-describe("buildCommand", () => {
+describe("development rebuilds", () => {
   // Compiles src/Message.purs into out/Message/index.js the way purs-backend-es does: the
   // output passes through a broken state, and a second step completes it.
   const compiler = `
@@ -453,7 +453,9 @@ if (text === "broken") {
 fs.writeFileSync("out/Message/index.js", "export const message = " + JSON.stringify(text) + ";");
 `;
 
-  async function devServer(run) {
+  const custom = { buildCommand: "node compile.mjs && echo done >> finished.log" };
+
+  async function devServer(run, options = custom) {
     const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "purs-build-command-")));
     const write = (file, body) => {
       fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
@@ -461,6 +463,9 @@ fs.writeFileSync("out/Message/index.js", "export const message = " + JSON.string
     };
     write("compile.mjs", compiler);
     write("src/Message.purs", "first");
+    write("bin/spago", `#!/bin/sh\n${custom.buildCommand}\n`);
+    fs.chmodSync(path.join(root, "bin/spago"), 0o755);
+    vi.stubEnv("PATH", path.join(root, "bin") + path.delimiter + process.env.PATH);
     const errors = [];
     const server = await createServer({
       root,
@@ -474,7 +479,7 @@ fs.writeFileSync("out/Message/index.js", "export const message = " + JSON.string
       plugins: [
         purescriptTanStackStart({
           pursOutputDir: "out",
-          buildCommand: "node compile.mjs && echo done >> finished.log",
+          ...options,
         }),
       ],
     });
@@ -503,11 +508,12 @@ fs.writeFileSync("out/Message/index.js", "export const message = " + JSON.string
     } finally {
       socket?.close();
       await server.close();
+      vi.unstubAllEnvs();
       fs.rmSync(root, { recursive: true, force: true });
     }
   }
 
-  it("runs the command in a shell first and after a change, and reloads once on complete output", async () => {
+  it.each([["buildCommand", custom], ["spago build", {}]])("%s reloads once, on complete output", async (_, options) => {
     await devServer(async ({ write, reloads, browserModule, serverModule, lines }) => {
       expect(lines("finished.log")).toBe(1);
       expect(await browserModule()).toContain('"first"');
@@ -522,7 +528,7 @@ fs.writeFileSync("out/Message/index.js", "export const message = " + JSON.string
       // Watcher events for the output can arrive after the build.
       await new Promise((done) => setTimeout(done, 500));
       expect(reloads).toHaveLength(1);
-    });
+    }, options);
   }, 15000);
 
   it("reports a failed rebuild, does not reload, and recovers", async () => {

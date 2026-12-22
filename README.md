@@ -120,8 +120,8 @@ purescriptTanStackStart({
 ```
 
 - The command runs in a shell, in `spagoCwd` (the Vite root by default). `spagoPackage` does not apply to it.
-- The page reloads once, after the command succeeds. If it fails, the terminal shows its error and the page stays as it is. If the first build fails, Vite does not start.
-- While the command is in charge, Vite ignores changes to files in `pursOutputDir`. Do not write to that folder from another process.
+- The page reloads once, after the build succeeds. If it fails, the terminal shows its error and the page stays as it is. If the first build fails, Vite does not start.
+- Vite ignores changes to files in `pursOutputDir` until the build ends. Do not write to that folder from another process.
 - `autoBuild: false` still turns off all builds.
 
 The example uses this option when `PURS_BACKEND_ES=1` is set: `PURS_BACKEND_ES=1 pnpm run dev:example`.
