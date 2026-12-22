@@ -17,9 +17,15 @@ export function fetchApp(
   init?: FetchAppInit
 ): Promise<Response>;
 
+export interface RpcCallOptions {
+  data?: unknown;
+  headers?: HeadersInit;
+  signal?: AbortSignal;
+}
+
 export function createRpcTestClient(
   serverHandler: ServerEntryLike,
   rpcHandlerOrPath: string | { url: string; method?: "GET" | "POST" },
   methodOrOpts?: "GET" | "POST" | RpcClientOptions,
   opts?: RpcClientOptions
-): Promise<(callOpts?: { data?: unknown; headers?: Record<string, string> }) => Promise<unknown>>;
+): Promise<(callOpts?: RpcCallOptions) => Promise<unknown>>;

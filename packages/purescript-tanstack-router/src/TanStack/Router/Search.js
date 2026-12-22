@@ -44,12 +44,16 @@ export function readStringArrayParam_(nothing) {
 }
 
 function defineOwn(obj, key, value) {
-  Object.defineProperty(obj, key, {
-    value,
-    enumerable: true,
-    writable: true,
-    configurable: true,
-  });
+  if (key === "__proto__") {
+    Object.defineProperty(obj, key, {
+      value,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  } else {
+    obj[key] = value;
+  }
 }
 
 export function parseRecord_(entries) {

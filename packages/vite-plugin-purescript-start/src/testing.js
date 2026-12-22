@@ -1,5 +1,6 @@
 import { createRequire } from "node:module";
 import { pathToFileURL } from "node:url";
+import { isNotFound, isRedirect, redirect } from "@tanstack/react-router";
 import { defaultSerovalDeserializerPlugins } from "@tanstack/react-start";
 
 async function loadSeroval() {
@@ -70,6 +71,9 @@ export async function createRpcTestClient(serverHandler, rpcHandlerOrPath, metho
       const streamId = view.getUint32(offset + 1, false);
       const length = view.getUint32(offset + 5, false);
       offset += 9;
+      if (offset + length > buf.byteLength) {
+        throw new Error(`Truncated framed response: expected ${length} payload bytes, got ${buf.byteLength - offset}`);
+      }
       const payload = buf.subarray(offset, offset + length);
       offset += length;
       if (type === 0) {
@@ -90,6 +94,9 @@ export async function createRpcTestClient(serverHandler, rpcHandlerOrPath, metho
           entry.ctrl.error(new Error(decoder.decode(payload)));
         }
       }
+    }
+    if (offset !== buf.byteLength) {
+      throw new Error(`Truncated framed response header: ${buf.byteLength - offset} trailing bytes`);
     }
     for (const entry of streams.values()) {
       if (!entry.closed) {
@@ -123,16 +130,18 @@ export async function createRpcTestClient(serverHandler, rpcHandlerOrPath, metho
   return async (callOpts = {}) => {
     const headers = new Headers(opts.headers);
     if (callOpts.headers) {
-      for (const [k, v] of Object.entries(callOpts.headers)) headers.set(k, v);
+      new Headers(callOpts.headers).forEach((v, k) => headers.set(k, v));
     }
     headers.set("x-tsr-serverfn", "true");
     headers.set("accept", "application/x-tss-framed, application/json");
     if (!headers.has("origin")) headers.set("origin", origin);
     if (!headers.has("sec-fetch-site")) headers.set("sec-fetch-site", "same-origin");
 
+    const reqInit = callOpts.signal !== undefined ? { signal: callOpts.signal } : {};
     let req;
     if (method === "POST" && callOpts.data instanceof FormData) {
       req = new Request(`${origin}${rpcPath}`, {
+        ...reqInit,
         method: "POST",
         headers,
         body: callOpts.data,
@@ -142,6 +151,7 @@ export async function createRpcTestClient(serverHandler, rpcHandlerOrPath, metho
       if (method === "POST") {
         headers.set("content-type", "application/json");
         req = new Request(`${origin}${rpcPath}`, {
+          ...reqInit,
           method: "POST",
           headers,
           body: JSON.stringify(payload),
@@ -149,7 +159,7 @@ export async function createRpcTestClient(serverHandler, rpcHandlerOrPath, metho
       } else {
         const sep = rpcPath.includes("?") ? "&" : "?";
         const url = `${origin}${rpcPath}${sep}payload=${encodeURIComponent(JSON.stringify(payload))}`;
-        req = new Request(url, { method: "GET", headers });
+        req = new Request(url, { ...reqInit, method: "GET", headers });
       }
     }
 
@@ -159,6 +169,9 @@ export async function createRpcTestClient(serverHandler, rpcHandlerOrPath, metho
       return res;
     }
     if (rawHeader === "thrown") {
+      throw res;
+    }
+    if (isRedirect(res)) {
       throw res;
     }
 
@@ -182,6 +195,12 @@ export async function createRpcTestClient(serverHandler, rpcHandlerOrPath, metho
     const decoded = isSerialized
       ? fromCrossJSON(json, { plugins: defaultSerovalDeserializerPlugins })
       : json;
+    if (!isSerialized) {
+      if (decoded !== null && typeof decoded === "object" && decoded.isSerializedRedirect) {
+        throw redirect(decoded);
+      }
+      if (isNotFound(decoded)) throw decoded;
+    }
     if (!res.ok || (decoded && typeof decoded === "object" && "error" in decoded)) {
       throw decoded?.error ?? new Error(JSON.stringify(json));
     }

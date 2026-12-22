@@ -101,6 +101,10 @@ export function transformPureScriptStart(
   id: string
 ): { code: string; map: unknown } | null;
 
+export function importProtection(
+  folders: string[]
+): NonNullable<TanStackStartOptions["importProtection"]>;
+
 export function mergeImportProtection(
   base: NonNullable<TanStackStartOptions["importProtection"]>,
   override?: TanStackStartOptions["importProtection"]

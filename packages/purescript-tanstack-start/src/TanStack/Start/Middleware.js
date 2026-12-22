@@ -1,3 +1,5 @@
+import { isRedirect } from "@tanstack/react-router";
+
 // Aff error handlers must receive an Error. TanStack needs the exact
 // original rejection when it unwinds the middleware stack.
 class NextRejection extends Error {}
@@ -12,6 +14,31 @@ export function restoreNextError_(promise) {
   return promise.catch((error) => {
     throw error instanceof NextRejection ? error.cause : error;
   });
+}
+
+export function markServerFnShortCircuit_(isServerFn) {
+  return (promise) => {
+    if (!isServerFn) return promise;
+    return promise.then((res) => {
+      if (!(res instanceof Response) || isRedirect(res)) return res;
+      if (res.headers.has("x-tss-raw")) return res;
+      try {
+        res.headers.set("x-tss-raw", "thrown");
+        return res;
+      } catch (err) {
+        if (err instanceof TypeError) {
+          const headers = new Headers(res.headers);
+          headers.set("x-tss-raw", "thrown");
+          return new Response(res.body, {
+            status: res.status,
+            statusText: res.statusText,
+            headers,
+          });
+        }
+        throw err;
+      }
+    });
+  };
 }
 
 export function responseAsNextResult_(webRes) {

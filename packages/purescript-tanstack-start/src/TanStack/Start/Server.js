@@ -22,12 +22,16 @@ import {
 import { getGlobalStartContext } from "@tanstack/react-start";
 
 function defineOwn(obj, key, value) {
-  Object.defineProperty(obj, key, {
-    value,
-    enumerable: true,
-    writable: true,
-    configurable: true,
-  });
+  if (key === "__proto__") {
+    Object.defineProperty(obj, key, {
+      value,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  } else {
+    obj[key] = value;
+  }
 }
 
 function headersToObject(headers) {

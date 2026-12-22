@@ -99,6 +99,8 @@ export function useServerFnSafe_(serverFn) {
   );
 }
 
+export const useRawServerFnSafe_ = useServerFnSafe_;
+
 export function useMemo1_(fn, dep) {
   return React.useMemo(() => fn(dep), [dep]);
 }

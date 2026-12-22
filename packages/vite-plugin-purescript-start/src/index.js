@@ -19,11 +19,20 @@ export {
   transformPureScriptStart,
 };
 
+const folderPattern = (folder) => {
+  const normalized = path.posix
+    .normalize(folder.replaceAll("\\", "/"))
+    .replace(/^(\.\.\/)+|^\.\//g, "")
+    .replace(/^\/+|\/+$/g, "");
+  const seg = normalized || path.basename(folder);
+  return new RegExp(`(^|/)${seg.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/`);
+};
+
 // TanStack Start checks these after it has removed server code, and names the chain of
 // imports that led to the module.
-const importProtection = (folders) => ({
+export const importProtection = (folders) => ({
   behavior: "error",
-  include: folders.map((folder) => new RegExp(`(^|/)${path.basename(folder).replace(/[^\w-]/g, "\\$&")}/`)),
+  include: folders.map(folderPattern),
   client: {
     specifiers: [/^node:/],
     // `Server`, `Server.*` and `*.Server`, which includes `TanStack.Start.Server`.

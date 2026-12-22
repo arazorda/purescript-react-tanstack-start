@@ -88,7 +88,10 @@ export function createByteStream_(startProducer) {
           safeError(err);
         },
       };
-      cancelFiber = startProducer(ctrl)(safeClose)((err) => () => safeError(err))();
+      const kill = startProducer(ctrl)(safeClose)((err) => () => safeError(err))();
+      if (!closed) {
+        cancelFiber = kill;
+      }
     },
     cancel() {
       closed = true;
@@ -126,7 +129,11 @@ export function readByteStreamText_(stream) {
 }
 
 const ISO_DATE_RE =
-  /^(?:[+-]\d{6}|\d{4})-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
+  /^([+-]\d{6}|\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,9})?(Z|([+-])(\d{2}):(\d{2}))$/;
+
+function daysInMonth(year, month) {
+  return new Date(Date.UTC(year, month, 0)).getUTCDate();
+}
 
 export function jsDateToIso_(d) {
   if (!(d instanceof Date) || Number.isNaN(d.getTime())) {
@@ -137,8 +144,36 @@ export function jsDateToIso_(d) {
 
 export function parseIsoJsDate_(mkLeft) {
   return (mkRight) => (s) => {
-    if (typeof s !== "string" || !ISO_DATE_RE.test(s)) {
+    if (typeof s !== "string") {
       return mkLeft("Expected valid ISO date string");
+    }
+    const m = ISO_DATE_RE.exec(s);
+    if (!m) {
+      return mkLeft("Expected valid ISO date string");
+    }
+    const year = Number(m[1]);
+    const month = Number(m[2]);
+    const day = Number(m[3]);
+    const hour = Number(m[4]);
+    const minute = Number(m[5]);
+    const second = Number(m[6]);
+    if (
+      month < 1 ||
+      month > 12 ||
+      day < 1 ||
+      day > daysInMonth(year, month) ||
+      hour > 23 ||
+      minute > 59 ||
+      second > 59
+    ) {
+      return mkLeft("Expected valid ISO date string");
+    }
+    if (m[7] !== "Z") {
+      const tzHour = Number(m[9]);
+      const tzMin = Number(m[10]);
+      if (tzHour > 23 || tzMin > 59) {
+        return mkLeft("Expected valid ISO date string");
+      }
     }
     const d = new Date(s);
     return Number.isNaN(d.getTime()) ? mkLeft("Expected valid ISO date string") : mkRight(d);
@@ -237,17 +272,27 @@ export function decodeNullable_(fromWireA) {
   return (v) => (v == null ? null : fromWireA(v));
 }
 
+function defineOwn(obj, key, value) {
+  if (key === "__proto__") {
+    Object.defineProperty(obj, key, {
+      value,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  } else {
+    obj[key] = value;
+  }
+}
+
 export function encodeObject_(toWireA) {
   if (isIdentity(toWireA)) return IDENTITY;
   return (obj) => {
     const out = {};
-    for (const k of Object.keys(obj)) {
-      Object.defineProperty(out, k, {
-        value: toWireA(obj[k]),
-        enumerable: true,
-        writable: true,
-        configurable: true,
-      });
+    const keys = Object.keys(obj);
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      defineOwn(out, k, toWireA(obj[k]));
     }
     return out;
   };
@@ -257,41 +302,37 @@ export function decodeObject_(fromWireA) {
   if (isIdentity(fromWireA)) return IDENTITY;
   return (obj) => {
     const out = {};
-    for (const k of Object.keys(obj)) {
-      Object.defineProperty(out, k, {
-        value: fromWireA(obj[k]),
-        enumerable: true,
-        writable: true,
-        configurable: true,
-      });
+    const keys = Object.keys(obj);
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      defineOwn(out, k, fromWireA(obj[k]));
     }
     return out;
   };
 }
 
-function defineOwn(obj, key, value) {
-  Object.defineProperty(obj, key, {
-    value,
-    enumerable: true,
-    writable: true,
-    configurable: true,
-  });
-}
-
 export function encodeRecord_(entries) {
+  const len = entries.length;
   let allId = true;
-  for (let i = 0; i < entries.length; i++) {
-    if (!isIdentity(entries[i].fn)) {
+  const keys = new Array(len);
+  const fns = new Array(len);
+  for (let i = 0; i < len; i++) {
+    const entry = entries[i];
+    keys[i] = entry.key;
+    if (isIdentity(entry.fn)) {
+      fns[i] = null;
+    } else {
+      fns[i] = entry.fn;
       allId = false;
-      break;
     }
   }
   if (allId) return IDENTITY;
   return (rec) => {
     const out = {};
-    for (let i = 0; i < entries.length; i++) {
-      const { key, fn } = entries[i];
-      defineOwn(out, key, fn(rec[key]));
+    for (let i = 0; i < len; i++) {
+      const k = keys[i];
+      const fn = fns[i];
+      defineOwn(out, k, fn === null ? rec[k] : fn(rec[k]));
     }
     return out;
   };
@@ -299,18 +340,23 @@ export function encodeRecord_(entries) {
 
 export const decodeRecord_ = encodeRecord_;
 
+// Reusable scratch state for synchronous PureScript Either unfolding (zero closures/objects per field).
+let _ok = false;
+let _val;
+let _err;
+const _onLeft = (msg) => {
+  _ok = false;
+  _err = msg;
+  _val = undefined;
+};
+const _onRight = (v) => {
+  _ok = true;
+  _val = v;
+  _err = undefined;
+};
+
 function unpackEither(foldEither, e) {
-  let ok = false;
-  let val;
-  let err;
-  foldEither((msg) => {
-    ok = false;
-    err = msg;
-  })((v) => {
-    ok = true;
-    val = v;
-  })(e);
-  return { ok, val, err };
+  foldEither(_onLeft)(_onRight)(e);
 }
 
 export function safeDecodeBoolean_(mkLeft) {
@@ -340,12 +386,14 @@ export function safeDecodeString_(mkLeft) {
 export function safeDecodeArray_(foldA) {
   return (mkLeft) => (mkRight) => (decodeA) => (v) => {
     if (!Array.isArray(v)) return mkLeft("Expected Array");
-    const out = new Array(v.length);
-    for (let i = 0; i < v.length; i++) {
-      const r = unpackEither(foldA, decodeA(v[i]));
-      if (!r.ok) return mkLeft(`[${i}]: ${r.err}`);
-      out[i] = r.val;
+    const len = v.length;
+    const out = new Array(len);
+    for (let i = 0; i < len; i++) {
+      unpackEither(foldA, decodeA(v[i]));
+      if (!_ok) return mkLeft(`[${i}]: ${_err}`);
+      out[i] = _val;
     }
+    _val = undefined;
     return mkRight(out);
   };
 }
@@ -353,9 +401,11 @@ export function safeDecodeArray_(foldA) {
 export function safeDecodeNullable_(foldA) {
   return (mkLeft) => (mkRight) => (decodeA) => (v) => {
     if (v === null || v === undefined) return mkRight(null);
-    const r = unpackEither(foldA, decodeA(v));
-    if (!r.ok) return mkLeft(r.err);
-    return mkRight(r.val);
+    unpackEither(foldA, decodeA(v));
+    if (!_ok) return mkLeft(_err);
+    const val = _val;
+    _val = undefined;
+    return mkRight(val);
   };
 }
 
@@ -365,17 +415,15 @@ export function safeDecodeObject_(foldA) {
       return mkLeft("Expected plain Object");
     }
     const out = {};
-    for (const k of Object.keys(v)) {
+    const keys = Object.keys(v);
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
       if (k === "__proto__") return mkLeft("Forbidden key: __proto__");
-      const r = unpackEither(foldA, decodeA(v[k]));
-      if (!r.ok) return mkLeft(`.${k}: ${r.err}`);
-      Object.defineProperty(out, k, {
-        value: r.val,
-        enumerable: true,
-        writable: true,
-        configurable: true,
-      });
+      unpackEither(foldA, decodeA(v[k]));
+      if (!_ok) return mkLeft(`.${k}: ${_err}`);
+      out[k] = _val;
     }
+    _val = undefined;
     return mkRight(out);
   };
 }
@@ -386,14 +434,20 @@ export function safeDecodeMaybe_(foldA) {
     if (typeof v === "object" && !Array.isArray(v)) {
       if (v.__ps === "N") return mkRight(nothing);
       if (v.__ps === "J") {
-        const r = unpackEither(foldA, decodeA(v.v));
-        if (!r.ok) return mkLeft(`Just: ${r.err}`);
-        return mkRight(just(r.val));
+        unpackEither(foldA, decodeA(v.v));
+        if (!_ok) return mkLeft(`Just: ${_err}`);
+        const val = _val;
+        _val = undefined;
+        return mkRight(just(val));
       }
     }
-    const plain = unpackEither(foldA, decodeA(v));
-    if (plain.ok) return mkRight(just(plain.val));
-    return mkLeft(`Expected Maybe wire value or valid inner value (${plain.err})`);
+    unpackEither(foldA, decodeA(v));
+    if (_ok) {
+      const val = _val;
+      _val = undefined;
+      return mkRight(just(val));
+    }
+    return mkLeft(`Expected Maybe wire value or valid inner value (${_err})`);
   };
 }
 
@@ -403,14 +457,18 @@ export function safeDecodeEither_(foldA) {
       return mkLeft("Expected Either wire object");
     }
     if (v.__ps === "L") {
-      const r = unpackEither(foldA, decodeL(v.v));
-      if (!r.ok) return mkLeft(`Left: ${r.err}`);
-      return mkRight(mkEithLeft(r.val));
+      unpackEither(foldA, decodeL(v.v));
+      if (!_ok) return mkLeft(`Left: ${_err}`);
+      const val = _val;
+      _val = undefined;
+      return mkRight(mkEithLeft(val));
     }
     if (v.__ps === "R") {
-      const r = unpackEither(foldB, decodeR(v.v));
-      if (!r.ok) return mkLeft(`Right: ${r.err}`);
-      return mkRight(mkEithRight(r.val));
+      unpackEither(foldB, decodeR(v.v));
+      if (!_ok) return mkLeft(`Right: ${_err}`);
+      const val = _val;
+      _val = undefined;
+      return mkRight(mkEithRight(val));
     }
     return mkLeft('Expected Either tag "__ps": "L" or "R"');
   };
@@ -421,27 +479,40 @@ export function safeDecodeTuple_(foldA) {
     if (!Array.isArray(v) || v.length !== 2) {
       return mkLeft("Expected 2-element Tuple array");
     }
-    const rA = unpackEither(foldA, decodeA(v[0]));
-    if (!rA.ok) return mkLeft(`[0]: ${rA.err}`);
-    const rB = unpackEither(foldB, decodeB(v[1]));
-    if (!rB.ok) return mkLeft(`[1]: ${rB.err}`);
-    return mkRight(mkTuple(rA.val)(rB.val));
+    unpackEither(foldA, decodeA(v[0]));
+    if (!_ok) return mkLeft(`[0]: ${_err}`);
+    const valA = _val;
+    unpackEither(foldB, decodeB(v[1]));
+    if (!_ok) return mkLeft(`[1]: ${_err}`);
+    const valB = _val;
+    _val = undefined;
+    return mkRight(mkTuple(valA)(valB));
   };
 }
 
 export function safeDecodeRecord_(foldVal) {
-  return (mkLeft) => (mkRight) => (entries) => (v) => {
-    if (!v || typeof v !== "object" || Array.isArray(v)) {
-      return mkLeft("Expected Record object");
+  return (mkLeft) => (mkRight) => (entries) => {
+    const len = entries.length;
+    const keys = new Array(len);
+    const fns = new Array(len);
+    for (let i = 0; i < len; i++) {
+      keys[i] = entries[i].key;
+      fns[i] = entries[i].fn;
     }
-    const out = {};
-    for (let i = 0; i < entries.length; i++) {
-      const { key, fn } = entries[i];
-      const rawField = Object.prototype.hasOwnProperty.call(v, key) ? v[key] : undefined;
-      const r = unpackEither(foldVal, fn(rawField));
-      if (!r.ok) return mkLeft(`.${key}: ${r.err}`);
-      defineOwn(out, key, r.val);
-    }
-    return mkRight(out);
+    return (v) => {
+      if (!v || typeof v !== "object" || Array.isArray(v)) {
+        return mkLeft("Expected Record object");
+      }
+      const out = {};
+      for (let i = 0; i < len; i++) {
+        const key = keys[i];
+        const rawField = Object.prototype.hasOwnProperty.call(v, key) ? v[key] : undefined;
+        unpackEither(foldVal, fns[i](rawField));
+        if (!_ok) return mkLeft(`.${key}: ${_err}`);
+        defineOwn(out, key, _val);
+      }
+      _val = undefined;
+      return mkRight(out);
+    };
   };
 }

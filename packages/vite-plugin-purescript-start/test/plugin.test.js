@@ -10,7 +10,7 @@ import {
 import { checkSources } from "../src/strict.js";
 import { transformPureScriptStart } from "../src/transform.js";
 import { createServer } from "vite";
-import { mergeImportProtection, purescriptTanStackStart } from "../src/index.js";
+import { importProtection, mergeImportProtection, purescriptTanStackStart } from "../src/index.js";
 
 describe("convention-based PureScript routes", () => {
   it("maps PureScript segment conventions (including Layout<Name>) to TanStack Router paths and IDs", () => {
@@ -129,7 +129,7 @@ describe("convention-based PureScript routes", () => {
       expect(customRouter).toContain("Router/index.js");
       expect(customRouter).toContain("notFoundMode: __opts.notFoundMode");
       expect(customRouter).toContain('typeof __psRouterOpts === "function"');
-      expect(customRouter).toContain("__opts.ssrNonce()");
+      expect(customRouter).toContain('typeof window === "undefined" && __opts.ssrNonce');
 
       expect(customRouter).toContain('["/about",false],["/",false],["/dashboard",false],["/api/health",true],["/posts/$postId",false]');
 
@@ -185,9 +185,14 @@ describe("convention-based PureScript routes", () => {
     expect(merged.include).toEqual([/output\//]);
   });
 
-  it("validates the stylesheets plugin option", () => {
+  it("validates the stylesheets plugin option and preserves nested paths in importProtection patterns", () => {
     expect(() => purescriptTanStackStart({ stylesheets: "src/app.css" })).toThrow(/stylesheets must be an array/);
     expect(() => purescriptTanStackStart({ stylesheets: [""] })).toThrow(/stylesheets must be an array/);
+
+    const prot = importProtection([".tanstack-purs/es", "../../output-es", "output"]);
+    expect(prot.include.some((re) => re.test("/app/.tanstack-purs/es/routes/index.tsx"))).toBe(true);
+    expect(prot.include.some((re) => re.test("/app/node_modules/lodash-es/es/index.js"))).toBe(false);
+    expect(prot.include.some((re) => re.test("/workspace/output-es/Routes.Index/index.js"))).toBe(true);
   });
 
   it("supports RootContext, path-bearing parent *Context, layout *Search, and explicit routePattern (dotted & breakout routes)", () => {
@@ -205,6 +210,7 @@ describe("convention-based PureScript routes", () => {
       fs.writeFileSync(path.join(srcDir, "Routes/Org/ParamOrgIdContext.purs"), "module Routes.Org.ParamOrgIdContext where\ntype Context r = ( org :: String | r )\n");
       fs.writeFileSync(path.join(srcDir, "Routes/Org/ParamOrgId.purs"), "module Routes.Org.ParamOrgId where\nroute = defineParentRoute (restrictSSR SSRDataOnly $ Routes.orgOrgId) {}\n");
       fs.writeFileSync(path.join(srcDir, "Routes/Org/ParamOrgId/Settings.purs"), "module Routes.Org.ParamOrgId.Settings where\nroute = defineRoute Routes.orgOrgIdSettings {}\n");
+      fs.writeFileSync(path.join(srcDir, "Routes/Org/ParamOrgId/Index.purs"), "module Routes.Org.ParamOrgId.Index where\nroute = defineRoute Routes.orgOrgIdIndex {}\n");
       fs.writeFileSync(path.join(srcDir, "Routes/LayoutAppSearch.purs"), "module Routes.LayoutAppSearch where\ntype Search = { tab :: String }\n");
       fs.writeFileSync(path.join(srcDir, "Routes/LayoutApp.purs"), "module Routes.LayoutApp where\nroute = defineLayoutRoute Routes.layoutApp {}\n");
       fs.writeFileSync(path.join(srcDir, "Routes/Robots.purs"), 'module Routes.Robots where\nroutePattern = "/robots.txt"\napiRoute = defineApiRoute Routes.robots {}\n');
@@ -220,6 +226,7 @@ describe("convention-based PureScript routes", () => {
       expect(genPurs).toContain("root :: RootHandle Unit (CtxRoot.Context ()) SSRFull");
       expect(genPurs).toContain('orgOrgId :: RouteHandle "/org/$orgId" ( orgId :: String ) Unit (CtxRoot.Context ()) (CtxOrgParamOrgId.Context ()) SSRFull');
       expect(genPurs).toContain('orgOrgIdSettings :: RouteHandle "/org/$orgId/settings" ( orgId :: String ) Unit (CtxRoot.Context (CtxOrgParamOrgId.Context ())) () SSRDataOnly');
+      expect(genPurs).toContain('orgOrgIdIndex :: RouteHandle "/org/$orgId" ( orgId :: String ) Unit (CtxRoot.Context (CtxOrgParamOrgId.Context ())) () SSRDataOnly');
       expect(genPurs).toContain('orgCustomChild :: RouteHandle "/org/$orgId/billing" ( orgId :: String ) Unit (CtxRoot.Context (CtxOrgParamOrgId.Context ())) () SSRDataOnly');
       expect(genPurs).toContain('layoutApp :: LayoutHandle "/_app" () SearchLayoutApp.Search (CtxRoot.Context ()) () SSRFull');
       expect(genPurs).toContain('robots :: RouteHandle "/robots.txt" () Unit (CtxRoot.Context ()) () SSRFull');
@@ -265,6 +272,29 @@ describe("convention-based PureScript routes", () => {
       expect(() => syncPureScriptRoutes({ pursSrcDir: srcDir, pursOutputDir: outDir, shimRoutesDir: shimDir })).toThrow(
         /startOptions.*bound directly/
       );
+      fs.unlinkSync(path.join(srcDir, "Start.purs"));
+
+      // Reject unmatched `$` tokens, empty routePattern, and routePattern on Root/Layout*
+      fs.writeFileSync(path.join(srcDir, "Routes/BadDollar.purs"), 'module Routes.BadDollar where\nroutePattern = "/price/$100"\nroute = defineRoute Routes.badDollar {}\n');
+      expect(() => syncPureScriptRoutes({ pursSrcDir: srcDir, pursOutputDir: outDir, shimRoutesDir: shimDir })).toThrow(/valid parameter name/);
+      fs.unlinkSync(path.join(srcDir, "Routes/BadDollar.purs"));
+
+      fs.writeFileSync(path.join(srcDir, "Routes/EmptyPat.purs"), 'module Routes.EmptyPat where\nroutePattern = ""\nroute = defineRoute Routes.emptyPat {}\n');
+      expect(() => syncPureScriptRoutes({ pursSrcDir: srcDir, pursOutputDir: outDir, shimRoutesDir: shimDir })).toThrow(/Invalid routePattern/);
+      fs.unlinkSync(path.join(srcDir, "Routes/EmptyPat.purs"));
+
+      fs.writeFileSync(path.join(srcDir, "Routes/LayoutBad.purs"), 'module Routes.LayoutBad where\nroutePattern = "/_bad"\nroute = defineLayoutRoute Routes.layoutBad {}\n');
+      expect(() => syncPureScriptRoutes({ pursSrcDir: srcDir, pursOutputDir: outDir, shimRoutesDir: shimDir })).toThrow(/routePattern is not supported/);
+      fs.unlinkSync(path.join(srcDir, "Routes/LayoutBad.purs"));
+
+      // Parent relocated via routePattern must NOT leak context to old directory children
+      fs.mkdirSync(path.join(srcDir, "Routes/Moved"), { recursive: true });
+      fs.writeFileSync(path.join(srcDir, "Routes/MovedContext.purs"), "module Routes.MovedContext where\ntype Context r = ( moved :: Boolean | r )\n");
+      fs.writeFileSync(path.join(srcDir, "Routes/Moved.purs"), 'module Routes.Moved where\nroutePattern = "/elsewhere"\nroute = defineParentRoute Routes.moved {}\n');
+      fs.writeFileSync(path.join(srcDir, "Routes/Moved/Child.purs"), "module Routes.Moved.Child where\nroute = defineRoute Routes.movedChild {}\n");
+      syncPureScriptRoutes({ pursSrcDir: srcDir, pursOutputDir: outDir, shimRoutesDir: shimDir });
+      const relocatedGen = fs.readFileSync(path.join(srcDir, "Generated/Routes.purs"), "utf8");
+      expect(relocatedGen).toContain('movedChild :: RouteHandle "/moved/child" () Unit () () SSRFull');
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
@@ -357,7 +387,8 @@ export var getPost = TanStack_Start_ServerFn.createServerFn(TanStack_Start_Serve
     const { code } = transformPureScriptStart(src, "/app/output/Mw/index.js");
     expect(code).toContain("signal ?? request?.signal ?? new AbortController().signal");
     expect(code).toContain('serverFnMeta ? "serverFn" : "router"');
-    expect(code).toContain("new URL(request.url).pathname");
+    expect(code).toContain('new URL(request.url, "http://localhost").pathname');
+    expect(code).toContain("runRequestMiddlewareServer(__isServerFn)");
     expect(code).toContain('createServerFn({ method: "GET" })');
   });
 });
@@ -391,6 +422,7 @@ describe("route generation regressions", () => {
         ["{ component = page, beforeLoad = Just guard }", false],
         ["{ component = page }\n    { beforeLoad = Just guard }", false],
         ["{ component = page } {- nested {- comment -} -} { beforeLoad = Just guard }", false],
+        ["{ component = a --> page, beforeLoad = Just guard }", false],
       ]) {
         route("Guarded", `route = defineRoute Routes.guarded defaultRoute\n  ${config}\n\npage = 1`);
         sync();
@@ -515,10 +547,18 @@ describe("strict", () => {
       check('module Page where\n{- {- -} " -}\nimport Unsafe.Coerce (unsafeCoerce)\nx = unsafeCoerce 1\ny = "ok"\n')
     ).toThrow(/unsafeCoerce/);
 
-    // defineStart / defineStartWith are only allowed in module Start
+    // defineStart / defineStartWith are only allowed in src/Start.purs (not just any file declaring `module Start`)
     expect(() => check("module Forged where\ns = defineStart defaultStartOptions\n")).toThrow(/defineStart/);
     expect(() => check("module Forged where\ns = defineStartWith defaultStartOptions (\\_ -> noFunctionMiddleware)\n")).toThrow(/defineStartWith/);
-    expect(() => check("module Start where\ns = defineStart defaultStartOptions\n")).not.toThrow();
+    expect(() => check("module Start where\ns = defineStart defaultStartOptions\n")).toThrow(/defineStart/);
+
+    const startDir = fs.mkdtempSync(path.join(os.tmpdir(), "purs-strict-start-"));
+    try {
+      fs.writeFileSync(path.join(startDir, "Start.purs"), "module Start where\ns = defineStart defaultStartOptions\n");
+      expect(() => checkSources(startDir, {})).not.toThrow();
+    } finally {
+      fs.rmSync(startDir, { recursive: true, force: true });
+    }
   });
 });
 

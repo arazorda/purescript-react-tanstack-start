@@ -33,6 +33,24 @@ function pathPattern(path) {
   return new RegExp(`^${source}/?$`, "i");
 }
 
+// Cache compiled route-path regexes across per-request `getRouter()` calls.
+const compiledRoutePathsCache = new WeakMap();
+
+function getCompiledRoutePaths(routePaths) {
+  let cached = compiledRoutePathsCache.get(routePaths);
+  if (cached) return cached;
+  let lastApiIndex = -1;
+  const patterns = new Array(routePaths.length);
+  for (let i = 0; i < routePaths.length; i++) {
+    const [routePath, api] = routePaths[i];
+    patterns[i] = { pattern: pathPattern(routePath), api };
+    if (api) lastApiIndex = i;
+  }
+  cached = { patterns, lastApiIndex };
+  compiledRoutePathsCache.set(routePaths, cached);
+  return cached;
+}
+
 export function installLocales_({ default: defaultCode, prefixed }) {
   const codes = [defaultCode, ...prefixed];
   for (const code of codes) {
@@ -45,18 +63,39 @@ export function installLocales_({ default: defaultCode, prefixed }) {
   }
 
   const split = (pathname) => {
-    const code = prefixed.find((c) => pathname === `/${c}` || pathname.startsWith(`/${c}/`));
-    return code ? { code, rest: pathname.slice(code.length + 1) || "/" } : null;
+    if (pathname.charCodeAt(0) !== 47) return null;
+    for (let i = 0; i < prefixed.length; i++) {
+      const c = prefixed[i];
+      const end = c.length + 1;
+      if (pathname.startsWith(c, 1) && (pathname.length === end || pathname.charCodeAt(end) === 47)) {
+        return { code: c, rest: pathname.length === end ? "/" : pathname.slice(end) };
+      }
+    }
+    return null;
   };
 
   return (router, routePaths) => {
-    const patterns = routePaths.map(([path, api]) => ({ pattern: pathPattern(path), api }));
+    const { patterns, lastApiIndex } = getCompiledRoutePaths(routePaths);
     // An API route has one address in every language.
-    const isApi = (pathname) => patterns.find((p) => p.pattern.test(pathname))?.api ?? false;
+    const isApi = (pathname) => {
+      for (let i = 0; i <= lastApiIndex; i++) {
+        if (patterns[i].pattern.test(pathname)) return patterns[i].api;
+      }
+      return false;
+    };
 
+    let cachedRawBase = null;
+    let cachedBase = "";
+    let cachedLowerBase = "";
     const basepath = () => {
-      const trimmed = (router.basepath ?? "").replace(/^\/+|\/+$/g, "");
-      return trimmed ? `/${trimmed}` : "";
+      const raw = router.basepath ?? "";
+      if (raw !== cachedRawBase) {
+        cachedRawBase = raw;
+        const trimmed = raw.replace(/^\/+|\/+$/g, "");
+        cachedBase = trimmed ? `/${trimmed}` : "";
+        cachedLowerBase = cachedBase.toLowerCase();
+      }
+      return cachedBase;
     };
 
     // Read the language from the address itself. It is the same on the server and in the
@@ -64,15 +103,15 @@ export function installLocales_({ default: defaultCode, prefixed }) {
     const currentCode = () => {
       const base = basepath();
       const pathname = router.history.location.pathname;
-      const lowerPath = pathname.toLowerCase();
-      const lowerBase = base.toLowerCase();
-      const inBase = !base
-        ? pathname
-        : lowerPath === lowerBase
-          ? "/"
-          : lowerPath.startsWith(`${lowerBase}/`)
-            ? pathname.slice(base.length)
-            : pathname;
+      let inBase = pathname;
+      if (base) {
+        const lowerPath = pathname.toLowerCase();
+        if (lowerPath === cachedLowerBase) {
+          inBase = "/";
+        } else if (lowerPath.startsWith(cachedLowerBase) && lowerPath.charCodeAt(cachedLowerBase.length) === 47) {
+          inBase = pathname.slice(base.length);
+        }
+      }
       return split(inBase)?.code ?? null;
     };
 

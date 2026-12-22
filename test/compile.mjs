@@ -211,9 +211,11 @@ bad = coerce`, /Could not match|Coercible/);
 import Data.Either (Either)
 import Data.Maybe (Maybe(..))
 import Effect.Aff (Aff)
+import Foreign.Object (Object)
 import Foreign.Object as Object
+import React.Basic.Hooks (Hook)
 import TanStack.Router (CompiledRouteSpec, CompiledRouterOptions, defaultRouterOptions, defineRouterOptionsPerRequest)
-import TanStack.Start (ApiRequest, FunctionMiddleware, GET(..), HandlerType(..), RequestMiddleware, ServerFn, ServerFnError, StartContext, appendNextResultHeader, callServerFnWith, composeMiddleware, continue, createFunctionMiddleware, createRequestMiddleware, createServerFn, defaultStartOptions, defineStart, defineStartWith, devCookieOptions, getGlobalRequestContext, getRequestHost, getRequestIP, getRequestProtocol, getResponseHeader, getResponseStatus, globalFunctionMiddleware, liftRequestMiddleware, nextResultHeader, nextResultStatus, readApiRequestJsonAs, removeResponseHeader, serverFnUrl, setNextResultHeader, singleRequestMiddleware, withServerMiddleware)
+import TanStack.Start (ApiRequest, FunctionMiddleware, GET(..), HandlerType(..), RawServerFn, RequestMiddleware, ServerFn, ServerFnError, StartContext, UseServerFn, WebResponse, appendNextResultHeader, callServerFnWith, composeMiddleware, continue, createFunctionMiddleware, createRequestMiddleware, createServerFn, defaultStartOptions, defineStart, defineStartWith, devCookieOptions, getGlobalRequestContext, getRequestHost, getRequestIP, getRequestProtocol, getResponseHeader, getResponseStatus, globalFunctionMiddleware, liftRequestMiddleware, nextResultHeader, nextResultStatus, readApiRequestJsonAs, removeResponseHeader, serverFnUrl, setNextResultHeader, singleRequestMiddleware, useRawServerFn, useRawServerFnWith, withServerMiddleware)
 reqMw :: RequestMiddleware () ( reqId :: String )
 reqMw = createRequestMiddleware
   { server: \\{ pathname, handlerType, next } -> do
@@ -264,7 +266,31 @@ routeWithMw :: CompiledRouteSpec -> CompiledRouteSpec
 routeWithMw = withServerMiddleware (singleRequestMiddleware reqMw)
 jsonBody :: ApiRequest -> _
 jsonBody = readApiRequestJsonAs :: ApiRequest -> _ (Either String { ok :: Boolean })
-devCookies = devCookieOptions`);
+devCookies = devCookieOptions
+rawHook :: RawServerFn GET Unit -> Hook UseServerFn (Unit -> Aff (Either ServerFnError WebResponse))
+rawHook = useRawServerFn
+rawHookWith :: RawServerFn GET Unit -> Hook UseServerFn ({ headers :: Object String } -> Unit -> Aff (Either ServerFnError WebResponse))
+rawHookWith = useRawServerFnWith`);
+
+  compile("DefineStartWithDropsReqCtx", `
+import TanStack.Start (RequestMiddleware, continue, createRequestMiddleware, defaultStartOptions, defineStartWith, noFunctionMiddleware, singleRequestMiddleware)
+reqMw :: RequestMiddleware () ( reqId :: String )
+reqMw = createRequestMiddleware { server: \\{ next } -> continue (next { reqId: "r-1" }) }
+bad = defineStartWith (defaultStartOptions { requestMiddleware = singleRequestMiddleware reqMw }) (\\_ -> noFunctionMiddleware)`, /reqId|Union/);
+
+  compile("DefineStartWithCollision", `
+import TanStack.Start (FunctionMiddleware, RequestMiddleware, continue, createFunctionMiddleware, createRequestMiddleware, defaultStartOptions, defineStartWith, singleMiddleware, singleRequestMiddleware)
+reqMw :: RequestMiddleware () ( reqId :: String )
+reqMw = createRequestMiddleware { server: \\{ next } -> continue (next { reqId: "r-1" }) }
+fnMw :: FunctionMiddleware () ( reqId :: Int )
+fnMw = createFunctionMiddleware { server: \\{ next } -> continue (next { reqId: 42 }) }
+bad = defineStartWith (defaultStartOptions { requestMiddleware = singleRequestMiddleware reqMw }) (\\_ -> singleMiddleware fnMw)`, /reqId|Int|String|Union/);
+
+  compile("FormServerFnRejectsInputValidator", `
+import Data.Either (Either(..))
+import TanStack.Start (FormData, POST, ServerFn, createFormServerFn)
+bad :: ServerFn POST FormData String
+bad = createFormServerFn { formValidator: \\_ -> Right unit, inputValidator: \\_ -> Right unit, handler: \\_ -> pure "ok" }`, /only optional field/);
 
   compile("StartContextCollision", `
 import TanStack.Start (FunctionMiddleware, RequestMiddleware, continue, createFunctionMiddleware, createRequestMiddleware, defaultStartOptions, defineStart, singleMiddleware, singleRequestMiddleware)

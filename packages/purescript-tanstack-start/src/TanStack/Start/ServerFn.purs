@@ -23,6 +23,7 @@ module TanStack.Start.ServerFn
   , serverFnUrl
   , rawServerFnUrl
   , class ServerFnOptions
+  , class FormServerFnOptions
   , createServerFn
   , createFormServerFn
   , createRawServerFn
@@ -37,6 +38,8 @@ module TanStack.Start.ServerFn
   , UseServerFn
   , useServerFn
   , useServerFnWith
+  , useRawServerFn
+  , useRawServerFnWith
   , createServerOnlyFn
   , createClientOnlyFn
   , createIsomorphicFn
@@ -173,12 +176,22 @@ createServerFn
   -> ServerFn method input output
 createServerFn _ _ = notRewritten "createServerFn"
 
+-- | The only optional field of `createFormServerFn` is `middleware :: MiddlewareChain ctx`.
+class FormServerFnOptions :: RowList Type -> Row Type -> Constraint
+class FormServerFnOptions options ctx | options -> ctx
+
+instance FormServerFnOptions Nil ()
+else instance FormServerFnOptions (Cons "middleware" (MiddlewareChain ctx) Nil) ctx
+else instance
+  Fail (Text "The only optional field of `createFormServerFn` is `middleware :: MiddlewareChain ctx`.") =>
+  FormServerFnOptions options ctx
+
 -- | Create a server function that receives a form. It is always a `POST`. `middleware` is
 -- | optional.
 createFormServerFn
   :: forall options list input ctx output
    . RowToList options list
-  => ServerFnOptions list Unit ctx
+  => FormServerFnOptions list ctx
   => Wire output
   => { formValidator :: FormValidator input
      , handler :: { data :: input, context :: Record ctx } -> ServerM output
@@ -301,6 +314,27 @@ useServerFnWith fn = unsafeHook do
   wrapped <- runEffectFn1 useServerFnSafe_ fn
   runEffectFn2 useMemo1_ (\w opts input -> callServerFnWith opts w input) wrapped
 
+-- | `callRawServerFn` for components. Follows redirects thrown by the raw server function.
+useRawServerFn
+  :: forall method input
+   . ServerFnInput input
+  => RawServerFn method input
+  -> Hook UseServerFn (input -> Aff (Either ServerFnError WebResponse))
+useRawServerFn fn = unsafeHook do
+  wrapped <- runEffectFn1 useRawServerFnSafe_ fn
+  runEffectFn2 useMemo1_ callRawServerFn wrapped
+
+-- | Like `useRawServerFn`, also accepting call-site `headers` and/or `signal`.
+useRawServerFnWith
+  :: forall method input opts opts_
+   . Union opts opts_ CallServerFnOptions
+  => ServerFnInput input
+  => RawServerFn method input
+  -> Hook UseServerFn (Record opts -> input -> Aff (Either ServerFnError WebResponse))
+useRawServerFnWith fn = unsafeHook do
+  wrapped <- runEffectFn1 useRawServerFnSafe_ fn
+  runEffectFn2 useMemo1_ (\w opts input -> callRawServerFnWith opts w input) wrapped
+
 -- | A function that only runs on the server. Its body is not in the client bundle.
 createServerOnlyFn :: forall a b. (a -> ServerM b) -> (a -> ServerM b)
 createServerOnlyFn _ = notRewritten "createServerOnlyFn"
@@ -347,6 +381,7 @@ runClientAffMToPromise = fromAff <<< unsafeRunClientAffM
 foreign import invokeServerFn_ :: forall m i o opts. EffectFn3 (ServerFn m i o) Foreign opts (Promise WireValue)
 foreign import invokeRawServerFn_ :: forall m i opts. EffectFn3 (RawServerFn m i) Foreign opts (Promise WebResponse)
 foreign import useServerFnSafe_ :: forall m i o. EffectFn1 (ServerFn m i o) (ServerFn m i o)
+foreign import useRawServerFnSafe_ :: forall m i. EffectFn1 (RawServerFn m i) (RawServerFn m i)
 foreign import useMemo1_ :: forall a b. EffectFn2 (a -> b) a b
 foreign import refEq_ :: Foreign -> Foreign -> Boolean
 

@@ -113,3 +113,14 @@ export function withView_(route) {
 export function withShell_(shellComponent) {
   return (route) => (shellComponent == null ? route : { ...route, shellComponent });
 }
+
+const DEFAULT_BEFORE_LOAD = Symbol("purescript-tanstack-router/default-before-load");
+
+export function markDefaultBeforeLoad_(fn) {
+  fn[DEFAULT_BEFORE_LOAD] = true;
+  return fn;
+}
+
+export function isDefaultBeforeLoad_(fn) {
+  return Boolean(fn && fn[DEFAULT_BEFORE_LOAD] === true);
+}

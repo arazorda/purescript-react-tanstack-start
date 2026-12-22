@@ -38,6 +38,7 @@ module TanStack.Start.Middleware
   , runMiddlewareOutcome
   , awaitNext
   , runMiddlewareServer
+  , runRequestMiddlewareServer
   , notRewritten
   ) where
 
@@ -133,15 +134,24 @@ runMiddlewareOutcome = case _ of
 awaitNext :: Effect (Promise NextResult) -> ServerM NextResult
 awaitNext next = unsafeMkServerM (liftEffect next >>= toAff' nextError_)
 
--- | Internal bridge helper used by `vite-plugin-purescript-start` transformed middleware.
+-- | Internal bridge helper used by `vite-plugin-purescript-start` transformed function middleware.
 runMiddlewareServer :: ServerM MiddlewareOutcome -> Effect (Promise NextResult)
 runMiddlewareServer m = hideErrors <<< restoreNextError_ <$> fromAff (unsafeRunServerM (m >>= runMiddlewareOutcome))
+
+-- | Internal bridge helper used by `vite-plugin-purescript-start` transformed request middleware.
+-- | Marks non-redirect short-circuit `Response`s on server-function RPC requests with
+-- | `x-tss-raw: thrown` so TanStack's client RPC fetcher never parses error JSON as Wire output.
+runRequestMiddlewareServer :: Boolean -> ServerM MiddlewareOutcome -> Effect (Promise NextResult)
+runRequestMiddlewareServer isServerFn m =
+  markServerFnShortCircuit_ isServerFn <<< hideErrors <<< restoreNextError_
+    <$> fromAff (unsafeRunServerM (m >>= runMiddlewareOutcome))
 
 -- | The body of the functions that the Vite plugin rewrites.
 foreign import notRewritten :: forall a. String -> a
 
 foreign import nextError_ :: Foreign -> Error
 foreign import restoreNextError_ :: Promise NextResult -> Promise NextResult
+foreign import markServerFnShortCircuit_ :: Boolean -> Promise NextResult -> Promise NextResult
 foreign import responseAsNextResult_ :: WebResponse -> NextResult
 foreign import nextResultStatus_ :: NextResult -> Int
 foreign import nextResultHeader_ :: Fn2 String NextResult (Nullable String)

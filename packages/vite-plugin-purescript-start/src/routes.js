@@ -85,7 +85,8 @@ function walkPursFiles(dir, prefix = []) {
 // Keep tokens in comments and string literals out of convention detection.
 // Preserve newlines for top-level bindings and handle nested block comments.
 function routeSource(source) {
-  const token = /--[^\n]*|\{-|"""[\s\S]*?"""|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\\n])'/g;
+  const token =
+    /--+(?![!#$%&*+./<=>?@\\^|~:-])[^\n]*|\{-|"""[\s\S]*?"""|"(?:\\[\s\S]|[^"\\\n])*"|(?<![\w'])'(?:\\.|[^'\\\n])'/g;
   let result = "";
   let start = 0;
   for (let match; (match = token.exec(source)); ) {
@@ -173,10 +174,10 @@ function stripCommentsKeepStrings(source) {
 
 function extractRoutePattern(rawSrc, filePath) {
   const cleaned = stripCommentsKeepStrings(rawSrc);
-  const match = /^routePattern\s*=\s*"([^"\n]+)"/m.exec(cleaned);
+  const match = /^routePattern\s*=\s*"([^"\n]*)"/m.exec(cleaned);
   if (!match) return null;
   const pattern = match[1];
-  if (!pattern.startsWith("/") || /[\s?#*\\]/.test(pattern)) {
+  if (!pattern || !pattern.startsWith("/") || /[\s?#*\\]/.test(pattern)) {
     throw routeError(
       filePath,
       `Invalid routePattern ${JSON.stringify(pattern)}: must start with "/" and contain no whitespace or query/hash/wildcard characters.`
@@ -229,6 +230,12 @@ function parseCustomRoutePattern(pattern, filePath) {
           return `{$${name}}`;
         }
       );
+      if (normalizedSeg.replace(/\{\$([A-Za-z][A-Za-z0-9_]*)\}/g, "").includes("$")) {
+        throw routeError(
+          filePath,
+          `Invalid routePattern ${JSON.stringify(pattern)}: "$" must introduce a valid parameter name like "$slug" or "{$slug}" (or be a standalone "$" splat segment).`
+        );
+      }
     }
 
     // Escape literal dots for TanStack Router's file-based router-generator.
@@ -375,7 +382,13 @@ export function scanPureScriptRoutes(pursSrcDir) {
     const isApi =
       /\bapiRoute\s*(::|=)/.test(srcText) && !/\broute\s*(::|=)/.test(srcText);
 
-    const customPattern = !isRoot && !isLayout ? extractRoutePattern(file.rawSrc, file.absPath) : null;
+    const customPattern = extractRoutePattern(file.rawSrc, file.absPath);
+    if (customPattern && (isRoot || isLayout)) {
+      throw routeError(
+        file.absPath,
+        `routePattern is not supported on ${isRoot ? "Routes.Root" : "Layout*"} modules.`
+      );
+    }
     let params;
     let routeId;
     let routePath;
@@ -407,19 +420,11 @@ export function scanPureScriptRoutes(pursSrcDir) {
       tanstackRelFile = isRoot ? "__root.tsx" : `${fileParts.join("/")}.tsx`;
     }
 
-    // Collect ancestor context modules (RootContext + any ancestor layout or path-bearing parent)
+    // Collect RootContext first; non-root parent contexts are resolved uniformly below
+    // using the effective TanStack routeId hierarchy.
     const ancestorContexts = [];
     if (!isRoot && rootContextInfo) {
       ancestorContexts.push({ key: "Root", ...rootContextInfo });
-    }
-    if (!isRoot && !customPattern) {
-      for (let i = 0; i < file.segments.length - 1; i++) {
-        const ancestorKey = file.segments.slice(0, i + 1).join(".");
-        const ctxInfo = contextModulesByLayoutKey.get(ancestorKey);
-        if (ctxInfo) {
-          ancestorContexts.push({ key: ancestorKey, ...ctxInfo });
-        }
-      }
     }
 
     const ownContext = contextModulesByLayoutKey.get(routeKey) ?? null;
@@ -463,17 +468,19 @@ export function scanPureScriptRoutes(pursSrcDir) {
     routes.push(route);
   }
 
-  // Resolve TanStack parent-route ancestor contexts for customPattern routes based on their
-  // effective routeId hierarchy (e.g. `/org/$orgId/settings` inherits `/org/$orgId`, while
-  // breakout `/posts_/new` does NOT inherit `/posts`).
+  // Resolve TanStack parent-route ancestor contexts uniformly from each route's effective
+  // routeId hierarchy (e.g. `/org/$orgId/settings` and `/org/$orgId/` inherit `/org/$orgId`,
+  // while breakout `/posts_/new` does NOT inherit `/posts`, and children whose directory
+  // parent relocated via `routePattern` don't inherit a non-parent).
   const byRouteId = new Map(routes.filter((r) => !r.isRoot).map((r) => [r.routeId, r]));
   for (const route of routes) {
-    if (route.isRoot || !route.hasCustomPattern) continue;
+    if (route.isRoot) continue;
     const idSegs = route.routeId.split("/").filter(Boolean);
-    for (let i = 1; i < idSegs.length; i++) {
+    const maxPrefixLen = route.routeId.endsWith("/") && route.routeId !== "/" ? idSegs.length : idSegs.length - 1;
+    for (let i = 1; i <= maxPrefixLen; i++) {
       const prefixId = "/" + idSegs.slice(0, i).join("/");
       const parent = byRouteId.get(prefixId);
-      if (parent?.ownContext) {
+      if (parent && parent !== route && parent.ownContext) {
         route.ancestorContexts.push({ key: parent.segments.join("."), ...parent.ownContext });
       }
     }
@@ -511,24 +518,16 @@ function buildContextTypeExpr(contexts, aliasMap) {
   return acc;
 }
 
-// Walk actual route ancestors, including ordinary parents and pathless
-// layouts without context modules. For customPattern routes, walk the effective
-// TanStack routeId hierarchy so breakouts (`/posts_/new`) don't inherit broken-out
-// parents and nested custom patterns inherit their true TanStack parent.
-function parentSsr(route, byModule, byRouteId, aliases, rootRoute) {
+// Walk actual TanStack route ancestors uniformly via the effective routeId hierarchy,
+// including ordinary parents and pathless layouts without context modules.
+function parentSsr(route, byRouteId, aliases, rootRoute) {
   let contextMode;
   const parents = [];
-  if (route.hasCustomPattern) {
-    const idSegs = route.routeId.split("/").filter(Boolean);
-    for (let i = idSegs.length - 1; i > 0; i--) {
-      const parent = byRouteId.get("/" + idSegs.slice(0, i).join("/"));
-      if (parent) parents.push(parent);
-    }
-  } else {
-    for (let n = route.segments.length - 1; n > 0; n--) {
-      const parent = byModule.get("Routes." + route.segments.slice(0, n).join("."));
-      if (parent) parents.push(parent);
-    }
+  const idSegs = route.routeId.split("/").filter(Boolean);
+  const maxPrefixLen = route.routeId.endsWith("/") && route.routeId !== "/" ? idSegs.length : idSegs.length - 1;
+  for (let i = maxPrefixLen; i >= 1; i--) {
+    const parent = byRouteId.get("/" + idSegs.slice(0, i).join("/"));
+    if (parent && parent !== route) parents.push(parent);
   }
   for (const parent of parents) {
     if (parent.ssrMode === null) {
@@ -581,9 +580,8 @@ export function renderGeneratedRoutesPurs(routes) {
     }
   }
 
-  const byModule = new Map(nonRoot.map((r) => [r.moduleName, r]));
   const byRouteId = new Map(nonRoot.map((r) => [r.routeId, r]));
-  const inheritedModes = new Map(routes.map((r) => [r, r.isRoot ? "SSRFull" : parentSsr(r, byModule, byRouteId, ctxAliases, rootRoute)]));
+  const inheritedModes = new Map(routes.map((r) => [r, r.isRoot ? "SSRFull" : parentSsr(r, byRouteId, ctxAliases, rootRoute)]));
   const modes = new Set(inheritedModes.values());
 
   const lines = [
@@ -1091,19 +1089,27 @@ ${routeTiming}
 
 const generatedHeader = "AUTO-GENERATED BY vite-plugin-purescript-start — DO NOT EDIT";
 
+function isOwnedContent(content) {
+  const newline = content.indexOf("\n");
+  const firstLine = (newline === -1 ? content : content.slice(0, newline)).trimEnd();
+  return firstLine === "// " + generatedHeader || firstLine === "-- | " + generatedHeader;
+}
+
 function ownedFile(filePath) {
   if (!fs.lstatSync(filePath).isFile()) return false;
-  const firstLine = fs.readFileSync(filePath, "utf8").split("\n", 1)[0].trimEnd();
-  return firstLine === "// " + generatedHeader || firstLine === "-- | " + generatedHeader;
+  return isOwnedContent(fs.readFileSync(filePath, "utf8"));
 }
 
 function writeIfChanged(filePath, content) {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
   if (fs.existsSync(filePath)) {
-    if (!ownedFile(filePath)) {
+    if (!fs.lstatSync(filePath).isFile()) {
       throw new Error(`Refusing to overwrite a non-generated file: ${filePath}`);
     }
     const existing = fs.readFileSync(filePath, "utf8");
+    if (!isOwnedContent(existing)) {
+      throw new Error(`Refusing to overwrite a non-generated file: ${filePath}`);
+    }
     if (existing === content) return false;
   }
   fs.writeFileSync(filePath, content, "utf8");
@@ -1210,7 +1216,7 @@ export function getRouter() {
     ...(RouterInnerWrap ? { InnerWrap: RouterInnerWrap } : {}),
     ...(__opts.dehydrate ? { dehydrate: () => __opts.dehydrate() } : {}),
     ...(__opts.hydrate ? { hydrate: (data) => __opts.hydrate(data)() } : {}),
-    ...(__opts.ssrNonce ? { ssr: { nonce: __opts.ssrNonce() } } : {}),
+    ...(typeof window === "undefined" && __opts.ssrNonce ? { ssr: { nonce: __opts.ssrNonce() } } : {}),
   });
   return __opts.installLocales
     ? __opts.installLocales(router, __routePaths)

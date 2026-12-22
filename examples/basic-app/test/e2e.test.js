@@ -145,9 +145,10 @@ describe("Wire", () => {
     const decodedDate = Serializable.wireJSDate.wire.fromWire(Serializable.wireJSDate.wire.toWire(new Date(iso)));
     expect(decodedDate.toISOString()).toBe(iso);
     expect(Serializable.wireJSDate.wire.safeFromWire("not-a-date")).toBeInstanceOf(DataEither.Left);
-    // Reject non-ISO / local-timezone strings and invalid JSDate serialization
+    // Reject non-ISO / local-timezone strings, calendar rollover dates, and invalid JSDate serialization
     expect(Serializable.wireJSDate.wire.safeFromWire("0")).toBeInstanceOf(DataEither.Left);
     expect(Serializable.wireJSDate.wire.safeFromWire("2026/01/01")).toBeInstanceOf(DataEither.Left);
+    expect(Serializable.wireJSDate.wire.safeFromWire("2026-02-31T00:00:00Z")).toBeInstanceOf(DataEither.Left);
     expect(() => Serializable.wireJSDate.wire.toWire(new Date("invalid"))).toThrow(RangeError);
     const rawBytes = new Uint8Array([10, 20, 30, 255]);
     const encodedBytes = Serializable.wireUint8Array.wire.toWire(rawBytes);
@@ -367,6 +368,77 @@ describe("purescript-react-tanstack-start E2E (production build)", () => {
       headers: { "sec-fetch-site": "cross-site" },
     });
     await expect(badSiteClient({ data: { postId: "1" } })).rejects.toThrow(/403/);
+
+    // createRpcTestClient preserves redirect and notFound signals, accepts Headers instances, and rejects truncated frames
+    const rpcRedirect = await createRpcTestClient(serverHandler, rpcHandlers.redirectToAboutFn_createServerFn_handler, "GET");
+    const redirectEither = await ControlPromise.fromAff(
+      ServerFnMod.callServerFn(noInput)(Serializable.wireString)(rpcRedirect)()
+    )();
+    expect(redirectEither).toBeInstanceOf(DataEither.Left);
+    expect(redirectEither.value0).toBeInstanceOf(ServerFnMod.RedirectError);
+
+    const notFoundHandler = {
+      fetch: async () => new Response(JSON.stringify({ isNotFound: true }), {
+        status: 404,
+        headers: { "content-type": "application/json" },
+      }),
+    };
+    const rpcNotFound = await createRpcTestClient(notFoundHandler, "/_serverFn/nf", "GET");
+    const nfEither = await ControlPromise.fromAff(
+      ServerFnMod.callServerFn(noInput)(Serializable.wireString)(rpcNotFound)()
+    )();
+    expect(nfEither).toBeInstanceOf(DataEither.Left);
+    expect(nfEither.value0).toBeInstanceOf(ServerFnMod.NotFoundError);
+
+    let seenHeader;
+    const hdrHandler = {
+      fetch: async (r) => {
+        seenHeader = r.headers.get("x-from-headers-obj");
+        return new Response(JSON.stringify({ result: "ok" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      },
+    };
+    const rpcHdr = await createRpcTestClient(hdrHandler, "/_serverFn/hdr", "GET");
+    expect(await rpcHdr({ headers: new Headers({ "x-from-headers-obj": "yes" }) })).toBe("ok");
+    expect(seenHeader).toBe("yes");
+
+    const truncatedHandler = {
+      fetch: async () => {
+        const badFrame = new Uint8Array([0, 0, 0, 0, 0, 0, 0, 0, 50, 1, 2, 3]);
+        return new Response(badFrame, {
+          status: 200,
+          headers: { "content-type": "application/x-tss-framed; v=1", "x-tss-serialized": "true" },
+        });
+      },
+    };
+    const rpcTrunc = await createRpcTestClient(truncatedHandler, "/_serverFn/trunc", "GET");
+    await expect(rpcTrunc()).rejects.toThrow(/Truncated framed response/);
+
+    // runRequestMiddlewareServer marks short-circuit JSON responses on serverFn requests with x-tss-raw: thrown
+    const Middleware = await import("../../../output/TanStack.Start.Middleware/index.js");
+    const shortJson = new Middleware.ShortCircuitResponse(Http.jsonResponse(Serializable.plainJsonRecord()(Serializable.plainJsonRowListCons({ reflectSymbol: () => "err" })(Serializable.plainJsonString)(Serializable.plainJsonRowListNil)))(Http.StatusUnauthorized.value)({ err: "denied" }));
+    const rpcShortRes = await Middleware.runRequestMiddlewareServer(true)(EffectAff.applicativeAff.pure(shortJson))();
+    expect(rpcShortRes.headers.get("x-tss-raw")).toBe("thrown");
+    const pageShortRes = await Middleware.runRequestMiddlewareServer(false)(EffectAff.applicativeAff.pure(shortJson))();
+    expect(pageShortRes.headers.get("x-tss-raw")).toBeNull();
+
+    // defaultRootRoute / defaultLayoutRoute omit unused beforeLoad to avoid per-navigation Aff overhead
+    const RouteMod = await import("../../../output/TanStack.Router.Route/index.js");
+    const { root } = await import("../../../output/Generated.Routes/index.js");
+    const emptyRecWire = Serializable.wireRecord()(Serializable.wireRowListNil);
+    const compiledRoot = RouteMod.defineRootRoute(emptyRecWire)(Serializable.wireUnit)(Serializable.wireUnit)(root)({
+      ...RouteMod.defaultRootRoute,
+      component: () => () => () => null,
+    });
+    expect(compiledRoot.beforeLoad).toBeNull();
+    const compiledRootWithGuard = RouteMod.defineRootRoute(emptyRecWire)(Serializable.wireUnit)(Serializable.wireUnit)(root)({
+      ...RouteMod.defaultRootRoute,
+      beforeLoad: () => EffectAff.applicativeAff.pure(new RouteMod.Ok({})),
+      component: () => () => () => null,
+    });
+    expect(typeof compiledRootWithGuard.beforeLoad).toBe("function");
   });
 
   it("handles RawStream unwrap on both server RawStream wrappers and client ReadableStreams, HttpStatus 200-599/205, SSE sanitization & stream cancellation, partitioned cookies, and immutable NextResult headers", async () => {

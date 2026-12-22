@@ -73,6 +73,9 @@ export function runApiHandlerInScope_(request, runHandler) {
       const statusChanged = status !== res.status;
       if (!headersChanged && !statusChanged) return res;
       const body = status === 204 || status === 205 || status === 304 ? null : res.body;
+      if (body === null && res.body) {
+        res.body.cancel().catch(() => {});
+      }
       return new Response(body, {
         status,
         statusText: res.statusText,

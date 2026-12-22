@@ -37,12 +37,16 @@ function headersToObject(headers) {
   const out = {};
   if (headers && typeof headers.forEach === "function") {
     headers.forEach((v, k) => {
-      Object.defineProperty(out, k, {
-        value: v,
-        enumerable: true,
-        writable: true,
-        configurable: true,
-      });
+      if (k === "__proto__") {
+        Object.defineProperty(out, k, {
+          value: v,
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
+      } else {
+        out[k] = v;
+      }
     });
   }
   return out;

@@ -60,16 +60,18 @@ function isAllowed(moduleName, allow) {
 /** Throws if the app's modules in `folder` contain unchecked code. */
 export function checkSources(folder, { generated, allow = [] }) {
   const problems = [];
+  const startPursPath = path.resolve(folder, "Start.purs");
   for (const name of fs.readdirSync(folder, { recursive: true }).sort()) {
     const file = path.join(folder, name);
     if (!name.endsWith(".purs") || file === generated) continue;
     const source = stripTextAndComments(fs.readFileSync(file, "utf8"));
     const moduleName = source.match(/^\s*module\s+([\w.']+)/)?.[1];
     if (isAllowed(moduleName, allow)) continue;
+    const isStartEntry = path.resolve(file) === startPursPath && moduleName === "Start";
     for (const { 0: text, index } of source.matchAll(unchecked)) {
       if (text.startsWith("unsafe") && isRecordFieldAccess(source, index)) continue;
       if (text.startsWith("defineStart")) {
-        if (moduleName === "Start" || isRecordFieldAccess(source, index)) continue;
+        if (isStartEntry || isRecordFieldAccess(source, index)) continue;
       }
       problems.push({ file, line: source.slice(0, index).split("\n").length, text });
     }

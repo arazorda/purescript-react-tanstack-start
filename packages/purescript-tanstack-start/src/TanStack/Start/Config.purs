@@ -81,9 +81,12 @@ defineStart opts =
 
 -- | Like `defineStart`, when global `functionMiddleware` depends on context fields added by
 -- | global `requestMiddleware` (seed the function chain with `globalFunctionMiddleware reqCtx`).
+-- | Rejects dropping or colliding with fields from `reqCtx`.
 defineStartWith
-  :: forall reqCtx allFnCtx
-   . StartOptions reqCtx ()
+  :: forall reqCtx addedFnCtx allFnCtx
+   . Union reqCtx addedFnCtx allFnCtx
+  => Nub allFnCtx allFnCtx
+  => StartOptions reqCtx ()
   -> (StartContext reqCtx reqCtx -> MiddlewareChain allFnCtx)
   -> { options :: CompiledStartOptions, context :: StartContext reqCtx allFnCtx }
 defineStartWith opts mkFnMiddleware =

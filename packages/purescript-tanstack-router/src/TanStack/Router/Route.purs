@@ -858,10 +858,18 @@ type LayoutRouteConfig id params search parentCtx ownCtx ctx deps loaderData =
       (ViewFields (RouteApi id params search ctx loaderData -> Effect (ReactComponent {})) ())
   }
 
+foreign import withView_ :: CompiledRouteSpec -> CompiledRouteView -> CompiledRouteSpec
+foreign import withShell_ :: Nullable (Effect (ReactComponent { children :: JSX })) -> CompiledRouteSpec -> CompiledRouteSpec
+foreign import markDefaultBeforeLoad_ :: forall a. a -> a
+foreign import isDefaultBeforeLoad_ :: forall a. a -> Boolean
+
+defaultNoopBeforeLoad :: forall ctx. ctx -> Aff (RouteOutcome {})
+defaultNoopBeforeLoad = markDefaultBeforeLoad_ \_ -> pure (Ok {})
+
 -- | The defaults for `defineLayoutRoute` and `defineParentRoute`. Set at least `component`,
 -- | and `beforeLoad` if the route has a `*Context.purs` module.
 defaultLayoutRoute :: forall ctx search loader head headers. { | DefaultFields (ctx -> Aff (RouteOutcome {})) search loader head headers (ViewFields Unit ()) }
-defaultLayoutRoute = defaultRoute { beforeLoad = \_ -> pure (Ok {}) }
+defaultLayoutRoute = defaultRoute { beforeLoad = defaultNoopBeforeLoad }
 
 -- | Define a pathless layout around other pages (`Routes/Layout<Name>.purs`). `beforeLoad`
 -- | must return the record in the layout's `*Context.purs` module.
@@ -878,8 +886,9 @@ defineLayoutRoute
   -> LayoutRouteConfig id params search parentCtx ownCtx ctx deps loaderData
   -> CompiledRouteSpec
 defineLayoutRoute (LayoutHandle r) cfg =
-  withView_ (compileRoute handle (Just cfg.beforeLoad) cfg) (defineRouteView (viewConfig (cfg.component (routeApi handle)) cfg))
+  withView_ (compileRoute handle beforeLoadOpt cfg) (defineRouteView (viewConfig (cfg.component (routeApi handle)) cfg))
   where
+  beforeLoadOpt = if isDefaultBeforeLoad_ cfg.beforeLoad then Nothing else Just cfg.beforeLoad
   handle :: RouteHandle id params search parentCtx ownCtx ssr
   handle = RouteHandle { path: r.routeId, routeId: r.routeId, search: r.search, parseSearch: r.parseSearch, ssrOverride: r.ssrOverride }
 
@@ -901,7 +910,9 @@ defineParentRoute
   -> ParentRouteConfig path params search parentCtx ownCtx ctx deps loaderData
   -> CompiledRouteSpec
 defineParentRoute handle cfg =
-  withView_ (compileRoute handle (Just cfg.beforeLoad) cfg) (defineRouteView (viewConfig (cfg.component (routeApi handle)) cfg))
+  withView_ (compileRoute handle beforeLoadOpt cfg) (defineRouteView (viewConfig (cfg.component (routeApi handle)) cfg))
+  where
+  beforeLoadOpt = if isDefaultBeforeLoad_ cfg.beforeLoad then Nothing else Just cfg.beforeLoad
 
 type RootRouteConfig search ownCtx deps loaderData =
   { | RouteFields (BeforeLoadContext () search () -> Aff (RouteOutcome (Record ownCtx))) () search ownCtx deps loaderData
@@ -934,8 +945,9 @@ defineRootRoute
   -> CompiledRouteSpec
 defineRootRoute (RootHandle r) cfg =
   withShell_ (toNullable (map once_ cfg.shellComponent))
-    (withView_ (compileRoute handle (Just cfg.beforeLoad) cfg) (defineRouteView (viewConfig (cfg.component (routeApi handle)) cfg)))
+    (withView_ (compileRoute handle beforeLoadOpt cfg) (defineRouteView (viewConfig (cfg.component (routeApi handle)) cfg)))
   where
+  beforeLoadOpt = if isDefaultBeforeLoad_ cfg.beforeLoad then Nothing else Just cfg.beforeLoad
   handle :: RouteHandle "__root__" () search () ownCtx ssr
   handle = RouteHandle { path: "__root__", routeId: "__root__", search: r.search, parseSearch: r.parseSearch, ssrOverride: r.ssrOverride }
 
@@ -967,9 +979,6 @@ viewConfig component cfg =
   , errorComponent: cfg.errorComponent
   }
 
-foreign import withView_ :: CompiledRouteSpec -> CompiledRouteView -> CompiledRouteSpec
-foreign import withShell_ :: Nullable (Effect (ReactComponent { children :: JSX })) -> CompiledRouteSpec -> CompiledRouteSpec
-
 -- The loader decides the type of the loader data. A view can't choose it, so this isn't exported.
 routeApi
   :: forall path params search parentCtx ownCtx ctx ssr loaderData
@@ -996,7 +1005,7 @@ compileRoute (RouteHandle handle) beforeLoad cfg = makeRouteOptions_
   , validateSearch: toNullable $ handle.search <#> \codec -> codec.serialize <<< codec.parse
   , beforeLoad: toNullable $ beforeLoad <#> \fn ctx ->
       fromAff (toWire <$> (fn (beforeLoadContext handle.parseSearch ctx) >>= runRouteOutcome))
-  , loaderDeps: toWire <<< cfg.loaderDeps <<< handle.parseSearch
+  , loaderDeps: toNullable $ cfg.loader <#> \_ -> toWire <<< cfg.loaderDeps <<< handle.parseSearch
   , loader: toNullable $ cfg.loader <#> \fn ctx ->
       fromAff (toWire <$> (fn (loaderContext ctx) >>= runRouteOutcome))
   , head: toNullable $ cfg.head <#> \fn ctx -> formatHeadMeta <$> fn (headContext ctx)

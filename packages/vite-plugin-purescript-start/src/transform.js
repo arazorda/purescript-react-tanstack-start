@@ -473,7 +473,7 @@ export function transformPureScriptStart(code, id) {
       if (member) handledCalleeNodes.add(rootCallee);
       const serverArgs =
         mwType === "request"
-          ? `async ({ request, pathname, handlerType, serverFnMeta, next, context }) => ${middlewareNs}.runMiddlewareServer((${props.server})({ request, pathname: pathname ?? (request ? new URL(request.url).pathname : ""), handlerType: ${middlewareNs}.parseHandlerType(handlerType ?? (serverFnMeta ? "serverFn" : "router")), context: context ?? {}, next: (added) => ${middlewareNs}.awaitNext(() => next({ context: added })) }))()`
+          ? `async ({ request, pathname, handlerType, serverFnMeta, next, context }) => { const __ht = handlerType ?? (serverFnMeta ? "serverFn" : "router"); const __isServerFn = __ht === "serverFn" || request?.headers?.get?.("x-tsr-serverfn") === "true"; return ${middlewareNs}.runRequestMiddlewareServer(__isServerFn)((${props.server})({ request, pathname: pathname ?? (request ? new URL(request.url, "http://localhost").pathname : ""), handlerType: ${middlewareNs}.parseHandlerType(__ht), context: context ?? {}, next: (added) => ${middlewareNs}.awaitNext(() => next({ context: added })) }))(); }`
           : `async ({ method, signal, request, next, context }) => ${middlewareNs}.runMiddlewareServer((${props.server})({ method: method ?? "GET", signal: signal ?? request?.signal ?? new AbortController().signal, context: context ?? {}, next: (added) => ${middlewareNs}.awaitNext(() => next({ context: added })) }))()`;
       ms.overwrite(
         span.start,

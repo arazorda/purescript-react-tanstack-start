@@ -39,14 +39,21 @@ export function await_({ promise, fallback, decode, children }) {
   });
 }
 
-function expandAriaData(obj) {
+function expandAriaData(obj, reuseIfClean) {
   if (!obj || typeof obj !== "object") return obj;
+  if (reuseIfClean && !("_aria" in obj) && !("_data" in obj)) return obj;
   const out = {};
-  for (const [k, v] of Object.entries(obj)) {
+  for (const k in obj) {
+    if (!Object.prototype.hasOwnProperty.call(obj, k)) continue;
+    const v = obj[k];
     if (k === "_aria" && v && typeof v === "object") {
-      for (const [ak, av] of Object.entries(v)) out[`aria-${ak}`] = av;
+      for (const ak in v) {
+        if (Object.prototype.hasOwnProperty.call(v, ak)) out[`aria-${ak}`] = v[ak];
+      }
     } else if (k === "_data" && v && typeof v === "object") {
-      for (const [dk, dv] of Object.entries(v)) out[`data-${dk}`] = dv;
+      for (const dk in v) {
+        if (Object.prototype.hasOwnProperty.call(v, dk)) out[`data-${dk}`] = v[dk];
+      }
     } else {
       out[k] = v;
     }
@@ -55,7 +62,7 @@ function expandAriaData(obj) {
 }
 
 export function linkProps_(encoders, props) {
-  const encoded = expandAriaData(props);
+  const encoded = expandAriaData(props, false);
   if ("search" in props && "updateSearch" in props) {
     throw new Error("linkWith: pass either `search` or `updateSearch`, not both.");
   }
@@ -70,10 +77,10 @@ export function linkProps_(encoders, props) {
     encoded.preload = encoders.preload(props.preload);
   }
   if ("activeProps" in props && props.activeProps) {
-    encoded.activeProps = expandAriaData(props.activeProps);
+    encoded.activeProps = expandAriaData(props.activeProps, true);
   }
   if ("inactiveProps" in props && props.inactiveProps) {
-    encoded.inactiveProps = expandAriaData(props.inactiveProps);
+    encoded.inactiveProps = expandAriaData(props.inactiveProps, true);
   }
   return encoded;
 }
