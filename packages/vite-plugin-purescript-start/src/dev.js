@@ -107,19 +107,27 @@ export function createDevServer({ paths, spagoPackage, autoBuild, sync }) {
   };
 
   const refresh = () => {
-    let changed = false;
-    // The browser asks the server for the page, so the server comes first.
     const { client, ...others } = server.environments;
-    for (const environment of [...Object.values(others), client]) {
-      const files = loaded[environment.name] ?? new Map();
-      const changedFiles = [...files].filter(([file, code]) => fs.existsSync(file) && code !== withoutSourceMap(fs.readFileSync(file, "utf8")));
-      for (const [file] of changedFiles) {
+    const findChanges = ({ name, moduleGraph }) => {
+      const files = loaded[name] ?? new Map();
+      const changed = [...files].filter(([file, code]) => fs.existsSync(file) && code !== withoutSourceMap(fs.readFileSync(file, "utf8")));
+      for (const [file] of changed) {
         files.delete(file);
-        environment.moduleGraph.onFileChange(normalizePath(file));
+        moduleGraph.onFileChange(normalizePath(file));
       }
-      changed ||= changedFiles.length > 0;
-      if (changed) environment.hot.send({ type: "full-reload" });
+      return changed.map(([file]) => file);
+    };
+    const changes = findChanges(client);
+    let reload = false;
+    // The browser asks the server for data, so the server comes first.
+    for (const environment of Object.values(others)) {
+      const serverChanges = findChanges(environment);
+      if (serverChanges.length > 0) environment.hot.send({ type: "full-reload" });
+      // The page may show data from code that only runs on the server.
+      if (serverChanges.some((file) => !changes.includes(file) && !loaded.client?.has(file))) reload = true;
     }
+    if (reload) return client.hot.send({ type: "full-reload" });
+    for (const file of changes) for (const module of client.moduleGraph.getModulesByFile(normalizePath(file)) ?? []) client.reloadModule(module);
   };
 
   const update = async () => {

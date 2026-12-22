@@ -110,7 +110,9 @@ This uses TanStack Router's [`rewrite`](https://tanstack.com/router/latest/docs/
 
 ## Development and builds
 
-`vite dev` compiles with `purs` into `output` when you save, and updates the page once the whole build has finished. A compile error shows over the page and keeps its state, also when the first build fails.
+`vite dev` compiles with `purs` into `output` when you save, and updates the page once the whole build has finished. A compile error shows over the page, also when the first build fails.
+
+An edit keeps the state of the components on the page. Adding, removing or moving a hook resets the components that use it. This is React's [Fast Refresh](https://github.com/vitejs/vite-plugin-react/tree/main/packages/plugin-react), so it needs `viteReact()`.
 
 `vite build` runs `spago build`. Set `buildCommand` to run something else, for example to use `purs-backend-es` output:
 
