@@ -1,9 +1,5 @@
--- | Compile-time-safe public environment variable access (`VITE_*` only).
--- |
--- | Attempting to read a non-`VITE_` secret (e.g. `DATABASE_URL` or `SESSION_SECRET`)
--- | via `getPublicEnv` fails at compile time because `Prim.Symbol.Append "VITE_" rest name`
--- | cannot be solved. For server-only secrets, use `getServerEnv` / `requireServerEnv`
--- | in `TanStack.Start.Server` (restricted to `ServerM`).
+-- | Environment variables that Vite puts in the browser's code. Their names start with
+-- | `VITE_`, and any other name is a compile error. For secrets, use `getServerEnv`.
 module TanStack.Start.Env
   ( getPublicEnv
   ) where

@@ -1,5 +1,4 @@
--- | Convention-based bidirectional URL search codec paired automatically with `Routes.Index`.
--- | Written in 100% pure PureScript (zero JS FFI).
+-- | The search params of `Routes.Index`.
 module Routes.IndexSearch
   ( Search
   , searchCodec

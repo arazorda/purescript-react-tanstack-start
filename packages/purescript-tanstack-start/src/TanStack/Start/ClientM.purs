@@ -1,4 +1,4 @@
--- | Re-export of the unified zero-cost `ClientM` monad from `TanStack.Router.ClientM`.
+-- | The same `ClientM` as in `TanStack.Router`.
 module TanStack.Start.ClientM
   ( module ClientM
   ) where

@@ -1,5 +1,4 @@
--- | Type-safe React components for TanStack Router (`Outlet`, `HeadContent`, `Scripts`,
--- | `Link`, hydration-safe `ClientOnly`, and streaming SSR `Await`).
+-- | TanStack Router's components.
 module TanStack.Router.Components
   ( outlet
   , headContent
@@ -29,9 +28,7 @@ foreign import scripts :: JSX
 foreign import clientOnly_ :: { fallback :: JSX, render :: ClientM JSX } -> JSX
 foreign import await_ :: forall a. { promise :: Deferred a, fallback :: JSX, decode :: WireValue -> a, children :: a -> JSX } -> JSX
 
--- | Render browser-only UI safely after client hydration (`@tanstack/react-router`'s `<ClientOnly>`).
--- | `render` executes in `ClientM`, preventing SSR crashes and React hydration mismatches
--- | from `window`, `localStorage`, local timezones, or `Math.random()`.
+-- | Show `fallback` on the server and until React has taken over the page, then `render`.
 clientOnly :: { fallback :: JSX, render :: ClientM JSX } -> JSX
 clientOnly = clientOnly_
 

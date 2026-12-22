@@ -1,8 +1,5 @@
--- | Zero-cost client-only effect monad.
--- |
--- | Enforces at compile time that browser-only APIs (`window`, `localStorage`, DOM
--- | measurements, local-timezone formatting) cannot execute during SSR or inside `ServerM`.
--- | Use with `<ClientOnly>` (`TanStack.Router.Components.clientOnly`) or `createClientOnlyFn`.
+-- | Code that needs a browser. Server code can't run it. Use it with `clientOnly`,
+-- | `defineClientOnlyRoute` and `createClientOnlyFn`.
 module TanStack.Router.ClientM
   ( ClientM
   , mkClientM

@@ -1,11 +1,7 @@
--- | Global TanStack Start configuration (`createStart`) for optional `src/Start.purs`.
+-- | Options for `src/Start.purs`.
 -- |
--- | Security invariant:
--- | In raw TanStack Start, defining `src/start.ts` silently disables built-in CSRF protection
--- | unless `createCsrfMiddleware()` is manually added to `requestMiddleware`.
--- | Here `CsrfProtection` defaults to `CsrfServerFunctions` so CSRF protection stays enabled
--- | automatically whenever `src/Start.purs` is present unless explicitly opted out via
--- | `CsrfDisabledUnsafe`.
+-- | An app with its own start options has to add TanStack Start's check for requests from other
+-- | sites itself. `defaultStartOptions` does that.
 module TanStack.Start.Config
   ( CsrfProtection(..)
   , csrfProtectionToRaw

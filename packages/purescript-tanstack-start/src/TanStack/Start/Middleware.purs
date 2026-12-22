@@ -1,13 +1,7 @@
--- | Composable, row-typed TanStack Start function & request middleware with
--- | exhaustive `MiddlewareOutcome` short-circuiting.
+-- | Middleware for server functions and for requests.
 -- |
--- | Static safety guarantees:
--- | - Context rows are checked at compile time (`composeMiddleware` / `composeRequestMiddleware`):
--- |   downstream middleware & handlers can only read context guaranteed by upstream middleware.
--- | - Because `NextResult` is opaque, middleware can NEVER forget to call `next` or return
--- |   `undefined` (eliminating TanStack's runtime "User middleware returned undefined" error).
--- | - Auth/rate-limit middleware can short-circuit cleanly with `ShortCircuitRedirect`,
--- |   `ShortCircuitNotFound`, or `ShortCircuitResponse`.
+-- | Each middleware says which context it needs and which it adds, and the compiler checks the
+-- | chain. It either calls `next`, or stops with a redirect, "not found" or a response.
 -- purs-backend-es must not inline these: the Vite plugin rewrites calls to them, and an
 -- inlined call would leave server code in the client bundle.
 -- @inline export createFunctionMiddleware never

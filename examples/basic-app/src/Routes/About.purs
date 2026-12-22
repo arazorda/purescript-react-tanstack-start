@@ -1,5 +1,4 @@
--- | Pure static route with zero critical hooks -> automatically 100% lazy code-split
--- | into its own `about-*.js` client chunk (zero bytes in `index-*.js`).
+-- | A page with only a `component`, so the browser loads it when it is first shown.
 module Routes.About (route) where
 
 import Prelude
@@ -35,7 +34,7 @@ route = defineRoute Routes.about defaultRoute
             [ R.h1_ [ R.text "About PureScript + TanStack Start" ]
             , R.p
                 { className: "prose"
-                , children: [ R.text "End-to-end compile-time safety with React 19 SSR and true lazy code-splitting." ]
+                , children: [ R.text "Pages, loaders and server functions in PureScript, rendered on the server with React 19." ]
                 }
             , R.div
                 { className: "feature-grid"
@@ -43,22 +42,22 @@ route = defineRoute Routes.about defaultRoute
                     [ R.div
                         { className: "feature-item"
                         , children:
-                            [ R.strong_ [ R.text "ServerM / ClientM Isolation" ]
-                            , R.span_ [ R.text "Server secrets and Node APIs are statically unreachable from client components." ]
+                            [ R.strong_ [ R.text "ServerM and ClientM" ]
+                            , R.span_ [ R.text "Components can't run server code, and server code can't run browser code." ]
                             ]
                         }
                     , R.div
                         { className: "feature-item"
                         , children:
-                            [ R.strong_ [ R.text "Lossless Wire ADTs" ]
-                            , R.span_ [ R.text "O(1) identity fast path for plain records; minification-safe Maybe, Either, and Tuple." ]
+                            [ R.strong_ [ R.text "Wire" ]
+                            , R.span_ [ R.text "Maybe, Either and Tuple keep their types between the server and the browser." ]
                             ]
                         }
                     , R.div
                         { className: "feature-item"
                         , children:
-                            [ R.strong_ [ R.text "True Lazy Splitting" ]
-                            , R.span_ [ R.text "Pure static routes and *View.purs split UI chunks out of the main entry bundle." ]
+                            [ R.strong_ [ R.text "Lazy loading" ]
+                            , R.span_ [ R.text "The browser loads this page when it is first shown." ]
                             ]
                         }
                     ]

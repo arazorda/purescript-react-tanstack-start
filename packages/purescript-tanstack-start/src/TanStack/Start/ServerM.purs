@@ -1,8 +1,5 @@
--- | Zero-cost server-only effect monad.
--- |
--- | Because `ServerM` is a `newtype` around `Aff`, it has zero runtime allocation
--- | overhead while enforcing at compile time that server-only capabilities
--- | (headers, cookies, secrets, DB access) cannot be executed inside client components.
+-- | Code that needs the server, such as code that reads headers, cookies, secrets or a
+-- | database. Components can't run it.
 module TanStack.Start.ServerM
   ( ServerM
   , liftRouteOutcome

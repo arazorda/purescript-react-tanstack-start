@@ -1,7 +1,5 @@
--- | Code-split loaded route (paired with `Routes.Posts.ParamPostIdView`).
--- | Contains ZERO React UI code so Vite/Rolldown puts 100% of `ParamPostIdView` into
--- | a lazy `_postId-*.js` chunk. Demonstrates dynamic `head`, ISR `headers`, and
--- | React 19 streaming SSR via `Deferred`.
+-- | A page with its components in `Routes.Posts.ParamPostIdView`. It sets the title, structured
+-- | data and cache header, and streams a summary after the page.
 module Routes.Posts.ParamPostId
   ( PostLoaderData
   , api
