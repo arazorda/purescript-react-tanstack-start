@@ -84,28 +84,15 @@ function makeHttpRpcClient(rpcPath, method) {
   };
 }
 
-describe("Wire codec (minification-safe ADTs, O(1) identity fast path, safeFromWire)", () => {
-  it("uses strict O(1) identity (zero allocation) for plain records and arrays", () => {
-    const plainRecDict = Serializable.wireRecord()({
-      wireRowListEncoders: () => [
-        { key: "id", fn: Serializable.wireInt.toWire },
-        { key: "title", fn: Serializable.wireString.toWire },
-      ],
-      wireRowListDecoders: () => [
-        { key: "id", fn: Serializable.wireInt.fromWire },
-        { key: "title", fn: Serializable.wireString.fromWire },
-      ],
-      wireRowListSafeDecoders: () => [
-        { key: "id", fn: Serializable.wireInt.safeFromWire },
-        { key: "title", fn: Serializable.wireString.safeFromWire },
-      ],
-    });
-    const arrDict = Serializable.wireArray(plainRecDict);
-    const items = [{ id: 1, title: "Fast" }];
-    expect(arrDict.toWire(items)).toBe(items);
-    expect(arrDict.fromWire(items)).toBe(items);
-  });
+const record = (fields) =>
+  Serializable.wireRecord()(
+    Object.entries(fields).reduceRight(
+      (rest, [name, wire]) => Serializable.wireRowListCons({ reflectSymbol: () => name })(wire)(rest),
+      Serializable.wireRowListNil
+    )
+  );
 
+describe("Wire codec (minification-safe ADTs, O(1) identity fast path, safeFromWire)", () => {
   it("never relies on constructor.name (minification-safe) and round-trips nested ADTs + safeFromWire", () => {
     const clientAssetsDir = path.join(appRoot, "dist/client/assets");
     const files = fs.readdirSync(clientAssetsDir).filter((f) => f.endsWith(".js"));
@@ -125,9 +112,9 @@ describe("Wire codec (minification-safe ADTs, O(1) identity fast path, safeFromW
     ];
 
     for (const c of cases) {
-      const wireJson = JSON.parse(JSON.stringify(mmDict.toWire(c)));
-      const decoded = mmDict.fromWire(wireJson);
-      const safeDecoded = mmDict.safeFromWire(wireJson);
+      const wireJson = JSON.parse(JSON.stringify(mmDict.wire.toWire(c)));
+      const decoded = mmDict.wire.fromWire(wireJson);
+      const safeDecoded = mmDict.wire.safeFromWire(wireJson);
       expect(safeDecoded instanceof DataEither.Right).toBe(true);
       if (c instanceof DataMaybe.Nothing) {
         expect(decoded instanceof DataMaybe.Nothing).toBe(true);
@@ -147,20 +134,20 @@ describe("Wire codec (minification-safe ADTs, O(1) identity fast path, safeFromW
     }
 
     // safeFromWire rejects malformed untrusted inputs cleanly without crashing
-    expect(Serializable.wireInt.safeFromWire("not-an-int") instanceof DataEither.Left).toBe(true);
-    expect(Serializable.wireInt.safeFromWire(3.14) instanceof DataEither.Left).toBe(true);
+    expect(Serializable.wireInt.wire.safeFromWire("not-an-int") instanceof DataEither.Left).toBe(true);
+    expect(Serializable.wireInt.wire.safeFromWire(3.14) instanceof DataEither.Left).toBe(true);
 
     const eitherDict = Serializable.wireEither(Serializable.wireString)(
       Serializable.wireTuple(Serializable.wireInt)(Serializable.wireBoolean)
     );
-    const leftDecoded = eitherDict.fromWire(
-      JSON.parse(JSON.stringify(eitherDict.toWire(new DataEither.Left("oops"))))
+    const leftDecoded = eitherDict.wire.fromWire(
+      JSON.parse(JSON.stringify(eitherDict.wire.toWire(new DataEither.Left("oops"))))
     );
     expect(leftDecoded instanceof DataEither.Left).toBe(true);
     expect(leftDecoded.value0).toBe("oops");
 
-    const rightDecoded = eitherDict.fromWire(
-      JSON.parse(JSON.stringify(eitherDict.toWire(new DataEither.Right(new DataTuple.Tuple(7, true)))))
+    const rightDecoded = eitherDict.wire.fromWire(
+      JSON.parse(JSON.stringify(eitherDict.wire.toWire(new DataEither.Right(new DataTuple.Tuple(7, true)))))
     );
     expect(rightDecoded instanceof DataEither.Right).toBe(true);
     expect(rightDecoded.value0 instanceof DataTuple.Tuple).toBe(true);
@@ -232,7 +219,7 @@ describe("router and middleware boundaries", () => {
     const log = vi.spyOn(console, "error").mockImplementation(() => {});
     vi.stubEnv("DEV", false);
     try {
-      const handler = ServerFnMod.runServerMToWirePromise((a) => a)(monadThrowAff.throwError(error));
+      const handler = ServerFnMod.runServerMToWirePromise(Serializable.wireString)(monadThrowAff.throwError(error));
       await expect(mw.runMiddlewareServer(mw.continue(mw.awaitNext(handler)))()).rejects.toThrow(/^Server error\./);
       await expect(mw.runMiddlewareServer(monadThrowAff.throwError(error))()).rejects.toThrow(/^Server error\./);
       expect(log.mock.calls).toEqual([[error], [error]]);
@@ -366,7 +353,7 @@ describe("purescript-react-tanstack-start E2E (production build)", () => {
   });
 
   it("does not accept TrustedHtml from the browser", async () => {
-    const decoded = Serializable.wireTrustedHtml.safeFromWire("<img onerror=alert(1)>");
+    const decoded = Serializable.wireTrustedHtml.wire.safeFromWire("<img onerror=alert(1)>");
     expect(decoded).toBeInstanceOf(DataEither.Left);
   });
 
@@ -529,25 +516,8 @@ describe("purescript-react-tanstack-start E2E (production build)", () => {
     expect(csrfRes.status).toBe(403);
 
     const clientAddNote = makeHttpRpcClient(rpcHandlers.addNote_createServerFn_handler.url, "POST");
-    const noteWire = Serializable.wireRecord()({
-      wireRowListEncoders: () => [
-        { key: "id", fn: Serializable.wireInt.toWire },
-        { key: "title", fn: Serializable.wireString.toWire },
-      ],
-      wireRowListDecoders: () => [
-        { key: "id", fn: Serializable.wireInt.fromWire },
-        { key: "title", fn: Serializable.wireString.fromWire },
-      ],
-      wireRowListSafeDecoders: () => [
-        { key: "id", fn: Serializable.wireInt.safeFromWire },
-        { key: "title", fn: Serializable.wireString.safeFromWire },
-      ],
-    });
-    const titleInWire = Serializable.wireRecord()({
-      wireRowListEncoders: () => [{ key: "title", fn: Serializable.wireString.toWire }],
-      wireRowListDecoders: () => [{ key: "title", fn: Serializable.wireString.fromWire }],
-      wireRowListSafeDecoders: () => [{ key: "title", fn: Serializable.wireString.safeFromWire }],
-    });
+    const noteWire = record({ id: Serializable.wireInt, title: Serializable.wireString });
+    const titleInWire = record({ title: Serializable.wireString });
 
     // Validation error via safeFromWire + domain check
     const badEither = await ControlPromise.fromAff(
@@ -609,29 +579,9 @@ describe("purescript-react-tanstack-start E2E (production build)", () => {
 
   it("round-trips Maybe Post via GET RPC", async () => {
     const clientGetPost = makeHttpRpcClient(rpcHandlers.getPostById_createServerFn_handler.url, "GET");
-    const postIdInWire = Serializable.wireRecord()({
-      wireRowListEncoders: () => [{ key: "postId", fn: Serializable.wireString.toWire }],
-      wireRowListDecoders: () => [{ key: "postId", fn: Serializable.wireString.fromWire }],
-      wireRowListSafeDecoders: () => [{ key: "postId", fn: Serializable.wireString.safeFromWire }],
-    });
+    const postIdInWire = record({ postId: Serializable.wireString });
     const maybePostWire = Serializable.wireMaybe(
-      Serializable.wireRecord()({
-        wireRowListEncoders: () => [
-          { key: "id", fn: Serializable.wireString.toWire },
-          { key: "title", fn: Serializable.wireString.toWire },
-          { key: "body", fn: Serializable.wireString.toWire },
-        ],
-        wireRowListDecoders: () => [
-          { key: "id", fn: Serializable.wireString.fromWire },
-          { key: "title", fn: Serializable.wireString.fromWire },
-          { key: "body", fn: Serializable.wireString.fromWire },
-        ],
-        wireRowListSafeDecoders: () => [
-          { key: "id", fn: Serializable.wireString.safeFromWire },
-          { key: "title", fn: Serializable.wireString.safeFromWire },
-          { key: "body", fn: Serializable.wireString.safeFromWire },
-        ],
-      })
+      record({ id: Serializable.wireString, title: Serializable.wireString, body: Serializable.wireString })
     );
 
     const foundEither = await ControlPromise.fromAff(

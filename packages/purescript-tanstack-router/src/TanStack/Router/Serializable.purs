@@ -1,47 +1,42 @@
--- | Lossless, minification-safe, zero-copy-fast-path wire serialization across
--- | TanStack Start's SSR dehydration (`seroval`), streaming `Deferred` promises,
--- | and HTTP RPC boundaries.
+-- | How values cross between the server and the browser: loader data, server function input
+-- | and output, route context and streamed `Deferred` values.
 -- |
--- | - Primitives (`Unit`, `Boolean`, `Int`, `Number`, `String`), `Array`, `Nullable`,
--- |   `Object`, `Deferred`, and plain `Record`s use an O(1) identity fast path.
--- | - PureScript ADTs (`Maybe`, `Either`, `Tuple`) are pattern-matched in PureScript
--- |   (never inspecting `constructor.name` or prototypes), so production Vite/Rolldown
--- |   minification and `purs-backend-es` work 100% reliably.
--- | - `safeFromWire :: Foreign -> Either String a` provides a total, untrusted-input-safe
--- |   decoder for `ServerFn` validators and external payloads.
--- | - `PlainJson` encodes standard tag-free JSON (e.g. `Maybe` as `null`/value) for
--- |   external REST APIs.
+-- | Plain data (`Int`, `String`, records, arrays) is passed on as it is. `Maybe`, `Either` and
+-- | `Tuple` are encoded and decoded.
 module TanStack.Router.Serializable
   ( WireValue
   , Deferred
   , defer
   , class Wire
+  , wire
+  , Codec
+  , wireVia
   , toWire
   , fromWire
   , safeFromWire
   , class WireRowList
-  , wireRowListEncoders
-  , wireRowListDecoders
-  , wireRowListSafeDecoders
-  , class Serializable
+  , wireRowList
+  , WireEntry
   , class PlainJson
   , toPlainJson
   , class PlainJsonRowList
   , plainJsonRowListEncoders
-  , WireEntry
-  , SafeWireEntry
+  , PlainJsonEntry
   ) where
 
 import Prelude
 
+import Control.Lazy (class Lazy)
 import Control.Promise (Promise, fromAff)
 import Data.Either (Either(..), either)
+import Data.Lazy as Lazy
 import Data.Maybe (Maybe(..))
 import Data.Nullable (Nullable)
 import Data.Symbol (class IsSymbol, reflectSymbol)
 import Data.Tuple (Tuple(..))
 import Effect (Effect)
 import Effect.Aff (Aff)
+import Effect.Exception.Unsafe (unsafeThrow)
 import Foreign (Foreign)
 import Foreign.Object (Object)
 import Prim.RowList (class RowToList, Cons, Nil, RowList)
@@ -49,142 +44,174 @@ import React.Basic.DOM (TrustedHtml)
 import Type.Proxy (Proxy(..))
 import Unsafe.Coerce (unsafeCoerce)
 
--- | Opaque plain JS value guaranteed safe for JSON / Seroval wire transport.
+-- | An encoded value.
 foreign import data WireValue :: Type
 
--- | A streaming/deferred promise value transported across React 19 + TanStack Router SSR.
--- | Passed untouched via identity across SSR hydration so React 19 `use()` sees the exact
--- | hydrated promise instance without re-wrapping; decoded with `fromWire` inside `<Await>`.
+-- | A value that the server streams after the page. Show it with `await`.
 foreign import data Deferred :: Type -> Type
 
--- | Start an `Aff a` immediately as a non-blocking `Deferred a` for streaming SSR.
+-- | Start an `Aff` without waiting for it, and stream its result.
 defer :: forall a. Wire a => Aff a -> Effect (Deferred a)
 defer aff = deferPromise_ =<< fromAff (map toWire aff)
 
--- | Typeclass proving a value can cross the server/client wire losslessly.
+-- | Types that can cross between the server and the browser. Give your own type an instance
+-- | with `wireVia`, or derive it for a newtype:
+-- |
+-- | ```purs
+-- | instance Wire Theme where
+-- |   wire = wireVia themeName parseTheme
+-- |
+-- | derive newtype instance Wire UserId
+-- | ```
 class Wire a where
-  toWire :: a -> WireValue
-  fromWire :: WireValue -> a
-  safeFromWire :: Foreign -> Either String a
+  wire :: Codec a
 
--- | Alias constraint preserved for readability.
-class Wire a <= Serializable a
-instance Wire a => Serializable a
+newtype Codec a = Codec
+  { toWire :: a -> WireValue
+  , fromWire :: WireValue -> a
+  , safeFromWire :: Foreign -> Either String a
+  }
 
-type WireEntry = { key :: String, fn :: WireValue -> WireValue }
-type SafeWireEntry = { key :: String, fn :: Foreign -> Either String WireValue }
+-- | For a type that contains itself: `wire = Control.Lazy.defer \_ -> wireVia ...`.
+instance Lazy (Codec a) where
+  defer build =
+    let
+      codec = Lazy.defer \_ -> case build unit of Codec c -> c
+    in
+      Codec
+        { toWire: \a -> (Lazy.force codec).toWire a
+        , fromWire: \w -> (Lazy.force codec).fromWire w
+        , safeFromWire: \f -> (Lazy.force codec).safeFromWire f
+        }
+
+-- | Send an `a` as a `b`. The `Left` text is the validation error for a server function's
+-- | input.
+wireVia :: forall a b. Wire b => (a -> b) -> (b -> Either String a) -> Codec a
+wireVia to from = case wire of
+  Codec b -> Codec
+    { toWire: \a -> b.toWire (to a)
+    , fromWire: \w -> either unsafeThrow identity (from (b.fromWire w))
+    , safeFromWire: \f -> b.safeFromWire f >>= from
+    }
+
+toWire :: forall a. Wire a => a -> WireValue
+toWire = case wire of Codec codec -> codec.toWire
+
+fromWire :: forall a. Wire a => WireValue -> a
+fromWire = case wire of Codec codec -> codec.fromWire
+
+-- | Check and decode a value from outside, such as the input of a server function.
+safeFromWire :: forall a. Wire a => Foreign -> Either String a
+safeFromWire = case wire of Codec codec -> codec.safeFromWire
+
+-- | For values that are the same on both sides.
+unchanged :: forall a. (Foreign -> Either String a) -> Codec a
+unchanged safe = Codec
+  { toWire: unsafeCoerce identityWire_
+  , fromWire: unsafeCoerce identityWire_
+  , safeFromWire: safe
+  }
 
 instance Wire Unit where
-  toWire = unsafeCoerce identityWire_
-  fromWire = unsafeCoerce identityWire_
-  safeFromWire _ = Right unit
+  wire = unchanged \_ -> Right unit
 
 instance Wire Boolean where
-  toWire = unsafeCoerce identityWire_
-  fromWire = unsafeCoerce identityWire_
-  safeFromWire = safeDecodeBoolean_ Left Right
+  wire = unchanged (safeDecodeBoolean_ Left Right)
 
 instance Wire Int where
-  toWire = unsafeCoerce identityWire_
-  fromWire = unsafeCoerce identityWire_
-  safeFromWire = safeDecodeInt_ Left Right
+  wire = unchanged (safeDecodeInt_ Left Right)
 
 instance Wire Number where
-  toWire = unsafeCoerce identityWire_
-  fromWire = unsafeCoerce identityWire_
-  safeFromWire = safeDecodeNumber_ Left Right
+  wire = unchanged (safeDecodeNumber_ Left Right)
 
 instance Wire String where
-  toWire = unsafeCoerce identityWire_
-  fromWire = unsafeCoerce identityWire_
-  safeFromWire = safeDecodeString_ Left Right
+  wire = unchanged (safeDecodeString_ Left Right)
 
 instance Wire a => Wire (Array a) where
-  toWire = unsafeCoerce (encodeArray_ (unsafeCoerce (toWire :: a -> WireValue)))
-  fromWire = unsafeCoerce (decodeArray_ (unsafeCoerce (fromWire :: WireValue -> a)))
-  safeFromWire = safeDecodeArray_ either Left Right (safeFromWire :: Foreign -> Either String a)
+  wire = case wire :: Codec a of
+    Codec a -> Codec
+      { toWire: unsafeCoerce (encodeArray_ (unsafeCoerce a.toWire))
+      , fromWire: unsafeCoerce (decodeArray_ (unsafeCoerce a.fromWire))
+      , safeFromWire: safeDecodeArray_ either Left Right a.safeFromWire
+      }
 
 instance Wire a => Wire (Nullable a) where
-  toWire = unsafeCoerce (encodeNullable_ (unsafeCoerce (toWire :: a -> WireValue)))
-  fromWire = unsafeCoerce (decodeNullable_ (unsafeCoerce (fromWire :: WireValue -> a)))
-  safeFromWire = safeDecodeNullable_ either Left Right (safeFromWire :: Foreign -> Either String a)
+  wire = case wire :: Codec a of
+    Codec a -> Codec
+      { toWire: unsafeCoerce (encodeNullable_ (unsafeCoerce a.toWire))
+      , fromWire: unsafeCoerce (decodeNullable_ (unsafeCoerce a.fromWire))
+      , safeFromWire: safeDecodeNullable_ either Left Right a.safeFromWire
+      }
 
 instance Wire a => Wire (Object a) where
-  toWire = unsafeCoerce (encodeObject_ (unsafeCoerce (toWire :: a -> WireValue)))
-  fromWire = unsafeCoerce (decodeObject_ (unsafeCoerce (fromWire :: WireValue -> a)))
-  safeFromWire = safeDecodeObject_ either Left Right (safeFromWire :: Foreign -> Either String a)
+  wire = case wire :: Codec a of
+    Codec a -> Codec
+      { toWire: unsafeCoerce (encodeObject_ (unsafeCoerce a.toWire))
+      , fromWire: unsafeCoerce (decodeObject_ (unsafeCoerce a.fromWire))
+      , safeFromWire: safeDecodeObject_ either Left Right a.safeFromWire
+      }
 
--- | Pattern-matched in PureScript (never uses JS `constructor.name`), so production
--- | Vite/Rolldown minification and `purs-backend-es` are 100% safe.
 instance Wire a => Wire (Maybe a) where
-  toWire = case _ of
-    Nothing -> wireNothing_
-    Just a -> wireJust_ (toWire a)
-  fromWire = decodeMaybe_ Nothing Just (fromWire :: WireValue -> a)
-  safeFromWire = safeDecodeMaybe_ either Left Right Nothing Just (safeFromWire :: Foreign -> Either String a)
+  wire = case wire of
+    Codec a -> Codec
+      { toWire: case _ of
+          Nothing -> wireNothing_
+          Just value -> wireJust_ (a.toWire value)
+      , fromWire: decodeMaybe_ Nothing Just a.fromWire
+      , safeFromWire: safeDecodeMaybe_ either Left Right Nothing Just a.safeFromWire
+      }
 
 instance (Wire a, Wire b) => Wire (Either a b) where
-  toWire = case _ of
-    Left a -> wireLeft_ (toWire a)
-    Right b -> wireRight_ (toWire b)
-  fromWire = decodeEither_ Left Right (fromWire :: WireValue -> a) (fromWire :: WireValue -> b)
-  safeFromWire = safeDecodeEither_ either either Left Right Left Right
-    (safeFromWire :: Foreign -> Either String a)
-    (safeFromWire :: Foreign -> Either String b)
+  wire = case wire, wire of
+    Codec a, Codec b -> Codec
+      { toWire: case _ of
+          Left value -> wireLeft_ (a.toWire value)
+          Right value -> wireRight_ (b.toWire value)
+      , fromWire: decodeEither_ Left Right a.fromWire b.fromWire
+      , safeFromWire: safeDecodeEither_ either either Left Right Left Right a.safeFromWire b.safeFromWire
+      }
 
 instance (Wire a, Wire b) => Wire (Tuple a b) where
-  toWire (Tuple a b) = wireTuple_ (toWire a) (toWire b)
-  fromWire = decodeTuple_ Tuple (fromWire :: WireValue -> a) (fromWire :: WireValue -> b)
-  safeFromWire = safeDecodeTuple_ either either Left Right Tuple
-    (safeFromWire :: Foreign -> Either String a)
-    (safeFromWire :: Foreign -> Either String b)
+  wire = case wire, wire of
+    Codec a, Codec b -> Codec
+      { toWire: \(Tuple x y) -> wireTuple_ (a.toWire x) (b.toWire y)
+      , fromWire: decodeTuple_ Tuple a.fromWire b.fromWire
+      , safeFromWire: safeDecodeTuple_ either either Left Right Tuple a.safeFromWire b.safeFromWire
+      }
 
 instance Wire a => Wire (Deferred a) where
-  toWire = unsafeCoerce identityWire_
-  fromWire = unsafeCoerce identityWire_
-  safeFromWire _ = Left "Deferred streams cannot be decoded from untrusted client input"
+  wire = unchanged \_ -> Left "A Deferred value can't be input"
 
 -- | HTML crosses from the server to the browser only.
 instance Wire TrustedHtml where
-  toWire = unsafeCoerce identityWire_
-  fromWire = unsafeCoerce identityWire_
-  safeFromWire _ = Left "TrustedHtml cannot be decoded from untrusted client input"
+  wire = unchanged \_ -> Left "TrustedHtml can't be input"
 
 instance (RowToList r rl, WireRowList rl) => Wire (Record r) where
-  toWire = unsafeCoerce (encodeRecord_ (wireRowListEncoders (Proxy :: Proxy rl)))
-  fromWire = unsafeCoerce (decodeRecord_ (wireRowListDecoders (Proxy :: Proxy rl)))
-  safeFromWire = unsafeCoerce (safeDecodeRecord_ either Left Right (wireRowListSafeDecoders (Proxy :: Proxy rl)))
+  wire =
+    let
+      entries = wireRowList (Proxy :: Proxy rl)
+    in
+      Codec
+        { toWire: unsafeCoerce (encodeRecord_ (entries <#> \{ key, codec: Codec c } -> { key, fn: c.toWire }))
+        , fromWire: unsafeCoerce (decodeRecord_ (entries <#> \{ key, codec: Codec c } -> { key, fn: c.fromWire }))
+        , safeFromWire: unsafeCoerce (safeDecodeRecord_ either Left Right (entries <#> \{ key, codec: Codec c } -> { key, fn: c.safeFromWire }))
+        }
+
+type WireEntry = { key :: String, codec :: Codec WireValue }
 
 class WireRowList (rl :: RowList Type) where
-  wireRowListEncoders :: Proxy rl -> Array WireEntry
-  wireRowListDecoders :: Proxy rl -> Array WireEntry
-  wireRowListSafeDecoders :: Proxy rl -> Array SafeWireEntry
+  wireRowList :: Proxy rl -> Array WireEntry
 
 instance WireRowList Nil where
-  wireRowListEncoders _ = []
-  wireRowListDecoders _ = []
-  wireRowListSafeDecoders _ = []
+  wireRowList _ = []
 
 instance (IsSymbol k, Wire a, WireRowList tail) => WireRowList (Cons k a tail) where
-  wireRowListEncoders _ =
-    [ { key: reflectSymbol (Proxy :: Proxy k)
-      , fn: unsafeCoerce (toWire :: a -> WireValue)
-      }
-    ] <> wireRowListEncoders (Proxy :: Proxy tail)
-  wireRowListDecoders _ =
-    [ { key: reflectSymbol (Proxy :: Proxy k)
-      , fn: unsafeCoerce (fromWire :: WireValue -> a)
-      }
-    ] <> wireRowListDecoders (Proxy :: Proxy tail)
-  wireRowListSafeDecoders _ =
-    [ { key: reflectSymbol (Proxy :: Proxy k)
-      , fn: unsafeCoerce (safeFromWire :: Foreign -> Either String a)
-      }
-    ] <> wireRowListSafeDecoders (Proxy :: Proxy tail)
+  wireRowList _ =
+    [ { key: reflectSymbol (Proxy :: Proxy k), codec: unsafeCoerce (wire :: Codec a) } ]
+      <> wireRowList (Proxy :: Proxy tail)
 
--- | Standard, tag-free JSON encoding for external REST APIs (`defineApiRoute`).
--- | Unlike `Wire` (which tags `Maybe` as `{ __ps: "J" | "N" }` for lossless nested ADTs),
--- | `PlainJson` serializes `Nothing` as `null` and `Just x` as `toPlainJson x`.
+-- | Ordinary JSON for other programs, such as the clients of an API route. `Nothing` is `null`,
+-- | and `Just x` is `x`.
 class PlainJson a where
   toPlainJson :: a -> Foreign
 
@@ -223,8 +250,10 @@ instance (PlainJson a, PlainJson b) => PlainJson (Tuple a b) where
 instance (RowToList r rl, PlainJsonRowList rl) => PlainJson (Record r) where
   toPlainJson = unsafeCoerce (encodeRecord_ (plainJsonRowListEncoders (Proxy :: Proxy rl)))
 
+type PlainJsonEntry = { key :: String, fn :: WireValue -> WireValue }
+
 class PlainJsonRowList (rl :: RowList Type) where
-  plainJsonRowListEncoders :: Proxy rl -> Array WireEntry
+  plainJsonRowListEncoders :: Proxy rl -> Array PlainJsonEntry
 
 instance PlainJsonRowList Nil where
   plainJsonRowListEncoders _ = []
@@ -255,8 +284,8 @@ foreign import encodeNullable_ :: (WireValue -> WireValue) -> WireValue -> WireV
 foreign import decodeNullable_ :: (WireValue -> WireValue) -> WireValue -> WireValue
 foreign import encodeObject_ :: (WireValue -> WireValue) -> WireValue -> WireValue
 foreign import decodeObject_ :: (WireValue -> WireValue) -> WireValue -> WireValue
-foreign import encodeRecord_ :: Array WireEntry -> WireValue -> WireValue
-foreign import decodeRecord_ :: Array WireEntry -> WireValue -> WireValue
+foreign import encodeRecord_ :: Array PlainJsonEntry -> WireValue -> WireValue
+foreign import decodeRecord_ :: Array PlainJsonEntry -> WireValue -> WireValue
 
 foreign import safeDecodeBoolean_ :: (String -> Either String Boolean) -> (Boolean -> Either String Boolean) -> Foreign -> Either String Boolean
 foreign import safeDecodeInt_ :: (String -> Either String Int) -> (Int -> Either String Int) -> Foreign -> Either String Int
@@ -268,4 +297,4 @@ foreign import safeDecodeObject_ :: forall a. FoldEither a -> (String -> Either 
 foreign import safeDecodeMaybe_ :: forall a. FoldEither a -> (String -> Either String (Maybe a)) -> (Maybe a -> Either String (Maybe a)) -> Maybe a -> (a -> Maybe a) -> (Foreign -> Either String a) -> Foreign -> Either String (Maybe a)
 foreign import safeDecodeEither_ :: forall a b. FoldEither a -> FoldEither b -> (String -> Either String (Either a b)) -> (Either a b -> Either String (Either a b)) -> (a -> Either a b) -> (b -> Either a b) -> (Foreign -> Either String a) -> (Foreign -> Either String b) -> Foreign -> Either String (Either a b)
 foreign import safeDecodeTuple_ :: forall a b. FoldEither a -> FoldEither b -> (String -> Either String (Tuple a b)) -> (Tuple a b -> Either String (Tuple a b)) -> (a -> b -> Tuple a b) -> (Foreign -> Either String a) -> (Foreign -> Either String b) -> Foreign -> Either String (Tuple a b)
-foreign import safeDecodeRecord_ :: forall r. FoldEither WireValue -> (String -> Either String r) -> (r -> Either String r) -> Array SafeWireEntry -> Foreign -> Either String r
+foreign import safeDecodeRecord_ :: forall r. FoldEither WireValue -> (String -> Either String r) -> (r -> Either String r) -> Array { key :: String, fn :: Foreign -> Either String WireValue } -> Foreign -> Either String r

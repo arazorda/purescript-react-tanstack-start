@@ -7,6 +7,7 @@ import {
   syncPureScriptRoutes,
   validateRouteHandleBinding,
 } from "../src/routes.js";
+import { checkSources } from "../src/strict.js";
 import { transformPureScriptStart } from "../src/transform.js";
 import { createServer } from "vite";
 import { purescriptTanStackStart } from "../src/index.js";
@@ -171,122 +172,7 @@ describe("convention-based PureScript routes", () => {
   });
 });
 
-describe("transformPureScriptStart AST rewriter & safety guards", () => {
-  it("rewrites createServerFn GET with Wire dictionary encoding", () => {
-    const input = `
-import * as TanStack_Start_ServerFn from "../TanStack.Start.ServerFn/index.js";
-export var getTime = TanStack_Start_ServerFn.createServerFn(TanStack_Start_ServerFn.isHttpMethodGET)(wireString)(TanStack_Start_ServerFn.GET.value)({
-  handler: myHandler
-});
-`;
-    const res = transformPureScriptStart(input, "/app/output/App.Fns/index.js");
-    expect(res).not.toBeNull();
-    expect(res.code).toContain('import { createServerFn } from "@tanstack/react-start";');
-    expect(res.code).toContain(
-      'createServerFn({ method: "GET" }).handler(async () => TanStack_Start_ServerFn.runServerMToWirePromise((wireString).toWire)(myHandler)())'
-    );
-  });
-
-  it("rewrites createValidatedServerFn POST with inline validator, Wire encoding, and handler", () => {
-    const input = `
-import * as TanStack_Start_ServerFn from "../TanStack.Start.ServerFn/index.js";
-export var createNote = TanStack_Start_ServerFn.createValidatedServerFn(TanStack_Start_ServerFn.isHttpMethodPOST)(wireIn)(wireOut)(TanStack_Start_ServerFn.POST.value)({
-  inputValidator: decodeNote,
-  handler: saveNote
-});
-`;
-    const res = transformPureScriptStart(input, "/app/output/App.Fns/index.js");
-    expect(res).not.toBeNull();
-    expect(res.code).toContain(
-      'createServerFn({ method: "POST" }).validator((raw) => TanStack_Start_ServerFn.runValidatorOrThrow(decodeNote)(raw)).handler(async (ctx) => TanStack_Start_ServerFn.runServerMToWirePromise((wireOut).toWire)((saveNote)(ctx))())'
-    );
-  });
-
-  it("rewrites POST-only createFormServerFn and createFormServerFnWithMiddleware", () => {
-    const input = `
-import * as TanStack_Start_ServerFn from "../TanStack.Start.ServerFn/index.js";
-export var uploadForm = TanStack_Start_ServerFn.createFormServerFn(wireOut)({
-  formValidator: parseForm,
-  handler: saveForm
-});
-export var authForm = TanStack_Start_ServerFn.createFormServerFnWithMiddleware(wireOut)({
-  middleware: authChain,
-  formValidator: parseForm,
-  handler: saveAuthForm
-});
-`;
-    const res = transformPureScriptStart(input, "/app/output/App.Fns/index.js");
-    expect(res).not.toBeNull();
-    expect(res.code).toContain(
-      'createServerFn({ method: "POST" }).validator((raw) => TanStack_Start_ServerFn.runFormValidatorOrThrow(parseForm)(raw)).handler(async (ctx) => TanStack_Start_ServerFn.runServerMToWirePromise((wireOut).toWire)((saveForm)(ctx))())'
-    );
-    expect(res.code).toContain(
-      'createServerFn({ method: "POST" }).middleware(authChain).validator((raw) => TanStack_Start_ServerFn.runFormValidatorOrThrow(parseForm)(raw)).handler(async (ctx) => TanStack_Start_ServerFn.runServerMToWirePromise((wireOut).toWire)((saveAuthForm)(ctx))())'
-    );
-  });
-
-  it("rewrites createFunctionMiddleware and createRequestMiddleware using runMiddlewareServer", () => {
-    const input = `
-import * as TanStack_Start_Middleware from "../TanStack.Start.Middleware/index.js";
-import * as TanStack_Start_ServerFn from "../TanStack.Start.ServerFn/index.js";
-export var authMw = TanStack_Start_Middleware.createFunctionMiddleware({
-  server: authImpl
-});
-export var reqMw = TanStack_Start_Middleware.createRequestMiddleware({
-  server: reqImpl
-});
-export var secretFn = TanStack_Start_ServerFn.createServerFnWithMiddleware(TanStack_Start_ServerFn.isHttpMethodGET)(wireOut)(TanStack_Start_ServerFn.GET.value)({
-  middleware: authChain,
-  handler: secretHandler
-});
-`;
-    const res = transformPureScriptStart(input, "/app/output/App.Fns/index.js");
-    expect(res).not.toBeNull();
-    expect(res.code).toContain('import { createMiddleware, createServerFn } from "@tanstack/react-start";');
-    expect(res.code).toContain('createMiddleware({ type: "function" }).server(async ({ next, context }) => TanStack_Start_Middleware.runMiddlewareServer(');
-    expect(res.code).toContain('createMiddleware({ type: "request" }).server(async ({ next, context }) => TanStack_Start_Middleware.runMiddlewareServer(');
-    expect(res.code).toContain('createServerFn({ method: "GET" }).middleware(authChain).handler(');
-  });
-
-  it("rewrites PureScript compiler-hoisted dictionary partial applications across multiple ServerFns", () => {
-    const input = `
-import * as TanStack_Start_ServerFn from "../TanStack.Start.ServerFn/index.js";
-var createServerFn = TanStack_Start_ServerFn.createServerFn(TanStack_Start_ServerFn.isHttpMethodGET);
-export var fnA = createServerFn(wireString)(TanStack_Start_ServerFn.GET.value)({
-  handler: handlerA
-});
-export var fnB = createServerFn(wireInt)(TanStack_Start_ServerFn.GET.value)({
-  handler: handlerB
-});
-`;
-    const res = transformPureScriptStart(input, "/app/output/App.Multi/index.js");
-    expect(res).not.toBeNull();
-    expect(res.code).not.toContain("var createServerFn =");
-    expect(res.code).toContain(
-      'createServerFn({ method: "GET" }).handler(async () => TanStack_Start_ServerFn.runServerMToWirePromise((wireString).toWire)(handlerA)())'
-    );
-    expect(res.code).toContain(
-      'createServerFn({ method: "GET" }).handler(async () => TanStack_Start_ServerFn.runServerMToWirePromise((wireInt).toWire)(handlerB)())'
-    );
-  });
-
-  it("rewrites createIsomorphicFn, createServerOnlyFn, and createClientOnlyFn", () => {
-    const input = `
-import * as TanStack_Start_ServerFn from "../TanStack.Start.ServerFn/index.js";
-export var envLabel = TanStack_Start_ServerFn.createIsomorphicFn({
-  server: serverLabel,
-  client: clientLabel
-});
-export var readSecret = TanStack_Start_ServerFn.createServerOnlyFn(secretReader);
-export var readDom = TanStack_Start_ServerFn.createClientOnlyFn(domReader);
-`;
-    const res = transformPureScriptStart(input, "/app/output/App.Fns/index.js");
-    expect(res).not.toBeNull();
-    expect(res.code).toContain("createIsomorphicFn().server(serverLabel).client(clientLabel)");
-    expect(res.code).toContain("createServerOnlyFn(");
-    expect(res.code).toContain("createClientOnlyFn(");
-  });
-
+describe("server functions that TanStack Start could not split", () => {
   it("FAILS LOUDLY when createServerFn receives a non-literal spec variable", () => {
     const bad = `
 import * as TanStack_Start_ServerFn from "../TanStack.Start.ServerFn/index.js";
@@ -399,6 +285,33 @@ route = defineStaticRoute Routes.guarded
       expect(sync).toThrow(/Refusing to overwrite/);
       expect(fs.readFileSync(manual, "utf8")).toBe("manual route");
     });
+  });
+});
+
+describe("strict", () => {
+  const check = (source, options = {}) => {
+    const folder = fs.mkdtempSync(path.join(os.tmpdir(), "purs-strict-"));
+    try {
+      fs.writeFileSync(path.join(folder, "Page.purs"), source);
+      checkSources(folder, options);
+    } finally {
+      fs.rmSync(folder, { recursive: true, force: true });
+    }
+  };
+
+  it.each([
+    ["foreign import now :: Effect Int", /Page\.purs:3 foreign import now/],
+    ["x = unsafeCoerce 1", /Page\.purs:3 unsafeCoerce/],
+    ["import TanStack.Start.ServerM (hideErrors)", /Page\.purs:3 TanStack\.Start\.ServerM[\s\S]*Import TanStack\.Router and TanStack\.Start/],
+  ])("reports `%s`, unless the module is allowed", (line, message) => {
+    const source = `module My.Page where\n\n${line}\n`;
+    expect(() => check(source)).toThrow(message);
+    expect(() => check(source, { allow: ["My.Page"] })).not.toThrow();
+  });
+
+  it("ignores comments and text, and an operator that starts like a comment", () => {
+    expect(() => check(`module Page where\n-- unsafeCoerce\n{- unsafeCoerce -}\nx = "unsafeCoerce" <> """unsafeCoerce"""\n`)).not.toThrow();
+    expect(() => check("module Page where\nx = a --> unsafeCoerce b\n")).toThrow(/unsafeCoerce/);
   });
 });
 

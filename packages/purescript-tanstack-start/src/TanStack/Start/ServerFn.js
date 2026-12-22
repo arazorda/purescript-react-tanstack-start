@@ -136,7 +136,9 @@ export function runtimeCreateClientOnlyFn_(fn) {
 }
 
 export function runtimeCreateIsomorphicFn_(serverFn, clientFn) {
-  return mkIsomorphic().server(serverFn).client(clientFn);
+  return mkIsomorphic()
+    .server((a) => serverFn(a)())
+    .client(async (a) => clientFn(a)());
 }
 
 export function checkFormData_(mkLeft) {

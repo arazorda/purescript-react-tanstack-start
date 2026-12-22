@@ -131,7 +131,7 @@ createServerFn
   -> { handler :: ServerM output }
   -> ServerFn method Unit output
 createServerFn method spec =
-  runFn2 runtimeCreateServerFn_ (methodString method) (\_ -> runServerMToWirePromise toWire spec.handler)
+  runFn2 runtimeCreateServerFn_ (methodString method) (\_ -> runServerMToWirePromise spec.handler)
 
 -- | Create a server function accepting validated input.
 createValidatedServerFn
@@ -148,7 +148,7 @@ createValidatedServerFn method spec =
   runFn3 runtimeCreateValidatedServerFn_
     (methodString method)
     (runValidatorOrThrow spec.inputValidator)
-    (\ctx -> runServerMToWirePromise toWire (spec.handler ctx))
+    (\ctx -> runServerMToWirePromise (spec.handler ctx))
 
 -- | Create a zero-input server function with typed middleware context.
 createServerFnWithMiddleware
@@ -164,7 +164,7 @@ createServerFnWithMiddleware method spec =
   runFn3 runtimeCreateServerFnWithMiddleware_
     (methodString method)
     (toRawMiddlewareArray spec.middleware)
-    (\ctx -> runServerMToWirePromise toWire (spec.handler ctx))
+    (\ctx -> runServerMToWirePromise (spec.handler ctx))
 
 -- | Create a validated server function with typed middleware context.
 createValidatedServerFnWithMiddleware
@@ -183,7 +183,7 @@ createValidatedServerFnWithMiddleware method spec =
     (methodString method)
     (toRawMiddlewareArray spec.middleware)
     (runValidatorOrThrow spec.inputValidator)
-    (\ctx -> runServerMToWirePromise toWire (spec.handler ctx))
+    (\ctx -> runServerMToWirePromise (spec.handler ctx))
 
 -- | Create a `FormData` server function statically locked to `POST`.
 -- | TanStack Start rejects `FormData` on `GET` at runtime; this type makes it a compile error.
@@ -198,7 +198,7 @@ createFormServerFn spec =
   runFn3 runtimeCreateValidatedServerFn_
     "POST"
     (runFormValidatorOrThrow spec.formValidator)
-    (\ctx -> runServerMToWirePromise toWire (spec.handler ctx))
+    (\ctx -> runServerMToWirePromise (spec.handler ctx))
 
 -- | Create a `FormData` server function with typed middleware context, statically locked to `POST`.
 createFormServerFnWithMiddleware
@@ -214,7 +214,7 @@ createFormServerFnWithMiddleware spec =
     "POST"
     (toRawMiddlewareArray spec.middleware)
     (runFormValidatorOrThrow spec.formValidator)
-    (\ctx -> runServerMToWirePromise toWire (spec.handler ctx))
+    (\ctx -> runServerMToWirePromise (spec.handler ctx))
 
 handleInvocation :: forall output. Wire output => Aff WireValue -> Aff (Either ServerFnError output)
 handleInvocation action = do
@@ -336,9 +336,13 @@ createClientOnlyFn fn =
   in
     \a -> mkClientM (runEffectFn1 wrapped a)
 
--- | Define an isomorphic function with separate server and client implementations.
-createIsomorphicFn :: forall a b. { server :: a -> b, client :: a -> b } -> (a -> b)
-createIsomorphicFn spec = runFn2 runtimeCreateIsomorphicFn_ spec.server spec.client
+-- | A function with one body for the server and one for the browser.
+createIsomorphicFn :: forall a b. { server :: a -> ServerM b, client :: a -> ClientM b } -> (a -> Aff b)
+createIsomorphicFn spec =
+  let
+    wrapped = runFn2 runtimeCreateIsomorphicFn_ (\a -> runServerMToPromise (spec.server a)) spec.client
+  in
+    \a -> toAffE (runEffectFn1 wrapped a)
 
 -- | Internal bridge helper used by transformed `inputValidator` calls.
 runValidatorOrThrow :: forall input. InputValidator input -> Foreign -> input
@@ -356,8 +360,8 @@ runFormValidatorOrThrow validator raw =
       Left msg -> throwValidationError_ msg
 
 -- | Internal bridge helper encoding a `ServerM output` result via `Wire` into a `Promise WireValue`.
-runServerMToWirePromise :: forall a. (a -> WireValue) -> ServerM a -> Effect (Promise WireValue)
-runServerMToWirePromise encode m = hideErrors <$> fromAff (map encode (unsafeRunServerM m))
+runServerMToWirePromise :: forall a. Wire a => ServerM a -> Effect (Promise WireValue)
+runServerMToWirePromise m = hideErrors <$> fromAff (map toWire (unsafeRunServerM m))
 
 -- | Internal bridge helper converting a `ServerM a` into `Effect (Promise a)`.
 runServerMToPromise :: forall a. ServerM a -> Effect (Promise a)
@@ -394,7 +398,7 @@ foreign import runtimeCreateClientOnlyFn_
   :: forall a b. (a -> ClientM b) -> EffectFn1 a b
 
 foreign import runtimeCreateIsomorphicFn_
-  :: forall a b. Fn2 (a -> b) (a -> b) (a -> b)
+  :: forall a b. Fn2 (a -> Effect (Promise b)) (a -> ClientM b) (EffectFn1 a (Promise b))
 
 foreign import checkFormData_
   :: (String -> Either String FormData)
