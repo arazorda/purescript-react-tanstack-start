@@ -1,57 +1,248 @@
 # purescript-react-tanstack-start
 
-Full-stack, compile-time-safe **TanStack Start + TanStack Router** for **PureScript** and **React 19** — with **zero JS/TS files in app `src/`**.
+[TanStack Start](https://tanstack.com/start) and [TanStack Router](https://tanstack.com/router) for PureScript and React 19. You write the whole app in PureScript: pages, loaders, server functions, forms, middleware and API routes.
 
-## Safety & Performance Guarantees
+These are bindings. TanStack's own docs explain how routing, loading and rendering work, and this page explains what is different in PureScript.
 
-- **Minification-safe, zero-copy fast-path `Wire` codec (`TanStack.Router.Serializable`):**
-  - Primitives, `Array`, `Nullable`, `Object`, `Deferred`, and plain `Record`s use an **O(1) reference-identity fast path** (zero allocation, zero copy).
-  - PureScript ADTs (`Maybe`, `Either`, `Tuple`, including nested `Maybe (Maybe a)`) are pattern-matched in PureScript (never inspecting `constructor.name`), remaining 100% safe under Vite/Rolldown minification and `purs-backend-es`.
-  - `safeFromWire :: Foreign -> Either String a` provides a total, untrusted-input-safe decoder for `ServerFn` validators; `PlainJson` encodes tag-free standard JSON (`Nothing -> null`) for external REST APIs.
-  - Non-serializable types (functions, `Effect`, `Aff`, `Ref`, DOM nodes) have no `Wire` instance and fail at compile time.
-- **True lazy route code-splitting (`autoCodeSplitting`):**
-  - Pure static routes (`defineRoute` with only a `component`) and split routes paired with sibling `*View.purs` (`defineSplitRoute` + `defineRouteView`) move 100% of React UI code into on-demand lazy chunks — zero route UI bytes in the main client entry bundle.
-- **Selective SSR narrowing & hydration safety (`TanStack.Router.Route` & `Components`):**
-  - `restrictSSR` / `restrictLayoutSSR` enforce TanStack Start's top-down SSR inheritance (`SSRFull -> SSRDataOnly -> SSRClientOnly`) at **compile time** via `CanRestrictSSR` (widening a parent's SSR mode is a compile error).
-  - `defineClientOnlyRoute` and `clientOnly` (`<ClientOnly fallback={...}>`) run strictly in `ClientM`, preventing SSR crashes and React hydration mismatches from `window`, `localStorage`, or local timezones.
-- **Strict server/client isolation, import protection, and compile-time env safety:**
-  - Server-only capabilities (`ServerM`) cannot be executed in client components; `ClientM` cannot be executed inside `ServerM`.
-  - `getServerEnv` / `requireServerEnv` are restricted to `ServerM`; `getPublicEnv` requires `Prim.Symbol.Append "VITE_" rest name` so reading non-`VITE_` secrets on the client is a **compile error**.
-  - `vite-plugin-purescript-start` rewrites `createServerFn`, `createFormServerFn`, `createFunctionMiddleware`, `createRequestMiddleware`, `createServerOnlyFn`, `createClientOnlyFn`, and `createIsomorphicFn` (including PureScript compiler-hoisted dictionary partials) into canonical `@tanstack/react-start` AST chains before `@tanstack/start-plugin-core` runs, **failing loudly** on any aliased/non-rewriteable reference or any `TanStack.Start.Server`, user `Server.*` / `*.Server`, `@tanstack/react-start/server`, or `node:*` module in a client chunk.
-- **CSRF-safe `Start.purs`, secure cookies, and short-circuiting row-typed middleware:**
-  - Optional `src/Start.purs` auto-generates `.tanstack-purs/start.js` with `CsrfProtection` defaulting to `CsrfServerFunctions` (closing TanStack Start's footgun where adding `src/start.ts` silently disables built-in CSRF protection unless manually re-added).
-  - `setCookie` defaults to `HttpOnly`, `Secure`, `SameSite=Lax`, `Path=/`; `SameSitePolicy` (`SameSiteStrict | SameSiteLax | SameSiteNoneSecure`) makes browser-invalid `SameSite=None` without `Secure` unrepresentable.
-  - `FunctionMiddleware` and `RequestMiddleware` compose context rows statically via `Union` + `Nub` and return exhaustive `MiddlewareOutcome` (`Continue NextResult | ShortCircuitRedirect | ShortCircuitNotFound | ShortCircuitResponse`).
-- **Crash-free `ServerFn`, POST-only `FormData`, precision `loaderDeps`, and streaming SSR:**
-  - Non-`Unit` `ServerFn` inputs require `InputValidator` / `FormValidator`; `createFormServerFn` is locked to `POST` (`FormData` on `GET` is a compile error).
-  - Redirects and `notFound()` from server functions or middleware are never swallowed into `ServerError` or passed as `undefined` to `fromWire` (`RedirectError` / `NotFoundError` + `serverFnToRouteOutcome` + safe `useServerFn`).
-  - `loaderDeps :: search -> deps` picks what the `loader` uses, and the loader gets **only** `deps` (preventing cache thrashing and undeclared-search-dep bugs).
-  - Pathless layouts (`Layout<Name>.purs` + `Layout<Name>Context.purs`) force `beforeLoad` to return `Record ownCtx` and automatically propagate ancestor context rows & SSR modes into child `RouteHandle`s.
-  - Supports React 19 streaming SSR (`Deferred a` + `await`), dynamic `head` & ISR `headers` with `Maybe loaderData`, `errorComponent` with `reset :: Effect Unit`, `AbortSignal` cancellation, and full REST/webhook `defineApiRoute` with raw body reading and per-route middleware.
+## Set up an app
 
-## Convention-Based Routing (`src/Routes/**/*.purs`)
+You need Node and [pnpm](https://pnpm.io). `package.json`:
 
-| PureScript File | Route / Purpose | Generated Artifact / Handle |
-| :--- | :--- | :--- |
-| `src/Start.purs` *(optional)* | Global `createStart` options & CSRF-safe middleware | `.tanstack-purs/start.js` |
-| `src/Router.purs` *(optional)* | Router options (`defaultPreload`, `notFoundMode`, `locales`, etc.) | `.tanstack-purs/router.js` |
-| `src/styles.css` / `src/app.css` *(optional)* | Global CSS auto-imported via Vite `?url` for zero-FOUC SSR | Injected into `__root.tsx` `head().links` |
-| `src/Routes/Root.purs` | Root layout (`__root`) | `.tanstack-purs/routes/__root.tsx` |
-| `src/Routes/Index.purs` + `IndexSearch.purs` | `/` with total `SearchCodec` & precision `loaderDeps` | `index :: RouteHandle "/" () SearchIndex.Search () SSRFull` |
-| `src/Routes/About.purs` | Pure static `/about` (auto lazy code-split) | `about :: RouteHandle "/about" () Unit () SSRFull` |
-| `src/Routes/Posts/ParamPostId.purs` + `ParamPostIdView.purs` | Code-split `/posts/$postId` (`loader` + lazy `*View.purs`) | `postsPostId :: RouteHandle "/posts/$postId" ( postId :: String ) Unit () SSRFull` |
-| `src/Routes/LayoutAuthenticated.purs` + `LayoutAuthenticatedContext.purs` | Pathless layout `_authenticated` providing context row | `layoutAuthenticated :: LayoutHandle "/_authenticated" ...` |
-| `src/Routes/LayoutAuthenticated/Dashboard.purs` | Protected `/dashboard` inheriting ancestor `Context` | `layoutAuthenticatedDashboard :: RouteHandle "/dashboard" () Unit (CtxLayoutAuthenticated.Context ()) SSRFull` |
-| `src/Routes/ClientWidget.purs` | Selective SSR `ssr: false` (`restrictSSR SSRClientOnly`) | `clientWidget :: RouteHandle "/client-widget" () Unit () SSRFull` |
-| `src/Routes/Api/Webhook.purs` (`apiRoute`) | REST / webhook route with `RequestMiddleware` & raw body | `apiWebhook :: RouteHandle "/api/webhook" () Unit () SSRFull` |
-
-## Quickstart
-
-```bash
-pnpm install
-pnpm test          # plugin, compile-time, pedantic Spago, and production tests on both backends
-pnpm run dev:example
+```json
+{
+  "name": "notes",
+  "private": true,
+  "type": "module",
+  "scripts": { "dev": "vite dev", "build": "vite build" },
+  "dependencies": {
+    "@tanstack/react-router": "^1.171.0",
+    "@tanstack/react-start": "^1.170.1",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-react": "^6.3.1",
+    "purescript": "^0.15.17",
+    "spago": "^1.0.6",
+    "vite": "^8.4.5",
+    "vite-plugin-purescript-start": "github:arazorda/purescript-react-tanstack-start#main&path:/packages/vite-plugin-purescript-start"
+  },
+  "pnpm": { "onlyBuiltDependencies": ["purescript"] }
+}
 ```
+
+`spago.yaml`. It needs [this fork](https://github.com/arazorda/purescript-react-basic-dom) of `react-basic-dom`:
+
+```yaml
+package:
+  name: notes
+  dependencies:
+    - aff
+    - arrays
+    - effect
+    - either
+    - maybe
+    - prelude
+    - react-basic
+    - react-basic-dom
+    - react-basic-hooks
+    - tanstack-router
+    - tanstack-start
+    - tuples
+workspace:
+  extraPackages:
+    tanstack-router:
+      git: https://github.com/arazorda/purescript-react-tanstack-start.git
+      ref: main
+      subdir: packages/purescript-tanstack-router
+    tanstack-start:
+      git: https://github.com/arazorda/purescript-react-tanstack-start.git
+      ref: main
+      subdir: packages/purescript-tanstack-start
+    react-basic-dom:
+      git: https://github.com/arazorda/purescript-react-basic-dom.git
+      ref: d2b190a4c50bf013790750830b5cccf3a0a0fa7f
+```
+
+`vite.config.ts`. The plugin adds `tanstackStart()` itself. Pass its options as `tanstackStart: { ... }`:
+
+```ts
+import viteReact from "@vitejs/plugin-react";
+import { defineConfig } from "vite";
+import { purescriptTanStackStart } from "vite-plugin-purescript-start";
+
+export default defineConfig({
+  plugins: [purescriptTanStackStart(), viteReact()],
+});
+```
+
+Add the four files below, then run `pnpm install` and `pnpm dev`. If your pnpm settings turn off install scripts, also run `pnpm rebuild purescript`.
+
+## A small app
+
+`src/Routes/Root.purs` is the document around every page:
+
+```purescript
+module Routes.Root (route) where
+
+import Prelude
+
+import React.Basic.DOM as R
+import React.Basic.Hooks (reactComponent)
+import TanStack.Router (CompiledRouteSpec, defaultRootRoute, defineRootRoute, headContent, outlet, scripts)
+
+route :: CompiledRouteSpec
+route = defineRootRoute defaultRootRoute
+  { component = reactComponent "Root" \_ -> pure $
+      R.html
+        { lang: "en"
+        , children: [ R.head_ [ headContent ], R.body_ [ outlet, scripts ] ]
+        }
+  }
+```
+
+`src/Server/Notes.purs` keeps the notes. The build stops if code for the browser needs a module named `Server`, `Server.*` or `*.Server`:
+
+```purescript
+module Server.Notes (add, all) where
+
+import Prelude
+
+import Data.Array (snoc)
+import TanStack.Start (ServerM, ServerRef, createServerRef, modifyServerRef, readServerRef)
+
+notes :: ServerRef (Array String)
+notes = createServerRef [ "Read the README" ]
+
+all :: ServerM (Array String)
+all = readServerRef notes
+
+add :: String -> ServerM Unit
+add note = void $ modifyServerRef (_ `snoc` note) notes
+```
+
+`src/Notes.purs` has the server functions. The browser calls them over HTTP, and their bodies stay on the server:
+
+```purescript
+module Notes (addNote, getNotes) where
+
+import Prelude
+
+import Data.Either (Either(..))
+import Data.Maybe (Maybe(..))
+import Server.Notes as Server
+import TanStack.Start (FormData, GET(..), POST, ServerFn, createFormServerFn, createServerFn, readFormField)
+
+getNotes :: ServerFn GET Unit (Array String)
+getNotes = createServerFn GET { handler: \_ -> Server.all }
+
+addNote :: ServerFn POST FormData Unit
+addNote = createFormServerFn
+  { formValidator: \form -> case readFormField "note" form of
+      Just text | text /= "" -> Right text
+      _ -> Left "Write something first."
+  , handler: \{ data: text } -> Server.add text
+  }
+```
+
+`src/Routes/Index.purs` is the page at `/`:
+
+```purescript
+module Routes.Index (route) where
+
+import Prelude
+
+import Data.Either (Either(..))
+import Data.Maybe (Maybe(..))
+import Data.Tuple.Nested ((/\))
+import Effect.Aff (launchAff_)
+import Effect.Class (liftEffect)
+import Generated.Routes as Routes
+import Notes (addNote, getNotes)
+import React.Basic.DOM as R
+import React.Basic.Hooks (reactComponent, useState')
+import React.Basic.Hooks as React
+import TanStack.Router (CompiledRouteSpec, RouteOutcome(..), defaultRoute, defineRoute, invalidateRouter, useLoaderData, useRouter)
+import TanStack.Start (ServerFnError(..), callServerFn, formSubmit, useServerFn)
+
+route :: CompiledRouteSpec
+route = defineRoute Routes.index defaultRoute
+  { loader = Just \_ -> callServerFn getNotes unit <#> case _ of
+      Right notes -> Ok notes
+      Left _ -> NotFound
+  , component = \api -> reactComponent "Notes" \_ -> React.do
+      notes <- useLoaderData api
+      router <- useRouter
+      add <- useServerFn addNote
+      message /\ setMessage <- useState' ""
+      let
+        onSubmit = formSubmit \form -> launchAff_ $ add form >>= case _ of
+          Right _ -> do
+            liftEffect $ setMessage ""
+            invalidateRouter router
+          Left (ValidationError text) -> liftEffect $ setMessage text
+          Left _ -> liftEffect $ setMessage "That didn't work. Try again."
+      pure $ R.main_
+        [ R.ul_ (notes <#> \note -> R.li_ [ R.text note ])
+        , R.form
+            { onSubmit
+            , children:
+                [ R.input { name: "note" }
+                , R.button { type: "submit", children: [ R.text "Add" ] }
+                , R.text message
+                ]
+            }
+        ]
+  }
+```
+
+[`examples/basic-app`](examples/basic-app) shows more: search params, a login layout, middleware, streaming, API routes and two languages.
+
+## Files and addresses
+
+Each module under `src/Routes` is a page or an API route. The plugin writes `Generated.Routes` with a handle for each one. Links, redirects and definitions take the handle, so a wrong address or a missing param doesn't compile.
+
+| File | What it is |
+| :--- | :--- |
+| `Routes/Root.purs` | The document around every page |
+| `Routes/Index.purs` | `/` |
+| `Routes/AboutUs.purs` | `/about-us`, `Routes.aboutUs` |
+| `Routes/Posts/ParamPostId.purs` | `/posts/$postId`, `Routes.postsPostId` |
+| `Routes/Files/Splat.purs` | `/files/$`, any path under `/files` |
+| `Routes/LayoutPrivate.purs` | A layout for the pages in `Routes/LayoutPrivate/`, not part of the address |
+| `Routes/LayoutPrivateContext.purs` | `type Context r = ( user :: User \| r )`, what that layout gives its pages |
+| `Routes/IndexSearch.purs` | `type Search` and `searchCodec`, the search params of `Routes/Index.purs` |
+| `Routes/Posts/ParamPostIdView.purs` | `view`, the components of that page, loaded when it is first shown |
+| `Routes/Api/Health.purs` | An API route, if it has `apiRoute` instead of `route` |
+| `Router.purs` | Optional `routerOptions` |
+| `Start.purs` | Optional `startOptions`: middleware for every request or server function |
+| `styles.css` or `app.css` | Optional styles for every page |
+
+## Routes
+
+`defineRoute` takes a handle and `defaultRoute` with the fields you set: `component`, `loader`, `loaderDeps`, `beforeLoad`, `head`, `headers`, `pendingComponent`, `errorComponent`, `notFoundComponent` and the timing options.
+
+- **Search:** the loader doesn't get the search params. `loaderDeps = _.page` picks what it uses and passes it on as `deps`, so other changes to the search don't load the data again.
+- **Loaders run in the browser too**, when the user follows a link. Anything secret belongs in a server function.
+- **Lazy loading:** a page with only a `component` is loaded when it is first shown. For a page with a loader, put the components in a `*View.purs` module and use `defineSplitRoute`. It returns `route` and `api`; export both, and pass `api` to the hooks in the view.
+- **Layouts:** a layout's `beforeLoad` returns the record that its `*Context.purs` module declares. Its pages read it with `useRouteContext`. The router sends this record to the browser, so don't put secrets in it.
+- **Less server rendering:** `restrictSSR SSRDataOnly Routes.x` or `restrictSSR SSRClientOnly Routes.x`. As in TanStack Start, a page can't render more on the server than its layout does. For a layout, use `restrictLayoutSSR`.
+- **Browser-only code:** `clientOnly`, `defineClientOnlyRoute` and `createClientOnlyFn` run `ClientM`. Server code can't run `ClientM`. A plain `Effect` can still read `window`, and fails on the server.
+
+## Server functions
+
+- **Input:** without `inputValidator` a server function takes `Unit`. `safeFromWire` checks that the input has the right type. Anyone can call a server function with any input, so check permissions in the function itself.
+- **`GET` or `POST`:** the types can't tell whether a function writes. A `GET` can run without a click, for example when a link is preloaded, and browsers can repeat it. Use `POST` for anything that changes data.
+- **Errors:** a call returns `Left` with a `ValidationError`, `ServerError`, `RedirectError` or `NotFoundError`. An uncaught error is logged on the server, and in production the browser only gets a general message. Return failures that the user should see as data.
+- **Cancel:** `callServerFnWithSignal` takes the `signal` that loaders get.
+- **Middleware:** `createFunctionMiddleware` adds fields to the `context` of the handler, and can stop the call. The compiler checks that each middleware gets the fields it needs.
+- **Other sites** can't call your server functions. This check does not cover API routes.
+
+## What stays on the server
+
+`ServerM` is for code that reads headers, cookies, secrets or a database. Only server functions, middleware, API routes, `createServerOnlyFn` and `createIsomorphicFn` run it. TanStack Start removes their bodies from the browser's code.
+
+That doesn't cover a plain value. A password in a module such as `Config`, used in a loader, is sent to the browser. Keep secrets in `Server.*` modules, or read them with `getServerEnv`. `getPublicEnv` only takes names that start with `VITE_`.
 
 ## Several languages from one set of route files
 
@@ -77,17 +268,17 @@ locales = defineLocales
 Then turn them on in `src/Router.purs`:
 
 ```purescript
-routerOptions = defineRouterOptions
-  (defaultRouterOptions { locales = Just (localeRouting locales) })
+routerOptions :: CompiledRouterOptions
+routerOptions = defineRouterOptions defaultRouterOptions { locales = Just (localeRouting locales) }
 ```
 
-Route files, handles, and params do not change. `link`, `navigateTo`, and `redirectTo` keep the current language.
+Route files, handles, and params do not change. `link`, `navigateTo` and `redirectTo` keep the current language.
 
 | Where | How to read the language |
 | :--- | :--- |
 | Components, `<html lang>` | `locale <- useLocale locales` |
 | `beforeLoad`, `loader`, `head`, `headers` | `localeOf locales ctx.localization` |
-| Root `head` | `defineRootRoute`, whose `head` receives the `Localization` |
+| Root `head` | `head = Just \localization -> ...` |
 | Server functions | Pass `localeCode locales locale` as input. Their address has no language. |
 
 ```purescript
@@ -139,7 +330,7 @@ Once you have reviewed a module, allow it with `strict: { allow: ["My.Module"] }
 
 ## Your own types in loader data and server functions
 
-```purs
+```purescript
 data Theme = Light | Dark
 
 instance Wire Theme where
@@ -154,23 +345,18 @@ derive newtype instance Wire UserId
 
 `parseTheme` also checks a server function's input, and its `Left` text is the `ValidationError`. For a type that contains itself, write `wire = Control.Lazy.defer \_ -> wireVia ...`.
 
-## Route and middleware contracts
+A `Maybe`, `Either` or `Tuple` keeps its type on the way to the browser. For other programs, `jsonResponse` in an API route writes plain JSON, where `Nothing` is `null`.
 
-- Use the generated handle directly in a parent route definition. To narrow SSR, write `defineLayoutRoute (restrictLayoutSSR SSRClientOnly Routes.layoutPrivate) defaultLayoutRoute { ... }` or the corresponding `restrictSSR` call on an ordinary route. The generator passes the mode to descendants and rejects ambiguous parent definitions.
-- Keep handwritten files separate from generated shims. The plugin identifies files it owns by the generated header and refuses to overwrite a handwritten file.
-- Layout and route contexts must have `Wire` instances. The router stores encoded fields for SSR and decodes them for PureScript hooks and callbacks. Give each stage of a middleware or layout chain distinct field names.
-- A function middleware that returns a raw HTTP response short-circuits the RPC with `Left (ServerError ...)` including its status. Request middleware can return an HTTP response directly. Redirect and not-found signals retain their distinct outcomes.
-- Use `ClientM` through `clientOnly`, `defineClientOnlyRoute`, or `createClientOnlyFn`. The public `runClientM` runner has been removed. A client-only route initializes its component factory when React first renders it in the browser.
+## Upgrading
 
-### Migrating split routes
+[MIGRATING.md](MIGRATING.md) lists every breaking change with its replacement.
 
-`defineSplitRoute` returns both the compiled route and the API inferred from its loader. Export the two fields from the route module. Import `api` from that module in the view. The old standalone `loadedRouteApi` constructor is private.
+## Working on this repo
 
-```purescript
-postRoute = defineSplitRoute Routes.postsPostId defaultSplitRoute { loader = Just loadPost }
-
-route = postRoute.route
-api = postRoute.api
+```bash
+pnpm install
+pnpm test
+pnpm dev:example
 ```
 
-Run `pnpm run test:types` for the compiler fixtures. The full `pnpm test` command also builds and tests the example with the standard compiler and `purs-backend-es`.
+`pnpm test` builds and tests the example with `purs` and with `purs-backend-es`. `pnpm test:types` checks that wrong code doesn't compile.

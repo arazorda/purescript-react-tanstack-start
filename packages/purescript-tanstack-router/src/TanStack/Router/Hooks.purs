@@ -99,8 +99,7 @@ foreign import useOptionalSearch_ :: forall search. EffectFn2 (Nullable Foreign 
 
 foreign import data UseRouteContext :: Type -> Type
 
--- | Read the statically guaranteed route context (inherited from parent pathless layouts
--- | and this route's `beforeLoad`). Accessing fields not provided by a layout is a compile error.
+-- | Read the context that the layouts around this page return from `beforeLoad`.
 useRouteContext
   :: forall path params search ctx loaderData
    . Wire (Record ctx)

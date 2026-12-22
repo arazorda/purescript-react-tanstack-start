@@ -1,8 +1,5 @@
--- | Server-only HTTP request/response, secure cookies, server environment variables,
--- | request cancellation signals, process-global `ServerRef`, and full REST API routes.
--- |
--- | All operations run in `ServerM` (compile-time isolation) AND this module is blocked
--- | from client bundles by `vite-plugin-purescript-start` (build-time isolation).
+-- | The current request and response, cookies, server environment variables, `ServerRef` and
+-- | API routes. The Vite plugin keeps this module out of the browser's code.
 module TanStack.Start.Server
   ( module Http
   , SameSitePolicy(..)

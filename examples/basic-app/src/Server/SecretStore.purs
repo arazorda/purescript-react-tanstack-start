@@ -1,4 +1,4 @@
--- | Strictly server-only data store written in 100% pure PureScript (zero JS FFI).
+-- | Data that stays on the server.
 -- | All operations return `ServerM`, so client components cannot call them,
 -- | and `@tanstack/start-plugin-core` strips this entire module (and `node:process`)
 -- | from client bundles.
@@ -40,7 +40,7 @@ type ServerMeta =
   , secretLength :: Int
   }
 
--- | Sentinel secret used by automated tests to prove zero leakage into client bundles.
+-- | The tests check that this isn't in the browser's code.
 serverOnlySecret :: String
 serverOnlySecret = "SUPER_SECRET_SERVER_ONLY_TOKEN_987654321"
 

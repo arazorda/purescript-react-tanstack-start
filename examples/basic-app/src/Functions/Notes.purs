@@ -1,5 +1,4 @@
--- | Full-stack TanStack Start server functions and chained middleware written in
--- | 100% pure PureScript (zero JS FFI).
+-- | Server functions and middleware.
 module Functions.Notes
   ( NotesPayload
   , requestTagMiddleware
