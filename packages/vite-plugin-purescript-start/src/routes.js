@@ -178,6 +178,8 @@ function isPureComponentOnlyStaticRoute(srcText, route) {
   return false;
 }
 
+const routeError = (file, message) => Object.assign(new Error(message), { loc: { file, line: 1, column: 1 } });
+
 /**
  * Scan `<pursSrcDir>/Routes/**\/*.purs` and return route descriptors.
  *
@@ -199,6 +201,12 @@ export function scanPureScriptRoutes(pursSrcDir) {
     const last = file.segments[file.segments.length - 1];
     const srcText = routeSource(fs.readFileSync(file.absPath, "utf8"));
 
+    // A route named `UserSearch` can still have a type called `Search`.
+    if (/^(?:route|apiRoute)\s*(?:::|=)/m.test(srcText)) {
+      routeFiles.push({ ...file, srcText });
+      continue;
+    }
+
     if (last.endsWith("Search") && last.length > 6 && /\b(type|newtype|data)\s+Search\b/.test(srcText)) {
       const baseSeg = last.slice(0, -6);
       const routeKey = [...file.segments.slice(0, -1), baseSeg].join(".");
@@ -209,11 +217,12 @@ export function scanPureScriptRoutes(pursSrcDir) {
     if (last.endsWith("View") && last.length > 4 && /\bview\s*(::|=)/.test(srcText)) {
       const baseSeg = last.slice(0, -4);
       const routeKey = [...file.segments.slice(0, -1), baseSeg].join(".");
+      const sets = (field) => new RegExp(`\\b${field}\\b(?!\\s*(?:::|[:=]\\s*Nothing\\b))`).test(srcText);
       viewModulesByRouteKey.set(routeKey, {
         moduleName: `Routes.${file.segments.join(".")}`,
-        hasPending: /\bpendingComponent\s*:\s*Just\b/.test(srcText),
-        hasNotFound: /\bnotFoundComponent\s*:\s*Just\b/.test(srcText),
-        hasError: /\berrorComponent\s*:\s*Just\b/.test(srcText),
+        hasPending: sets("pendingComponent"),
+        hasNotFound: sets("notFoundComponent"),
+        hasError: sets("errorComponent"),
       });
       continue;
     }
@@ -236,7 +245,19 @@ export function scanPureScriptRoutes(pursSrcDir) {
       continue;
     }
 
-    routeFiles.push({ ...file, srcText });
+    throw routeError(
+      file.absPath,
+      `Routes.${file.segments.join(".")} has no \`route\` or \`apiRoute\`. Every module under Routes is a page or an API route, or belongs to one. Move other modules out of ${routesRoot}.`
+    );
+  }
+
+  const routeKeys = new Set(routeFiles.map((file) => file.segments.join(".")));
+  for (const companions of [searchModulesByRouteKey, viewModulesByRouteKey, contextModulesByLayoutKey]) {
+    for (const [routeKey, companion] of companions) {
+      if (routeKeys.has(routeKey)) continue;
+      const name = companion.moduleName ?? companion;
+      throw routeError(path.join(pursSrcDir, `${name.replaceAll(".", "/")}.purs`), `${name} belongs to Routes.${routeKey}, which doesn't exist.`);
+    }
   }
 
   const routes = [];
@@ -304,6 +325,11 @@ export function scanPureScriptRoutes(pursSrcDir) {
       ownContext,
       pureStaticViewOnly: false,
     };
+
+    const clash = routes.find((other) => other.handleName === route.handleName);
+    if (clash) {
+      throw routeError(route.absPath, `${clash.moduleName} and ${route.moduleName} would both be \`${route.handleName}\` in Generated.Routes. Rename one of them.`);
+    }
 
     route.pureStaticViewOnly = isPureComponentOnlyStaticRoute(srcText, route);
     route.ssrMode = validateRouteHandleBinding(srcText, route);
