@@ -107,17 +107,14 @@ export function purescriptTanStackStart(options = {}) {
     file.replace(/\\/g, "/").startsWith(`${resolvedPursOutput.replace(/\\/g, "/")}/`);
 
   const reload = (server) => {
-    if (buildCommand) {
-      // `hotUpdate` hides output files from Vite, so drop the old modules here. The
-      // server environments reload first: the browser asks them for the page.
-      const environments = Object.values(server.environments);
-      for (const environment of environments) {
-        for (const [file, modules] of environment.moduleGraph.fileToModulesMap) {
-          if (!isOutputFile(file)) continue;
-          for (const mod of modules) environment.moduleGraph.invalidateModule(mod);
-        }
-        if (environment.name !== "client") environment.hot.send({ type: "full-reload" });
+    // `hotUpdate` hides output files from Vite, so drop the old modules here. The
+    // server environments reload first: the browser asks them for the page.
+    for (const environment of Object.values(server.environments)) {
+      for (const [file, modules] of environment.moduleGraph.fileToModulesMap) {
+        if (!isOutputFile(file)) continue;
+        for (const mod of modules) environment.moduleGraph.invalidateModule(mod);
       }
+      if (environment.name !== "client") environment.hot.send({ type: "full-reload" });
     }
     server.ws.send({ type: "full-reload" });
   };
@@ -224,10 +221,10 @@ export function purescriptTanStackStart(options = {}) {
       });
     },
 
-    // A custom command can rewrite every output file, in several steps. Without this, Vite
-    // reloads the page on output that is not complete, or that belongs to a failed build.
+    // A build writes its files one by one. Without this, Vite would load a new module
+    // next to an old one it depends on, or the output of a failed build.
     hotUpdate({ file }) {
-      if (autoBuild && buildCommand && isOutputFile(file)) return [];
+      if (autoBuild && isOutputFile(file)) return [];
     },
 
     transform(code, id) {
