@@ -62,6 +62,7 @@ module TanStack.Router.Route
   , redirectTo
   , redirectToWithSearch
   , redirectExternal
+  , redirectToLocale
   , rawRedirect
   , RouteOutcome(..)
   , HeadMeta
@@ -78,7 +79,10 @@ module TanStack.Router.Route
   , SplitRouteLifecycle
   , defaultSplitLifecycle
   , RootRouteConfig
+  , RootRouteFields
   , defineRootRoute
+  , LocalizedRootRouteConfig
+  , defineLocalizedRootRoute
   , StaticRouteConfig
   , defineStaticRoute
   , defineStaticRouteWithSearch
@@ -124,6 +128,7 @@ import Foreign.Object as Object
 import Prim.Row (class Nub, class Union)
 import React.Basic (ReactComponent)
 import TanStack.Router.ClientM (ClientM)
+import TanStack.Router.Locale (InstallLocales, LocaleRouting, Locales, Localization, RawLocalization, installLocales, localizationFromRaw, localizedHref)
 import TanStack.Router.Serializable (class Wire, WireValue, fromWire, toWire)
 import Unsafe.Coerce (unsafeCoerce)
 
@@ -240,6 +245,8 @@ type RouterOptions =
   , defaultGcTime :: Maybe Int
   , defaultPendingMs :: Maybe Int
   , defaultPendingMinMs :: Maybe Int
+  -- | Languages served from the same route files (see `TanStack.Router.Locale`).
+  , locales :: Maybe LocaleRouting
   }
 
 defaultRouterOptions :: RouterOptions
@@ -252,6 +259,7 @@ defaultRouterOptions =
   , defaultGcTime: Nothing
   , defaultPendingMs: Nothing
   , defaultPendingMinMs: Nothing
+  , locales: Nothing
   }
 
 foreign import data CompiledRouterOptions :: Type
@@ -267,6 +275,7 @@ defineRouterOptions opts =
     , defaultGcTime: toNullable opts.defaultGcTime
     , defaultPendingMs: toNullable opts.defaultPendingMs
     , defaultPendingMinMs: toNullable opts.defaultPendingMinMs
+    , installLocales: toNullable (map installLocales opts.locales) :: Nullable InstallLocales
     }
 
 -- | Phantom-typed route handle carrying URL path, TanStack route ID (differs from path
@@ -480,6 +489,14 @@ redirectToWithSearch handle params search =
 redirectExternal :: String -> RedirectTarget
 redirectExternal href = ExternalRedirect { href, statusCode: Nothing }
 
+-- | Redirect to the current page in another language. This loads a new document.
+-- | `redirectTo` keeps the current language.
+redirectToLocale :: forall locale. Locales locale -> locale -> Localization -> RedirectTarget
+redirectToLocale locales locale localization =
+  RawRedirect (documentRedirect_ (localizedHref locales locale localization))
+
+foreign import documentRedirect_ :: String -> Foreign
+
 -- | Wrap a raw TanStack redirect object (e.g. forwarded from `ServerFnError.RedirectError`).
 rawRedirect :: Foreign -> RedirectTarget
 rawRedirect = RawRedirect
@@ -519,6 +536,7 @@ type BeforeLoadContext (params :: Row Type) (search :: Type) (ctx :: Row Type) =
   , search :: search
   , context :: Record ctx
   , location :: Location
+  , localization :: Localization
   , signal :: AbortSignal
   , preload :: Boolean
   }
@@ -528,6 +546,7 @@ type LoaderContext (params :: Row Type) (deps :: Type) (ctx :: Row Type) =
   { params :: Record params
   , deps :: deps
   , context :: Record ctx
+  , localization :: Localization
   , signal :: AbortSignal
   , preload :: Boolean
   }
@@ -536,6 +555,7 @@ type LoaderContext (params :: Row Type) (deps :: Type) (ctx :: Row Type) =
 type StaticHeadContext (params :: Row Type) (ctx :: Row Type) =
   { params :: Record params
   , context :: Record ctx
+  , localization :: Localization
   }
 
 -- | Context passed to `head` and `headers` on loaded routes.
@@ -544,6 +564,7 @@ type HeadContext (params :: Row Type) (ctx :: Row Type) (loaderData :: Type) =
   { params :: Record params
   , loaderData :: Maybe loaderData
   , context :: Record ctx
+  , localization :: Localization
   }
 
 -- | Opaque compiled route options consumed by generated TanStack route shims.
@@ -589,12 +610,12 @@ formatHeadMeta h =
     }
 
 compileRootHead
-  :: Maybe (Effect HeadMeta)
-  -> Nullable (Effect { meta :: Array (Object String), links :: Array (Object String), scripts :: Array (Object String) })
-compileRootHead = toNullable <<< map (map formatHeadMeta)
+  :: Maybe (Localization -> Effect HeadMeta)
+  -> Nullable ({ raw :: RawLocalization } -> Effect { meta :: Array (Object String), links :: Array (Object String), scripts :: Array (Object String) })
+compileRootHead = toNullable <<< map \fn { raw } -> formatHeadMeta <$> fn (localizationFromRaw raw)
 
 type RawHeadContext params =
-  { params :: Record params, loaderData :: Nullable WireValue, context :: WireValue }
+  { params :: Record params, loaderData :: Nullable WireValue, context :: WireValue, raw :: RawLocalization }
 
 compileStatic
   :: forall params ctx a
@@ -602,7 +623,7 @@ compileStatic
   => Maybe (StaticHeadContext params ctx -> a)
   -> Nullable (RawHeadContext params -> a)
 compileStatic = toNullable <<< map \fn raw ->
-  fn { params: raw.params, context: fromWire raw.context }
+  fn { params: raw.params, context: fromWire raw.context, localization: localizationFromRaw raw.raw }
 
 compileStaticHead
   :: forall params ctx
@@ -622,6 +643,7 @@ compileLoaded = toNullable <<< map \fn raw ->
     { params: raw.params
     , loaderData: map fromWire (toMaybe raw.loaderData)
     , context: fromWire raw.context
+    , localization: localizationFromRaw raw.raw
     }
 
 compileLoadedHead
@@ -711,9 +733,14 @@ defaultSplitLifecycle =
   , gcTime: Nothing
   }
 
-type RootRouteConfig =
+type RootRouteConfig = RootRouteFields (Effect HeadMeta)
+
+-- | `RootRouteConfig` whose `head` receives the current language and page.
+type LocalizedRootRouteConfig = RootRouteFields (Localization -> Effect HeadMeta)
+
+type RootRouteFields head =
   { component :: Effect (ReactComponent {})
-  , head :: Maybe (Effect HeadMeta)
+  , head :: Maybe head
   , headers :: Maybe (Effect (Object String))
   , pendingComponent :: Maybe (Effect (ReactComponent {}))
   , notFoundComponent :: Maybe (Effect (ReactComponent {}))
@@ -722,7 +749,11 @@ type RootRouteConfig =
 
 -- | Define the root layout route (`Routes.Root`).
 defineRootRoute :: RootRouteConfig -> CompiledRouteSpec
-defineRootRoute cfg = makeRouteOptions_
+defineRootRoute cfg = defineLocalizedRootRoute (cfg { head = map const cfg.head })
+
+-- | Define the root layout route with a `head` that depends on the language.
+defineLocalizedRootRoute :: LocalizedRootRouteConfig -> CompiledRouteSpec
+defineLocalizedRootRoute cfg = makeRouteOptions_
   { routePath: "__root__"
   , routeId: "__root__"
   , component: unsafePerformEffect cfg.component
@@ -933,7 +964,7 @@ defineRouteWithContext handle cfg =
       , beforeLoad: compileContext cfg.beforeLoad
       , loaderDeps: toNullable (Nothing :: Maybe (Foreign -> WireValue))
       , loader: toNullable $ Just \ctx ->
-          fromAff (toWire <$> (cfg.loader { params: ctx.params, deps: unit, context: fromWire ctx.context, signal: ctx.signal, preload: ctx.preload } >>= runRouteOutcome))
+          fromAff (toWire <$> (cfg.loader (loaderContext unit ctx) >>= runRouteOutcome))
       , head: compileLoadedHead cfg.head
       , headers: compileLoaded cfg.headers
       , pendingMs: toNullable cfg.pendingMs
@@ -969,7 +1000,7 @@ defineSplitRoute handle cfg =
       , beforeLoad: toNullable $ map (compileBeforeLoadUnit (\_ -> unit)) lc.beforeLoad
       , loaderDeps: toNullable (Nothing :: Maybe (Foreign -> WireValue))
       , loader: toNullable $ Just \ctx ->
-          fromAff (toWire <$> (cfg.loader { params: ctx.params, deps: unit, context: fromWire ctx.context, signal: ctx.signal, preload: ctx.preload } >>= runRouteOutcome))
+          fromAff (toWire <$> (cfg.loader (loaderContext unit ctx) >>= runRouteOutcome))
       , head: compileLoadedHead lc.head
       , headers: compileLoaded lc.headers
       , pendingMs: toNullable lc.pendingMs
@@ -1008,14 +1039,7 @@ defineSplitRouteWithSearch handle cfg =
       , loader: toNullable $ Just \ctx ->
           fromAff
             ( toWire <$>
-                ( cfg.loader
-                    { params: ctx.params
-                    , deps: fromWire ctx.deps
-                    , context: fromWire ctx.context
-                    , signal: ctx.signal
-                    , preload: ctx.preload
-                    } >>= runRouteOutcome
-                )
+                (cfg.loader (loaderContext (fromWire ctx.deps) ctx) >>= runRouteOutcome)
             )
       , head: compileLoadedHead lc.head
       , headers: compileLoaded lc.headers
@@ -1125,6 +1149,31 @@ type RawBeforeLoad params =
   , location :: Location
   , signal :: AbortSignal
   , preload :: Boolean
+  , raw :: RawLocalization
+  }
+
+type RawLoader params =
+  { params :: Record params
+  , deps :: WireValue
+  , context :: WireValue
+  , signal :: AbortSignal
+  , preload :: Boolean
+  , raw :: RawLocalization
+  }
+
+loaderContext
+  :: forall params deps ctx
+   . Wire (Record ctx)
+  => deps
+  -> RawLoader params
+  -> LoaderContext params deps ctx
+loaderContext deps ctx =
+  { params: ctx.params
+  , deps
+  , context: fromWire ctx.context
+  , localization: localizationFromRaw ctx.raw
+  , signal: ctx.signal
+  , preload: ctx.preload
   }
 
 -- Router merges and dehydrates these records. Encode each contribution
@@ -1149,6 +1198,7 @@ beforeLoadContext parseSearch ctx =
   , search: parseSearch ctx.search
   , context: fromWire ctx.context
   , location: ctx.location
+  , localization: localizationFromRaw ctx.raw
   , signal: ctx.signal
   , preload: ctx.preload
   }

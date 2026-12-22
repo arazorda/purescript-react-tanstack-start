@@ -8,6 +8,10 @@
 -- |   `undefined` (eliminating TanStack's runtime "User middleware returned undefined" error).
 -- | - Auth/rate-limit middleware can short-circuit cleanly with `ShortCircuitRedirect`,
 -- |   `ShortCircuitNotFound`, or `ShortCircuitResponse`.
+-- purs-backend-es must not inline these: the Vite plugin rewrites calls to them, and an
+-- inlined call would leave server code in the client bundle.
+-- @inline export createFunctionMiddleware never
+-- @inline export createRequestMiddleware never
 module TanStack.Start.Middleware
   ( FunctionMiddleware
   , RequestMiddleware

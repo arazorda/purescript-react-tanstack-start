@@ -28,6 +28,9 @@ module TanStack.Router.Hooks
   , module LocationReexport
   , UseLocation
   , useLocation
+  , UseLocalization
+  , useLocalization
+  , useLocale
   , UseCanGoBack
   , useCanGoBack
   , UseHydrated
@@ -48,6 +51,7 @@ import Effect.Aff (Aff)
 import Effect.Uncurried (EffectFn1, EffectFn2, runEffectFn1, runEffectFn2)
 import Foreign (Foreign)
 import React.Basic.Hooks (Hook, unsafeHook)
+import TanStack.Router.Locale (Locales, Localization, RawLocalization, localeOf, localizationFromRaw)
 import TanStack.Router.Route (class HasRouteApi, LoadedRouteApi, Location, RouteHandle, decodeLoaderWire, routeApiId, routeApiParseSearch, routeId, routeParseSearch, routePath, routeSerializeSearch)
 import TanStack.Router.Route (Location) as LocationReexport
 import TanStack.Router.Serializable (class Wire, WireValue, fromWire)
@@ -176,6 +180,18 @@ useLocation :: Hook UseLocation Location
 useLocation = unsafeHook useLocation_
 
 foreign import useLocation_ :: Effect Location
+
+foreign import data UseLocalization :: Type -> Type
+
+-- | The current language and page, for `localizedHref`. Server and browser give the same value.
+useLocalization :: Hook UseLocalization Localization
+useLocalization = unsafeHook (localizationFromRaw <$> useLocalization_)
+
+foreign import useLocalization_ :: Effect RawLocalization
+
+-- | The language of the current URL, e.g. for `<html lang>`.
+useLocale :: forall locale. Locales locale -> Hook UseLocalization locale
+useLocale locales = unsafeHook (localeOf locales <<< localizationFromRaw <$> useLocalization_)
 
 foreign import data UseCanGoBack :: Type -> Type
 

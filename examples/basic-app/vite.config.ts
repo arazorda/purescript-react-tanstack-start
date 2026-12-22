@@ -11,10 +11,11 @@ export default defineConfig({
     purescriptTanStackStart({
       pursSrcDir: "src",
       pursOutputDir: useEs ? "../../output-es" : "../../output",
-      autoBuild: !useEs,
       generatedDir,
       spagoCwd: "../..",
       spagoPackage: "basic-app",
+      // The app's own build, run at the start and after each change to a .purs file.
+      ...(useEs && { buildCommand: "spago build -p basic-app && pnpm exec purs-backend-es build" }),
     }),
     tanstackStart({
       srcDirectory: generatedDir,

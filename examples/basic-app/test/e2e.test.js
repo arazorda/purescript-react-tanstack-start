@@ -2,6 +2,8 @@ import { describe, it, expect, beforeAll, vi } from "vitest";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { JSDOM, VirtualConsole } from "jsdom";
+import { createMemoryHistory, createRootRoute, createRoute, createRouter } from "@tanstack/react-router";
 import { defaultSerovalDeserializerPlugins } from "@tanstack/react-start";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -588,5 +590,165 @@ describe("purescript-react-tanstack-start E2E (production build)", () => {
     )();
     expect(missingEither instanceof DataEither.Right).toBe(true);
     expect(missingEither.value0 instanceof DataMaybe.Nothing).toBe(true);
+  });
+});
+
+const get = async (url, headers) => {
+  const res = await serverHandler.fetch(new Request(`http://localhost:3000${url}`, { headers }));
+  return { status: res.status, location: res.headers.get("location"), html: await res.text() };
+};
+const hrefs = (html) => [...html.matchAll(/<a [^>]*href="([^"]*)"/g)].map((m) => m[1]);
+const lang = (html) => html.match(/<html[^>]* lang="([^"]*)"/)?.[1];
+
+describe("one set of route files in several languages", () => {
+  it("renders the same route file in each language, with html lang, head, loader data, and alternate links", async () => {
+    const english = await get("/posts/1");
+    const french = await get("/fr/posts/1");
+    expect([english.status, french.status]).toEqual([200, 200]);
+    expect([lang(english.html), lang(french.html)]).toEqual(["en", "fr"]);
+    expect(french.html).toContain("<title>Type-Safe Full-Stack PureScript — Article #1</title>");
+    expect(french.html).toContain("Résumé diffusé pour 1");
+    for (const { html } of [english, french]) {
+      expect([...html.matchAll(/<link rel="alternate" hrefLang="([^"]*)" href="([^"]*)"/g)].map((m) => m.slice(1))).toEqual([
+        ["en", "https://example.com/posts/1"],
+        ["fr", "https://example.com/fr/posts/1"],
+        ["x-default", "https://example.com/posts/1"],
+      ]);
+    }
+  });
+
+  it("keeps links in the current language and links to the same page in the other one", async () => {
+    const { html } = await get("/fr?filter=Zero");
+    expect(hrefs(html)).toEqual(expect.arrayContaining(["/fr", "/fr?filter=SSR", "/fr/about", "/fr/posts/1", "/?filter=Zero"]));
+    expect(hrefs((await get("/posts/1")).html)).toEqual(expect.arrayContaining(["/", "/about", "/posts/2", "/fr/posts/1"]));
+  });
+
+  it("keeps redirects in the current language", async () => {
+    expect(await get("/fr/dashboard")).toMatchObject({ status: 307, location: "/fr/about" });
+    expect(await get("/dashboard")).toMatchObject({ status: 307, location: "/about" });
+    expect(await get("/fr/")).toMatchObject({ status: 307, location: "/fr" });
+  });
+
+  it("answers 404 for a prefix that is not a language, and for the prefix of the default language", async () => {
+    for (const url of ["/xx/posts/1", "/xx", "/en/posts/1", "/FR/posts/1", "/fr/fr/posts/1", "/frposts/1"]) {
+      expect((await get(url)).status, url).toBe(404);
+    }
+    const unknown = await get("/xx/posts/1");
+    expect(lang(unknown.html)).toBe("en");
+    expect(unknown.html).toContain("404 — Not Found");
+
+    const french = await get("/fr/posts/999");
+    expect(french.status).toBe(404);
+    expect(lang(french.html)).toBe("fr");
+    expect(french.html).toContain("404 — Page introuvable");
+    expect(french.html).not.toContain('rel="alternate"');
+  });
+
+  it("does not localize API routes and server function addresses", async () => {
+    expect((await get("/api/health")).status).toBe(200);
+    expect((await get("/fr/api/health")).status).toBe(404);
+    expect((await get(`/fr${rpcHandlers.getNotes_createServerFn_handler.url}`)).status).toBe(404);
+  });
+
+  it("keeps concurrent requests in their own language", async () => {
+    const urls = Array.from({ length: 20 }, (_, i) => (i % 2 ? "/fr/posts/1" : "/posts/1"));
+    const pages = await Promise.all(urls.map((url) => get(url)));
+    expect(pages.map(({ html }) => lang(html))).toEqual(urls.map((url) => (url.startsWith("/fr") ? "fr" : "en")));
+  });
+
+  it("hydrates a localized page without a mismatch, then navigates in the same language", async () => {
+    const clientDir = path.join(appRoot, "dist/client");
+    const { html } = await get("/fr/posts/1");
+    const problems = [];
+    const virtualConsole = new VirtualConsole();
+    virtualConsole.on("jsdomError", (error) => problems.push(error.message));
+    // Runs the inline hydration scripts. The entry module is imported below.
+    const dom = new JSDOM(html, {
+      url: "http://localhost:3000/fr/posts/1",
+      runScripts: "dangerously",
+      pretendToBeVisual: true,
+      virtualConsole,
+      beforeParse: (w) => { w.scrollTo = () => {}; },
+    });
+    const { window } = dom;
+    const serverBody = window.document.querySelector("main").innerHTML;
+    const names = ["window", "self", "document", "location", "history", "navigator", "sessionStorage",
+      "HTMLElement", "HTMLIFrameElement", "Element", "Node", "MouseEvent", "$_TSR"];
+    for (const name of names) vi.stubGlobal(name, name === "window" || name === "self" ? window : window[name]);
+    vi.stubGlobal("scrollTo", window.scrollTo);
+    vi.stubGlobal("addEventListener", window.addEventListener.bind(window));
+    vi.stubGlobal("requestAnimationFrame", window.requestAnimationFrame.bind(window));
+    vi.stubGlobal("reportError", (error) => problems.push(String(error)));
+    vi.stubGlobal("fetch", (url, init) => serverHandler.fetch(new Request(new URL(url, window.location.href), {
+      ...init, headers: { ...Object.fromEntries(new Headers(init?.headers)), "sec-fetch-site": "same-origin" },
+    })));
+    const consoleError = vi.spyOn(console, "error").mockImplementation((...args) => problems.push(args.join(" ")));
+    try {
+      const entry = html.match(/import\("([^"]+)"\)|<script[^>]+type="module"[^>]+src="([^"]+)"/);
+      await import(path.join(clientDir, entry[1] ?? entry[2]));
+      const link = () => [...window.document.querySelectorAll("a")].find((a) => a.textContent === "Lire l'article n° 2");
+      await vi.waitFor(() => expect(Object.keys(link()).some((k) => k.startsWith("__reactProps"))).toBe(true));
+      expect(window.document.documentElement.lang).toBe("fr");
+      expect(window.document.querySelector("main").innerHTML).toBe(serverBody);
+
+      link().dispatchEvent(new window.MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
+      await vi.waitFor(() => expect(window.document.body.textContent).toContain("Résumé diffusé pour 2"));
+      expect(window.location.pathname).toBe("/fr/posts/2");
+      expect(window.document.title).toContain("Article #2");
+      const alternates = [...window.document.querySelectorAll('link[rel="alternate"]')].map((l) => l.href);
+      expect(alternates).toContain("https://example.com/fr/posts/2");
+      // Start leaves API routes out of the browser's route tree.
+      expect(window.__TSR_ROUTER__.buildLocation({ to: "/api/health" }).publicHref).toBe("/api/health");
+      expect(problems).toEqual([]);
+    } finally {
+      consoleError.mockRestore();
+      vi.unstubAllGlobals();
+      window.close();
+    }
+  });
+});
+
+describe("locale rewrite", () => {
+  async function localizedRouter({ prefixed = ["fr", "pt-BR"], href, basepath, routePaths = [] }) {
+    const Locale = await import("../../../output/TanStack.Router.Locale/index.js");
+    const locales = Locale.defineLocales({ code: (code) => code, default: "en", prefixed });
+    const root = createRootRoute();
+    const routeTree = root.addChildren(
+      ["/", "/about"].map((routePath) => createRoute({ getParentRoute: () => root, path: routePath }))
+    );
+    const router = createRouter({ routeTree, basepath, history: createMemoryHistory({ initialEntries: [href] }) });
+    Locale.installLocales(Locale.localeRouting(locales))(router, routePaths);
+    const localization = Locale.localizationFromRaw({ location: router.latestLocation, context: router.options.context });
+    return { router, Locale, locales, localization };
+  }
+
+  it("puts the language after the base path", async () => {
+    const { router, Locale, locales, localization } = await localizedRouter({ href: "/app/fr/about?a=1", basepath: "/app" });
+    expect(router.latestLocation.pathname).toBe("/about");
+    expect(router.buildLocation({ to: "/" }).publicHref).toBe("/app/fr");
+    expect(Locale.localeOf(locales)(localization)).toBe("fr");
+    expect(Locale.localizedHref(locales)("en")(localization)).toBe("/app/about?a=1");
+    expect(Locale.localizedHref(locales)("pt-BR")(localization)).toBe("/app/pt-BR/about?a=1");
+  });
+
+  it("prefixes a page that is more specific than an API route, and not the API route", async () => {
+    const { router } = await localizedRouter({
+      href: "/fr/about",
+      routePaths: [["/api/docs", false], ["/api/$", true]],
+    });
+    expect(router.buildLocation({ to: "/api/docs" }).publicHref).toBe("/fr/api/docs");
+    expect(router.buildLocation({ to: "/api/files/a" }).publicHref).toBe("/api/files/a");
+  });
+
+  it("redirects to another language with a new document", async () => {
+    const Route = await import("../../../output/TanStack.Router.Route/index.js");
+    const { locales, localization } = await localizedRouter({ href: "/fr/about" });
+    const target = Route.redirectToLocale(locales)("en")(localization).value0;
+    expect(target.options).toMatchObject({ href: "/about", reloadDocument: true });
+  });
+
+  it("rejects repeated and malformed codes", async () => {
+    await expect(localizedRouter({ href: "/", prefixed: ["en"] })).rejects.toThrow(/must be unique/);
+    await expect(localizedRouter({ href: "/", prefixed: ["fr/ca"] })).rejects.toThrow(/Invalid locale code/);
   });
 });

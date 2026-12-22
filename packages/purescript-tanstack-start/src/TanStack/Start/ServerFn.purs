@@ -9,6 +9,17 @@
 -- |    explicit `RedirectError` / `NotFoundError` (and `useServerFn*` navigates safely).
 -- | 5. `vite-plugin-purescript-start` rewrites all `create*` calls into native
 -- |    `@tanstack/react-start` AST chains and fails loudly on any non-rewriteable reference.
+-- purs-backend-es must not inline these: the Vite plugin rewrites calls to them, and an
+-- inlined call would leave server code in the client bundle.
+-- @inline export createServerFn never
+-- @inline export createValidatedServerFn never
+-- @inline export createServerFnWithMiddleware never
+-- @inline export createValidatedServerFnWithMiddleware never
+-- @inline export createFormServerFn never
+-- @inline export createFormServerFnWithMiddleware never
+-- @inline export createServerOnlyFn never
+-- @inline export createClientOnlyFn never
+-- @inline export createIsomorphicFn never
 module TanStack.Start.ServerFn
   ( GET(..)
   , POST(..)

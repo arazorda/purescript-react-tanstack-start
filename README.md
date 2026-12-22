@@ -34,7 +34,7 @@ Full-stack, compile-time-safe **TanStack Start + TanStack Router** for **PureScr
 | PureScript File | Route / Purpose | Generated Artifact / Handle |
 | :--- | :--- | :--- |
 | `src/Start.purs` *(optional)* | Global `createStart` options & CSRF-safe middleware | `.tanstack-purs/start.js` |
-| `src/Router.purs` *(optional)* | Router options (`defaultPreload`, `notFoundMode`, etc.) | `.tanstack-purs/router.js` |
+| `src/Router.purs` *(optional)* | Router options (`defaultPreload`, `notFoundMode`, `locales`, etc.) | `.tanstack-purs/router.js` |
 | `src/styles.css` / `src/app.css` *(optional)* | Global CSS auto-imported via Vite `?url` for zero-FOUC SSR | Injected into `__root.tsx` `head().links` |
 | `src/Routes/Root.purs` | Root layout (`__root`) | `.tanstack-purs/routes/__root.tsx` |
 | `src/Routes/Index.purs` + `IndexSearch.purs` | `/` with total `SearchCodec` & precision `loaderDeps` | `index :: RouteHandle "/" () SearchIndex.Search () SSRFull` |
@@ -52,6 +52,79 @@ pnpm install
 pnpm test          # plugin, compile-time, pedantic Spago, and production tests on both backends
 pnpm run dev:example
 ```
+
+## Several languages from one set of route files
+
+The default language is served at `/` and every other language under its code. `src/Routes/Posts/ParamPostId.purs` answers both `/posts/1` and `/fr/posts/1`. Define the languages once:
+
+```purescript
+module I18n where
+
+import TanStack.Router (Locales, defineLocales)
+
+data Locale = English | French
+
+locales :: Locales Locale
+locales = defineLocales
+  { code: case _ of
+      English -> "en"
+      French -> "fr"
+  , default: English
+  , prefixed: [ French ]
+  }
+```
+
+Then turn them on in `src/Router.purs`:
+
+```purescript
+routerOptions = defineRouterOptions
+  (defaultRouterOptions { locales = Just (localeRouting locales) })
+```
+
+Route files, handles, and params do not change. `link`, `navigateTo`, and `redirectTo` keep the current language.
+
+| Where | How to read the language |
+| :--- | :--- |
+| Components, `<html lang>` | `locale <- useLocale locales` |
+| `beforeLoad`, `loader`, `head`, `headers` | `localeOf locales ctx.localization` |
+| Root `head` | `defineLocalizedRootRoute`, whose `head` receives the `Localization` |
+| Server functions | Pass `localeCode locales locale` as input. Their address has no language. |
+
+```purescript
+-- <link rel="alternate" hreflang> for each language and x-default
+head = Just \{ localization } -> pure emptyHeadMeta
+  { links = alternateLinks locales { origin: "https://example.com" } localization }
+
+-- The same page in another language
+localization <- useLocalization
+pure $ R.a { href: localizedHref locales French localization, children: [ R.text "Français" ] }
+```
+
+- Use a plain `<a>` to change the language, or `redirectToLocale` in `beforeLoad` and `loader`. Both load a new document, so data loaded in one language is not shown in the other. `redirectExternal` with an address of the same site keeps the current language in the browser.
+- The server and the browser both read the language from the URL, so hydration agrees with the server.
+- A prefix that is not in `prefixed` is not a language: `/xx/posts/1` is a 404, and so is the code of the default language (`/en/posts/1`). Codes are case-sensitive.
+- API routes and server functions keep one address. `/fr/api/health` is a 404, and a link to an API route gets no prefix.
+- `location.pathname` in hooks and `useLocation` has no language prefix.
+
+This uses TanStack Router's [`rewrite`](https://tanstack.com/router/latest/docs/guide/url-rewrites) option.
+
+## Your own build command
+
+By default the plugin runs `spago build` at the start and after each change to a `.purs` file. Set `buildCommand` to run something else both times, for example to use `purs-backend-es` output:
+
+```ts
+purescriptTanStackStart({
+  pursOutputDir: "output-es",
+  buildCommand: "spago build && purs-backend-es build && node scripts/copy-js.mjs",
+}),
+```
+
+- The command runs in a shell, in `spagoCwd` (the Vite root by default). `spagoPackage` does not apply to it.
+- The page reloads once, after the command succeeds. If it fails, the terminal shows its error and the page stays as it is. If the first build fails, Vite does not start.
+- While the command is in charge, Vite ignores changes to files in `pursOutputDir`. Do not write to that folder from another process.
+- `autoBuild: false` still turns off all builds.
+
+The example uses this option when `PURS_BACKEND_ES=1` is set: `PURS_BACKEND_ES=1 pnpm run dev:example`.
 
 ## Route and middleware contracts
 

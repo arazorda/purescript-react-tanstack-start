@@ -1,6 +1,8 @@
 module Router (routerOptions) where
 
-import TanStack.Router (CompiledRouterOptions, NotFoundMode(..), PreloadStrategy(..), defaultRouterOptions, defineRouterOptions)
+import Data.Maybe (Maybe(..))
+import I18n (locales)
+import TanStack.Router (CompiledRouterOptions, NotFoundMode(..), PreloadStrategy(..), defaultRouterOptions, defineRouterOptions, localeRouting)
 
 routerOptions :: CompiledRouterOptions
 routerOptions = defineRouterOptions
@@ -8,5 +10,6 @@ routerOptions = defineRouterOptions
       { defaultPreload = PreloadIntent
       , scrollRestoration = true
       , notFoundMode = NotFoundFuzzy
+      , locales = Just (localeRouting locales)
       }
   )

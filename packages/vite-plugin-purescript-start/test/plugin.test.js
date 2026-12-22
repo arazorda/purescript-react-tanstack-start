@@ -1,4 +1,4 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -8,7 +8,8 @@ import {
   validateRouteHandleBinding,
 } from "../src/routes.js";
 import { transformPureScriptStart } from "../src/transform.js";
-import { assertNoServerModulesInClientBundle } from "../src/index.js";
+import { createServer } from "vite";
+import { assertNoServerModulesInClientBundle, purescriptTanStackStart } from "../src/index.js";
 
 describe("convention-based PureScript routes", () => {
   it("maps PureScript segment conventions (including Layout<Name>) to TanStack Router paths and IDs", () => {
@@ -125,6 +126,8 @@ describe("convention-based PureScript routes", () => {
       const customRouter = fs.readFileSync(path.join(tmp, ".tanstack-purs/router.js"), "utf8");
       expect(customRouter).toContain("Router/index.js");
       expect(customRouter).toContain("notFoundMode: __psRouterOpts.notFoundMode");
+
+      expect(customRouter).toContain('["/about",false],["/",false],["/dashboard",false],["/api/health",true],["/posts/$postId",false]');
 
       const customStart = fs.readFileSync(path.join(tmp, ".tanstack-purs/start.js"), "utf8");
       expect(customStart).toContain("Start/index.js");
@@ -430,5 +433,121 @@ route = defineStaticRoute Routes.guarded
       expect(sync).toThrow(/Refusing to overwrite/);
       expect(fs.readFileSync(manual, "utf8")).toBe("manual route");
     });
+  });
+});
+
+describe("buildCommand", () => {
+  // Compiles src/Message.purs into out/Message/index.js the way purs-backend-es does: the
+  // output passes through a broken state, and a second step completes it.
+  const compiler = `
+import fs from "node:fs";
+fs.appendFileSync("builds.log", "build\\n");
+const text = fs.readFileSync("src/Message.purs", "utf8").trim();
+fs.mkdirSync("out/Message", { recursive: true });
+fs.writeFileSync("out/Message/index.js", "export const message = ");
+await new Promise((done) => setTimeout(done, 300));
+if (text === "broken") {
+  console.error("Compiler error");
+  process.exit(1);
+}
+fs.writeFileSync("out/Message/index.js", "export const message = " + JSON.stringify(text) + ";");
+`;
+
+  async function devServer(run) {
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "purs-build-command-")));
+    const write = (file, body) => {
+      fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
+      fs.writeFileSync(path.join(root, file), body);
+    };
+    write("compile.mjs", compiler);
+    write("src/Message.purs", "first");
+    const errors = [];
+    const server = await createServer({
+      root,
+      configFile: false,
+      customLogger: {
+        info() {}, warn() {}, warnOnce() {}, clearScreen() {},
+        hasErrorLogged: () => false, hasWarned: false,
+        error: (message) => errors.push(message),
+      },
+      server: { port: 0, host: "127.0.0.1" },
+      plugins: [
+        purescriptTanStackStart({
+          pursOutputDir: "out",
+          buildCommand: "node compile.mjs && echo done >> finished.log",
+        }),
+      ],
+    });
+    let socket;
+    try {
+      await server.listen();
+      const { port } = server.httpServer.address();
+      const reloads = [];
+      socket = new WebSocket(`ws://127.0.0.1:${port}/?token=${server.config.webSocketToken}`, "vite-hmr");
+      await new Promise((resolve, reject) => {
+        socket.onopen = resolve;
+        socket.onerror = reject;
+      });
+      socket.onmessage = async ({ data }) => {
+        if (JSON.parse(data).type === "full-reload") reloads.push(await browserModule());
+      };
+      const browserModule = async () =>
+        (await fetch(`http://127.0.0.1:${port}/out/Message/index.js`)).text();
+      const serverModule = async () =>
+        (await server.environments.ssr.runner.import("/out/Message/index.js")).message;
+      const lines = (file) => {
+        const full = path.join(root, file);
+        return fs.existsSync(full) ? fs.readFileSync(full, "utf8").trim().split("\n").length : 0;
+      };
+      await run({ write, errors, reloads, browserModule, serverModule, lines });
+    } finally {
+      socket?.close();
+      await server.close();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }
+
+  it("runs the command in a shell first and after a change, and reloads once on complete output", async () => {
+    await devServer(async ({ write, reloads, browserModule, serverModule, lines }) => {
+      expect(lines("finished.log")).toBe(1);
+      expect(await browserModule()).toContain('"first"');
+      expect(await serverModule()).toBe("first");
+
+      write("src/Message.purs", "second");
+      await vi.waitFor(() => expect(reloads).toHaveLength(1), { timeout: 5000 });
+      expect(reloads[0]).toContain('"second"');
+      expect(await serverModule()).toBe("second");
+      expect(lines("finished.log")).toBe(2);
+
+      // Watcher events for the output can arrive after the build.
+      await new Promise((done) => setTimeout(done, 500));
+      expect(reloads).toHaveLength(1);
+    });
+  }, 15000);
+
+  it("reports a failed rebuild, does not reload, and recovers", async () => {
+    await devServer(async ({ write, errors, reloads, browserModule, lines }) => {
+      await browserModule();
+      write("src/Message.purs", "broken");
+      await vi.waitFor(() => expect(errors.join()).toMatch(/buildCommand .* failed with exit code 1/), { timeout: 5000 });
+      await new Promise((done) => setTimeout(done, 500));
+      expect(reloads).toHaveLength(0);
+      expect(lines("builds.log")).toBe(2);
+
+      write("src/Message.purs", "fixed");
+      await vi.waitFor(() => expect(reloads).toHaveLength(1), { timeout: 5000 });
+      expect(reloads[0]).toContain('"fixed"');
+    });
+  }, 15000);
+
+  it("stops startup when the first build fails", () => {
+    const plugin = purescriptTanStackStart({ buildCommand: "exit 3" });
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "purs-build-command-"));
+    try {
+      expect(() => plugin.config({ root })).toThrow(/buildCommand "exit 3" failed with exit code 3/);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+    expect(() => purescriptTanStackStart({ buildCommand: " " })).toThrow(/non-empty string/);
   });
 });

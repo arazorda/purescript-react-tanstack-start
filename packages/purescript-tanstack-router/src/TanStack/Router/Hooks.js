@@ -54,6 +54,12 @@ export function useLocation_() {
   return useLocation();
 }
 
+export function useLocalization_() {
+  const location = useLocation();
+  const router = useRouter();
+  return { location, context: router.options.context };
+}
+
 export function useCanGoBack_() {
   return useCanGoBack();
 }

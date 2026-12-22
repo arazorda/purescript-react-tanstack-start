@@ -32,6 +32,12 @@ export function throwRawRedirect(raw) {
   };
 }
 
+// The language is part of the address. Without `reloadDocument` the browser would
+// treat the address as an internal route and keep the current language.
+export function documentRedirect_(href) {
+  return redirect({ href, reloadDocument: true });
+}
+
 export function throwNotFound() {
   throw notFound();
 }

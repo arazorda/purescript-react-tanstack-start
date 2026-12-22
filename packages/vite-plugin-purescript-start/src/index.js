@@ -49,6 +49,9 @@ export function assertNoServerModulesInClientBundle(moduleIds, chunkName = "clie
  * Vite plugin bridging PureScript ES module output (`output/` or `output-es/`)
  * with TanStack Start (`@tanstack/react-start/plugin/vite`).
  *
+ * `buildCommand` replaces `spago build` for the first build and for each rebuild in
+ * development. It runs in a shell, in `spagoCwd`. `autoBuild: false` turns both off.
+ *
  * Place `purescriptTanStackStart(...)` BEFORE `tanstackStart(...)` in `vite.config.ts`.
  */
 export function purescriptTanStackStart(options = {}) {
@@ -63,7 +66,13 @@ export function purescriptTanStackStart(options = {}) {
     spagoCwd,
     spagoPackage,
     autoBuild = true,
+    buildCommand,
   } = options;
+
+  if (buildCommand !== undefined && (typeof buildCommand !== "string" || !buildCommand.trim())) {
+    throw new Error("[vite-plugin-purescript-start] buildCommand must be a non-empty string");
+  }
+  const buildLabel = buildCommand ? `buildCommand "${buildCommand}"` : "spago build";
 
   let rootDir = process.cwd();
   let resolvedPursSrc;
@@ -76,17 +85,41 @@ export function purescriptTanStackStart(options = {}) {
   let building = false;
   let rebuildQueued = false;
 
-  const runSyncBuild = () => {
-    if (!autoBuild) return;
+  // [file, args, options] for `spawn` and `spawnSync`.
+  const buildSpawnArgs = () => {
+    const spawnOptions = { cwd: resolvedSpagoCwd, stdio: "inherit" };
+    if (buildCommand) return [buildCommand, [], { ...spawnOptions, shell: true }];
     const args = ["build"];
     if (spagoPackage) args.push("-p", spagoPackage);
-    const res = spawnSync("spago", args, {
-      cwd: resolvedSpagoCwd,
-      stdio: "inherit",
-    });
+    return ["spago", args, spawnOptions];
+  };
+
+  const runSyncBuild = () => {
+    if (!autoBuild) return;
+    const res = spawnSync(...buildSpawnArgs());
+    if (res.error) throw new Error(`${buildLabel} could not start: ${res.error.message}`);
     if (res.status !== 0) {
-      throw new Error(`spago build failed with exit code ${res.status}`);
+      throw new Error(`${buildLabel} failed with exit code ${res.status ?? res.signal}`);
     }
+  };
+
+  const isOutputFile = (file) =>
+    file.replace(/\\/g, "/").startsWith(`${resolvedPursOutput.replace(/\\/g, "/")}/`);
+
+  const reload = (server) => {
+    if (buildCommand) {
+      // `hotUpdate` hides output files from Vite, so drop the old modules here. The
+      // server environments reload first: the browser asks them for the page.
+      const environments = Object.values(server.environments);
+      for (const environment of environments) {
+        for (const [file, modules] of environment.moduleGraph.fileToModulesMap) {
+          if (!isOutputFile(file)) continue;
+          for (const mod of modules) environment.moduleGraph.invalidateModule(mod);
+        }
+        if (environment.name !== "client") environment.hot.send({ type: "full-reload" });
+      }
+    }
+    server.ws.send({ type: "full-reload" });
   };
 
   const runAsyncRebuild = (server) => {
@@ -96,16 +129,17 @@ export function purescriptTanStackStart(options = {}) {
       return;
     }
     building = true;
-    const args = ["build"];
-    if (spagoPackage) args.push("-p", spagoPackage);
-    const child = spawn("spago", args, {
-      cwd: resolvedSpagoCwd,
-      stdio: "inherit",
+    const child = spawn(...buildSpawnArgs());
+    // "close" follows "error", with a negative exit code.
+    child.on("error", (error) => {
+      server.config.logger.error(`${buildLabel} could not start: ${error.message}`);
     });
     child.on("close", (code) => {
       building = false;
       if (code === 0) {
-        server.ws.send({ type: "full-reload" });
+        reload(server);
+      } else {
+        server.config.logger.error(`${buildLabel} failed with exit code ${code}`);
       }
       if (rebuildQueued) {
         rebuildQueued = false;
@@ -148,7 +182,7 @@ export function purescriptTanStackStart(options = {}) {
   let initialized = false;
 
   const runInitialBuildOnce = () => {
-    const key = `${resolvedSpagoCwd}::${spagoPackage ?? ""}`;
+    const key = `${resolvedSpagoCwd}::${buildCommand ?? spagoPackage ?? ""}`;
     if (builtKeys.has(key)) return;
     builtKeys.add(key);
     runSyncBuild();
@@ -188,6 +222,12 @@ export function purescriptTanStackStart(options = {}) {
           runAsyncRebuild(server);
         }
       });
+    },
+
+    // A custom command can rewrite every output file, in several steps. Without this, Vite
+    // reloads the page on output that is not complete, or that belongs to a failed build.
+    hotUpdate({ file }) {
+      if (autoBuild && buildCommand && isOutputFile(file)) return [];
     },
 
     transform(code, id) {

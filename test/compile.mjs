@@ -15,7 +15,7 @@ const sources = execFileSync("spago", ["sources"], { encoding: "utf8" })
 function compile(name, code, expected) {
   const file = path.join(tmp, name + ".purs");
   fs.writeFileSync(file, `module ${name} where\nimport Prelude\n${code}\n`);
-  const result = spawnSync("purs", ["compile", "--json-errors", "--output", out,
+  const result = spawnSync("purs", ["compile", "--json-errors", "--codegen", "js,corefn", "--output", out,
     ...sources, path.join(src, "Generated/Routes.purs"), file], { encoding: "utf8" });
   if (result.error) throw result.error;
   const errors = JSON.parse(result.stdout).errors;
@@ -51,6 +51,54 @@ d = createServerFn GET { handler: pure 2 }`);
   const compiled = path.join(out, "Hoisted/index.js");
   const transformed = transformPureScriptStart(fs.readFileSync(compiled, "utf8"), compiled);
   assert.equal(transformed.code.match(/createServerFn\(\{ method: "GET" \}\)/g)?.length, 4);
+
+  // Every server/client primitive, compiled by purs and by purs-backend-es, must reach the
+  // forms that TanStack Start can split.
+  compile("Primitives", `
+import Data.Either (Either(..))
+import Effect.Class (liftEffect)
+import Effect.Console (log)
+import TanStack.Router (safeFromWire)
+import TanStack.Start
+tagged :: FunctionMiddleware () (tag :: String)
+tagged = createFunctionMiddleware { server: \\{ next } -> continue (next { tag: "t" }) }
+logged :: RequestMiddleware () (seen :: Boolean)
+logged = createRequestMiddleware { server: \\{ next } -> continue (next { seen: true }) }
+plain :: ServerFn GET Unit String
+plain = createServerFn GET { handler: pure "SERVER_ONLY" }
+validated :: ServerFn POST { id :: Int } Int
+validated = createValidatedServerFn POST { inputValidator: safeFromWire, handler: \\{ data: input } -> pure input.id }
+withMiddleware :: ServerFn GET Unit String
+withMiddleware = createServerFnWithMiddleware GET
+  { middleware: singleMiddleware tagged, handler: \\{ context } -> pure context.tag }
+validatedWithMiddleware :: ServerFn GET { id :: Int } String
+validatedWithMiddleware = createValidatedServerFnWithMiddleware GET
+  { middleware: singleMiddleware tagged, inputValidator: safeFromWire, handler: \\{ context } -> pure context.tag }
+form :: ServerFn POST FormData String
+form = createFormServerFn { formValidator: \\_ -> Right unit, handler: \\_ -> pure "form" }
+formWithMiddleware :: ServerFn POST FormData String
+formWithMiddleware = createFormServerFnWithMiddleware
+  { middleware: singleMiddleware tagged, formValidator: \\_ -> Right unit, handler: \\_ -> pure "form" }
+serverOnly = createServerOnlyFn \\(name :: String) -> pure name
+clientOnlyFn = createClientOnlyFn \\(line :: String) -> liftEffect (log line)
+isomorphic :: Unit -> String
+isomorphic = createIsomorphicFn { server: \\_ -> "server", client: \\_ -> "client" }`);
+  const esOut = path.join(tmp, "output-es");
+  execFileSync("purs-backend-es", ["build", "--corefn-dir", out, "--output-dir", esOut], { stdio: "ignore" });
+  for (const dir of [out, esOut]) {
+    const file = path.join(dir, "Primitives/index.js");
+    const { code } = transformPureScriptStart(fs.readFileSync(file, "utf8"), file);
+    const count = (re) => code.match(re)?.length ?? 0;
+    assert.equal(count(/createServerFn\(\{ method: "GET" \}\)/g), 3);
+    assert.equal(count(/createServerFn\(\{ method: "POST" \}\)/g), 3);
+    assert.equal(count(/\.validator\(/g), 4);
+    assert.equal(count(/\.middleware\(/g), 3);
+    assert.equal(count(/createMiddleware\(\{ type: "(function|request)" \}\)/g), 2);
+    assert.equal(count(/createServerOnlyFn\(\(a\)/g), 1);
+    assert.equal(count(/createClientOnlyFn\(\(a\)/g), 1);
+    assert.equal(count(/createIsomorphicFn\(\)\.server\(/g), 1);
+    console.log("✓ transformed", path.basename(dir));
+  }
 
   compile("WidenParent", `
 import Generated.Routes as Routes
