@@ -44,7 +44,7 @@ import Foreign (Foreign)
 import Prim.Row (class Nub, class Union)
 import TanStack.Router.Route (RedirectTarget)
 import TanStack.Start.Http (ApiResponse, WebResponse, toWebResponse)
-import TanStack.Start.ServerM (ServerM, throwServerNotFound, throwServerRedirect, unsafeMkServerM, unsafeRunServerM)
+import TanStack.Start.ServerM (ServerM, hideErrors, throwServerNotFound, throwServerRedirect, unsafeMkServerM, unsafeRunServerM)
 import Unsafe.Coerce (unsafeCoerce)
 
 -- | Opaque continuation result returned exclusively by calling `next`.
@@ -92,7 +92,7 @@ awaitNext next = unsafeMkServerM (liftEffect next >>= toAff' nextError_)
 
 -- | Internal bridge helper used by `vite-plugin-purescript-start` transformed middleware.
 runMiddlewareServer :: ServerM MiddlewareOutcome -> Effect (Promise NextResult)
-runMiddlewareServer m = restoreNextError_ <$> fromAff (unsafeRunServerM (m >>= runMiddlewareOutcome))
+runMiddlewareServer m = hideErrors <<< restoreNextError_ <$> fromAff (unsafeRunServerM (m >>= runMiddlewareOutcome))
 
 foreign import nextError_ :: Foreign -> Error
 foreign import restoreNextError_ :: Promise NextResult -> Promise NextResult

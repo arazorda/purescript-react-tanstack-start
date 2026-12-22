@@ -892,9 +892,7 @@ import { startOptions as __psStartOpts } from "${importSpec}";
 const __csrfMw =
   __psStartOpts.csrfProtection === "disabled"
     ? []
-    : __psStartOpts.csrfProtection === "all"
-      ? [createCsrfMiddleware()]
-      : [createCsrfMiddleware({ filter: (ctx) => ctx.handlerType === "serverFn" })];
+    : [createCsrfMiddleware({ filter: (ctx) => ctx.handlerType === "serverFn" })];
 
 const __reqMw = __csrfMw.concat(__psStartOpts.requestMiddleware || []);
 
