@@ -6,6 +6,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { syncPureScriptRoutes, transformPureScriptStart } from "../packages/vite-plugin-purescript-start/src/index.js";
+import { refreshModule, refreshShim } from "../packages/vite-plugin-purescript-start/src/refresh.js";
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "purs-start-compile-"));
 const out = path.join(tmp, "output");
@@ -99,6 +100,26 @@ isomorphic = createIsomorphicFn { server: \\_ -> "server", client: \\_ -> "clien
     assert.equal(count(/createIsomorphicFn\(\)\.server\(/g), 1);
     console.log("✓ transformed", path.basename(dir));
   }
+
+  // Fast Refresh finds these by the way `purs` and the route generator write them. If one
+  // is missed, an edit silently resets the page or breaks pattern matches.
+  compile("Refreshed", `
+import React.Basic.DOM as R
+import React.Basic.Hooks (Component, component, useState')
+import React.Basic.Hooks as React
+data Mode = Light | Dark String
+mkMode :: Component Mode
+mkMode = component "Mode" \\initial -> React.do
+  _ <- useState' initial
+  pure (R.text "mode")`);
+  const refreshed = refreshModule(fs.readFileSync(path.join(out, "Refreshed/index.js"), "utf8"), "Refreshed").code;
+  assert.match(refreshed, /var Light = \$refresh\.keep\("Refreshed\.Light:/);
+  assert.match(refreshed, /var Dark = \$refresh\.keep\("Refreshed\.Dark:/);
+  assert.match(refreshed, /const React_Basic_Hooks = \$refresh\.track\("Refreshed", \$hooks\)/);
+  assert.match(refreshed, /setHooks\("Refreshed", "[^"]*component[^"]*useState[^"]*", \["React\.Basic\.Hooks"\]\)/);
+  const shim = refreshShim(fs.readFileSync(path.join(tmp, "routes/_private/home.tsx"), "utf8"), "home.tsx").code;
+  assert.match(shim, /createElement\(\$refresh\.own\("home\.tsx:component", __psRoute\.component\)/);
+  console.log("✓ refreshed");
 
   compile("WidenParent", `
 import Generated.Routes as Routes

@@ -2,6 +2,7 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { createDevServer } from "./dev.js";
+import { refreshPlugin } from "./refresh.js";
 import {
   scanPureScriptRoutes,
   syncPureScriptRoutes,
@@ -124,6 +125,7 @@ export function purescriptTanStackStart(options = {}) {
 
   return [
     plugin,
+    refreshPlugin(() => paths),
     tanstackStartPlugin({
       srcDirectory: generatedDir,
       importProtection: importProtection([pursOutputDir ?? "output", "output", generatedDir]),
