@@ -26,7 +26,6 @@ import Unsafe.Coerce (unsafeCoerce)
 -- | Exhaustive CSRF protection policy for `StartOptions`.
 data CsrfProtection
   = CsrfServerFunctions
-  | CsrfAllRequests
   | CsrfDisabledUnsafe
 
 derive instance Eq CsrfProtection
@@ -34,7 +33,6 @@ derive instance Eq CsrfProtection
 csrfProtectionToRaw :: CsrfProtection -> String
 csrfProtectionToRaw = case _ of
   CsrfServerFunctions -> "serverFn"
-  CsrfAllRequests -> "all"
   CsrfDisabledUnsafe -> "disabled"
 
 type StartOptions (reqCtx :: Row Type) (fnCtx :: Row Type) =

@@ -151,6 +151,7 @@ const VALIDATION_PREFIX = "__PS_VALIDATION_ERROR__:";
 export function throwValidationError_(msg) {
   const err = new Error(VALIDATION_PREFIX + msg);
   err.name = "ValidationError";
+  err[Symbol.for("purescript-tanstack-start/public-error")] = true;
   throw err;
 }
 

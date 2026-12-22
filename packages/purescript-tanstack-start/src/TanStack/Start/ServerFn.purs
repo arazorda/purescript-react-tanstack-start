@@ -72,7 +72,7 @@ import TanStack.Router.Route (AbortSignal, RouteOutcome(..), rawRedirect)
 import TanStack.Router.Serializable (class Wire, WireValue, fromWire, toWire)
 import TanStack.Start.FormData (FormData)
 import TanStack.Start.Middleware (MiddlewareChain, toRawMiddlewareArray)
-import TanStack.Start.ServerM (ServerM, unsafeMkServerM, unsafeRunServerM)
+import TanStack.Start.ServerM (ServerM, hideErrors, unsafeMkServerM, unsafeRunServerM)
 
 data GET = GET
 data POST = POST
@@ -357,7 +357,7 @@ runFormValidatorOrThrow validator raw =
 
 -- | Internal bridge helper encoding a `ServerM output` result via `Wire` into a `Promise WireValue`.
 runServerMToWirePromise :: forall a. (a -> WireValue) -> ServerM a -> Effect (Promise WireValue)
-runServerMToWirePromise encode m = fromAff (map encode (unsafeRunServerM m))
+runServerMToWirePromise encode m = hideErrors <$> fromAff (map encode (unsafeRunServerM m))
 
 -- | Internal bridge helper converting a `ServerM a` into `Effect (Promise a)`.
 runServerMToPromise :: forall a. ServerM a -> Effect (Promise a)

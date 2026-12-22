@@ -10,11 +10,13 @@ module TanStack.Start.ServerM
   , throwServerNotFound
   , unsafeRunServerM
   , unsafeMkServerM
+  , hideErrors
   ) where
 
 import Prelude
 
 import Control.Monad.Error.Class (class MonadError, class MonadThrow)
+import Control.Promise (Promise)
 import Effect.Aff (Aff)
 import Effect.Aff.Class (class MonadAff)
 import Effect.Class (class MonadEffect)
@@ -54,3 +56,7 @@ unsafeRunServerM (ServerM aff) = aff
 -- | Internal constructor for lifting server-only `Aff` operations into `ServerM`.
 unsafeMkServerM :: forall a. Aff a -> ServerM a
 unsafeMkServerM = ServerM
+
+-- | TanStack Start sends the message of an uncaught error to the browser. Log the error
+-- | and send a general message instead. In development the browser gets the original.
+foreign import hideErrors :: forall a. Promise a -> Promise a

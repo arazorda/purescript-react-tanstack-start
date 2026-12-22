@@ -224,6 +224,24 @@ describe("router and middleware boundaries", () => {
     }
   });
 
+  // TanStack Start sends the message of an uncaught error, such as one from a database.
+  it("logs an uncaught server error and hides its message from the browser", async () => {
+    const mw = await import("../../../output/TanStack.Start.Middleware/index.js");
+    const { monadThrowAff } = await import("../../../output/Effect.Aff/index.js");
+    const error = new Error("postgres://admin:password@db");
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.stubEnv("DEV", false);
+    try {
+      const handler = ServerFnMod.runServerMToWirePromise((a) => a)(monadThrowAff.throwError(error));
+      await expect(mw.runMiddlewareServer(mw.continue(mw.awaitNext(handler)))()).rejects.toThrow(/^Server error\./);
+      await expect(mw.runMiddlewareServer(monadThrowAff.throwError(error))()).rejects.toThrow(/^Server error\./);
+      expect(log.mock.calls).toEqual([[error], [error]]);
+    } finally {
+      vi.unstubAllEnvs();
+      log.mockRestore();
+    }
+  });
+
   it("rejects short-circuit HTTP responses before any Wire decoder can run", async () => {
     const mw = await import("../../../output/TanStack.Start.Middleware/index.js");
     const http = await import("../../../output/TanStack.Start.Http/index.js");
