@@ -10,7 +10,7 @@ import I18n (Locale(..), copy, locales)
 import React.Basic.DOM as R
 import React.Basic.Hooks (ReactComponent, reactComponent)
 import React.Basic.Hooks as React
-import TanStack.Router (CompiledRouteSpec, PreloadStrategy(..), defineRootRoute, emptyHeadMeta, headContent, linkWithProps, linkWithSearchAndProps, localeCode, localeOf, localizedHref, outlet, scripts, useLocale, useLocalization)
+import TanStack.Router (CompiledRouteSpec, PreloadStrategy(..), defaultRootRoute, defineRootRoute, emptyHeadMeta, headContent, linkWith, localeCode, localeOf, localizedHref, outlet, scripts, useLocale, useLocalization)
 
 navLinkProps
   :: { className :: String
@@ -43,19 +43,19 @@ rootComponent = reactComponent "RootLayout" \_ -> React.do
                     [ R.div
                         { className: "header-inner"
                         , children:
-                            [ linkWithProps Routes.index {} { className: "brand" }
+                            [ linkWith Routes.index {} { className: "brand" }
                                 [ R.span { className: "brand-mark", children: [ R.text "PS" ] }
                                 , R.text "PureScript + TanStack Start"
                                 ]
                             , R.nav
                                 { className: "site-nav"
                                 , children:
-                                    [ linkWithProps Routes.index {} navLinkProps [ R.text text.home ]
-                                    , linkWithSearchAndProps Routes.index {} { filter: Just "SSR" } navLinkProps [ R.text "SSR Notes" ]
-                                    , linkWithProps Routes.about {} navLinkProps [ R.text text.about ]
-                                    , linkWithProps Routes.postsPostId { postId: "1" } navLinkProps [ R.text (text.post <> " #1") ]
-                                    , linkWithProps Routes.layoutAuthenticatedDashboard {} navLinkProps [ R.text "Dashboard" ]
-                                    , linkWithProps Routes.clientWidget {} navLinkProps [ R.text "Client Widget" ]
+                                    [ linkWith Routes.index {} navLinkProps [ R.text text.home ]
+                                    , linkWith Routes.index {} { search: { filter: Just "SSR" }, className: "nav-link", activeProps: navLinkProps.activeProps, preload: PreloadIntent } [ R.text "SSR Notes" ]
+                                    , linkWith Routes.about {} navLinkProps [ R.text text.about ]
+                                    , linkWith Routes.postsPostId { postId: "1" } navLinkProps [ R.text (text.post <> " #1") ]
+                                    , linkWith Routes.layoutAuthenticatedDashboard {} navLinkProps [ R.text "Dashboard" ]
+                                    , linkWith Routes.clientWidget {} navLinkProps [ R.text "Client Widget" ]
                                     -- A plain anchor: another language is a new document.
                                     , R.a
                                         { className: "nav-link"
@@ -80,18 +80,16 @@ rootComponent = reactComponent "RootLayout" \_ -> React.do
     }
 
 route :: CompiledRouteSpec
-route = defineRootRoute
-  { component: rootComponent
-  , head: Just $ pure $ emptyHeadMeta
+route = defineRootRoute defaultRootRoute
+  { component = rootComponent
+  , head = Just \_ -> pure $ emptyHeadMeta
       { title = Just "PureScript + TanStack Start"
       , meta =
           [ Object.singleton "charSet" "utf-8"
           , Object.insert "name" "viewport" (Object.singleton "content" "width=device-width, initial-scale=1")
           ]
       }
-  , headers: Nothing
-  , pendingComponent: Nothing
-  , notFoundComponent: Just $ reactComponent "NotFound" \_ -> React.do
+  , notFoundComponent = Just $ reactComponent "NotFound" \_ -> React.do
       text <- copy <$> useLocale locales
       pure $ R.div
         { className: "card not-found"
@@ -100,9 +98,8 @@ route = defineRootRoute
             , R.p { className: "prose", children: [ R.text "That route or resource does not exist." ] }
             , R.div
                 { className: "actions-row"
-                , children: [ linkWithProps Routes.index {} { className: "btn btn-primary" } [ R.text text.backToHome ] ]
+                , children: [ linkWith Routes.index {} { className: "btn btn-primary" } [ R.text text.backToHome ] ]
                 }
             ]
         }
-  , errorComponent: Nothing
   }

@@ -18,15 +18,15 @@ import React.Basic.Events (handler, handler_)
 import React.Basic.Hooks (ReactComponent, reactComponent, useState')
 import React.Basic.Hooks as React
 import Routes.IndexSearch (Search)
-import TanStack.Router (CompiledRouteSpec, LoadedRouteApi, RouteOutcome(..), defaultLifecycle, defineRouteWithSearch, invalidateRouter, linkWithProps, useLoaderData, useRouter, useSearch)
-import TanStack.Start (callServerFn, formSubmit, serverFnToRouteOutcome, useFormServerFn)
+import TanStack.Router (CompiledRouteSpec, RouteApi, RouteOutcome(..), defaultRoute, defineRoute, invalidateRouter, linkWith, useLoaderData, useRouter, useSearch)
+import TanStack.Start (callServerFn, formSubmit, serverFnToRouteOutcome, useServerFn)
 
-mkIndexPage :: LoadedRouteApi "/" () Search () NotesPayload -> Effect (ReactComponent {})
+mkIndexPage :: RouteApi "/" () Search () NotesPayload -> Effect (ReactComponent {})
 mkIndexPage api = reactComponent "IndexPage" \_ -> React.do
   payload <- useLoaderData api
   search <- useSearch api
   router <- useRouter
-  submitNote <- useFormServerFn addNoteForm
+  submitNote <- useServerFn addNoteForm
   title /\ setTitle <- useState' ""
   status /\ setStatus <- useState' ""
   let
@@ -89,7 +89,7 @@ mkIndexPage api = reactComponent "IndexPage" \_ -> React.do
                       { className: "filter-bar"
                       , children:
                           [ R.p_ [ R.text ("Filter active: " <> q) ]
-                          , linkWithProps Routes.index {} { className: "btn btn-secondary" } [ R.text "Clear filter" ]
+                          , linkWith Routes.index {} { className: "btn btn-secondary" } [ R.text "Clear filter" ]
                           ]
                       }
                 , R.ul
@@ -121,15 +121,13 @@ mkIndexPage api = reactComponent "IndexPage" \_ -> React.do
     }
 
 route :: CompiledRouteSpec
-route = defineRouteWithSearch Routes.index
-  { component: mkIndexPage
-  -- Precision `loaderDeps`: notes are filtered client-side & during render,
-  -- so changing `?filter=` never invalidates or re-runs `getNotes`!
-  , loaderDeps: const unit
-  , loader: \_ -> do
-      res <- callServerFn getNotes
+route = defineRoute Routes.index defaultRoute
+  { component = mkIndexPage
+  -- The page filters the notes itself, so there are no `loaderDeps` and a new `?filter=`
+  -- doesn't load them again.
+  , loader = Just \_ -> do
+      res <- callServerFn getNotes unit
       pure case serverFnToRouteOutcome res of
         Right outcome -> outcome
         Left _ -> NotFound
-  , lifecycle: defaultLifecycle
   }

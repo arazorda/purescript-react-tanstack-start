@@ -24,7 +24,7 @@ import Generated.Routes as Routes
 import Routes.LayoutAuthenticatedContext (SessionUser)
 import Server.SecretStore (Note, Post, appendNote, lookupPost, readNotes, readServerMeta)
 import TanStack.Router (redirectTo, safeFromWire)
-import TanStack.Start (FormData, FormValidator, FunctionMiddleware, GET(..), InputValidator, POST(..), ServerFn, composeMiddleware, continue, createFormServerFn, createFunctionMiddleware, createServerFn, createServerFnWithMiddleware, createValidatedServerFn, getCookie, getServerEnv, readFormField, setCookie, setResponseHeader, singleMiddleware, throwServerRedirect)
+import TanStack.Start (FormData, FormValidator, FunctionMiddleware, GET(..), InputValidator, POST(..), ServerFn, composeMiddleware, continue, createFormServerFn, createFunctionMiddleware, createServerFn, getCookie, getServerEnv, readFormField, setCookie, setResponseHeader, singleMiddleware, throwServerRedirect)
 
 type NotesPayload =
   { notes :: Array Note
@@ -52,7 +52,7 @@ auditMiddleware =
 
 getNotes :: ServerFn GET Unit NotesPayload
 getNotes =
-  createServerFnWithMiddleware GET
+  createServerFn GET
     { middleware: composeMiddleware (singleMiddleware requestTagMiddleware) auditMiddleware
     , handler: \{ context } -> do
         notes <- readNotes
@@ -78,7 +78,7 @@ validateTitle raw = case safeFromWire raw of
 
 addNote :: ServerFn POST { title :: String } Note
 addNote =
-  createValidatedServerFn POST
+  createServerFn POST
     { inputValidator: validateTitle
     , handler: \{ data: input } -> appendNote input.title
     }
@@ -106,7 +106,7 @@ validatePostId = safeFromWire
 
 getPostById :: ServerFn GET { postId :: String } (Maybe Post)
 getPostById =
-  createValidatedServerFn GET
+  createServerFn GET
     { inputValidator: validatePostId
     , handler: \{ data: input } -> lookupPost input.postId
     }
@@ -115,7 +115,7 @@ getPostById =
 getCurrentSession :: ServerFn GET Unit (Maybe SessionUser)
 getCurrentSession =
   createServerFn GET
-    { handler: do
+    { handler: \_ -> do
         mUser <- getCookie "ps_demo_user"
         pure case mUser of
           Just name | trim name /= "" -> Just { name: trim name, role: Just "member" }
@@ -125,7 +125,7 @@ getCurrentSession =
 -- | Set a session cookie using secure defaults (`HttpOnly`, `Secure`, `SameSite=Lax`, `Path=/`).
 setDemoSessionCookie :: ServerFn POST { user :: String } { ok :: Boolean }
 setDemoSessionCookie =
-  createValidatedServerFn POST
+  createServerFn POST
     { inputValidator: safeFromWire
     , handler: \{ data: input } -> do
         setCookie "ps_demo_user" (trim input.user)
@@ -135,7 +135,7 @@ setDemoSessionCookie =
 -- | Demonstrate type-safe TanStack Router redirect thrown directly from inside a `ServerFn`.
 redirectToAboutFn :: ServerFn GET Unit String
 redirectToAboutFn =
-  createServerFnWithMiddleware GET
+  createServerFn GET
     { middleware: singleMiddleware requestTagMiddleware
     , handler: \_ -> throwServerRedirect (redirectTo Routes.about {})
     }
@@ -144,5 +144,5 @@ redirectToAboutFn =
 readServerEnvDemo :: ServerFn GET Unit Boolean
 readServerEnvDemo =
   createServerFn GET
-    { handler: isJust <$> getServerEnv "PS_DEMO_SERVER_SECRET"
+    { handler: \_ -> isJust <$> getServerEnv "PS_DEMO_SERVER_SECRET"
     }

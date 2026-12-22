@@ -14,7 +14,7 @@ it.each(["Server.Db", "App.Server", "TanStack.Start.Server"])("fails the build, 
     fs.writeFileSync(path.join(root, file), text);
   };
   write("src/Routes/Root.purs", "route = defineRootRoute {}");
-  write("src/Routes/Index.purs", "route = defineStaticRoute Routes.index {}");
+  write("src/Routes/Index.purs", "route = defineRoute Routes.index {}");
   write("output/Routes.Root/index.js", "export const route = { component: () => () => null };");
   write("output/Routes.Index/index.js", 'import * as Auth from "../Fns.Auth/index.js";\nexport const route = { component: () => () => Auth.user };');
   write("output/Fns.Auth/index.js", `import * as Server from "../${serverModule}/index.js";\nexport const user = Server.getCookie("user");`);

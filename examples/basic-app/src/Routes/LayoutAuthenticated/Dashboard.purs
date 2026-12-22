@@ -12,13 +12,13 @@ import Generated.Routes as Routes
 import React.Basic.DOM as R
 import React.Basic.Hooks (reactComponent)
 import React.Basic.Hooks as React
-import TanStack.Router (CompiledRouteSpec, RouteOutcome(..), clientOnly, defaultStaticLifecycle, defineStaticRoute, useRouteContext)
+import TanStack.Router (CompiledRouteSpec, RouteOutcome(..), clientOnly, defaultRoute, defineRoute, useRouteContext)
 import TanStack.Start (getPublicEnv)
 import Type.Proxy (Proxy(..))
 
 route :: CompiledRouteSpec
-route = defineStaticRoute Routes.layoutAuthenticatedDashboard
-  { component: \api -> reactComponent "DashboardPage" \_ -> React.do
+route = defineRoute Routes.layoutAuthenticatedDashboard defaultRoute
+  { component = \api -> reactComponent "DashboardPage" \_ -> React.do
       ctx <- useRouteContext api
       pure $ R.div
         { className: "card page-stack"
@@ -41,10 +41,8 @@ route = defineStaticRoute Routes.layoutAuthenticatedDashboard
                 }
             ]
         }
-  , lifecycle: defaultStaticLifecycle
-      { beforeLoad = Just \{ context } -> pure case context.user.role of
-          Just "member" -> Ok unit
-          _ -> NotFound
-      , headers = Just \_ -> Object.singleton "Cache-Control" "private, no-store"
-      }
+  , beforeLoad = Just \{ context } -> pure case context.user.role of
+      Just "member" -> Ok unit
+      _ -> NotFound
+  , headers = Just \_ -> Object.singleton "Cache-Control" "private, no-store"
   }

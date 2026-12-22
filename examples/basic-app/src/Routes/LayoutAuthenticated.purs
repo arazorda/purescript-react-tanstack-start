@@ -12,17 +12,17 @@ import Generated.Routes as Routes
 import React.Basic.DOM as R
 import React.Basic.Hooks (reactComponent)
 import React.Basic.Hooks as React
-import TanStack.Router (CompiledRouteSpec, RouteOutcome(..), defineLayoutRoute, outlet, redirectTo, useRouteContext)
+import TanStack.Router (CompiledRouteSpec, RouteOutcome(..), defaultLayoutRoute, defineLayoutRoute, outlet, redirectTo, useRouteContext)
 import TanStack.Start (callServerFn)
 
 route :: CompiledRouteSpec
-route = defineLayoutRoute Routes.layoutAuthenticated
-  { beforeLoad: \_ -> do
-      res <- callServerFn getCurrentSession
+route = defineLayoutRoute Routes.layoutAuthenticated defaultLayoutRoute
+  { beforeLoad = \_ -> do
+      res <- callServerFn getCurrentSession unit
       pure case res of
         Right (Just user) -> Ok { user }
         _ -> Redirect (redirectTo Routes.about {})
-  , component: \api -> reactComponent "AuthenticatedLayout" \_ -> React.do
+  , component = \api -> reactComponent "AuthenticatedLayout" \_ -> React.do
       ctx <- useRouteContext api
       pure $ R.section
         { className: "page-stack"
@@ -37,9 +37,4 @@ route = defineLayoutRoute Routes.layoutAuthenticated
             , outlet
             ]
         }
-  , head: Nothing
-  , headers: Nothing
-  , pendingComponent: Nothing
-  , notFoundComponent: Nothing
-  , errorComponent: Nothing
   }

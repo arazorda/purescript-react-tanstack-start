@@ -1,22 +1,11 @@
--- | Type-safe, library-agnostic TanStack Start Server Functions and environment helpers.
+-- | Server functions, and functions that only run on the server or only in the browser.
 -- |
--- | Compile-time & build-time safety invariants:
--- | 1. Any non-`Unit` input REQUIRES an `InputValidator input` (or `FormValidator input`) at compile time.
--- | 2. `createFormServerFn*` is statically locked to `POST` (`FormData` on `GET` is a compile error).
--- | 3. Both `input` and `output` require `Wire` (minification-safe lossless ADTs + O(1) identity fast path).
--- | 4. Redirects & `notFound()` thrown/resolved by server functions or middleware are NEVER
--- |    swallowed into `ServerError` or passed as `undefined` to `fromWire`: callers receive
--- |    explicit `RedirectError` / `NotFoundError` (and `useServerFn*` navigates safely).
--- | 5. `vite-plugin-purescript-start` rewrites all `create*` calls into native
--- |    `@tanstack/react-start` AST chains and fails loudly on any non-rewriteable reference.
--- purs-backend-es must not inline these: the Vite plugin rewrites calls to them, and an
--- inlined call would leave server code in the client bundle.
+-- | The Vite plugin turns each `create*` call into the TanStack Start function of the same
+-- | name, and stops the build at a call that it can't rewrite.
+-- purs-backend-es must not inline these: an inlined call would leave server code in the
+-- client bundle.
 -- @inline export createServerFn never
--- @inline export createValidatedServerFn never
--- @inline export createServerFnWithMiddleware never
--- @inline export createValidatedServerFnWithMiddleware never
 -- @inline export createFormServerFn never
--- @inline export createFormServerFnWithMiddleware never
 -- @inline export createServerOnlyFn never
 -- @inline export createClientOnlyFn never
 -- @inline export createIsomorphicFn never
@@ -24,28 +13,20 @@ module TanStack.Start.ServerFn
   ( GET(..)
   , POST(..)
   , class IsHttpMethod
-  , methodString
   , InputValidator
   , FormValidator
   , ServerFnError(..)
   , serverFnToRouteOutcome
   , ServerFn
+  , class ServerFnOptions
   , createServerFn
-  , createValidatedServerFn
-  , createServerFnWithMiddleware
-  , createValidatedServerFnWithMiddleware
   , createFormServerFn
-  , createFormServerFnWithMiddleware
+  , class ServerFnInput
+  , encodeInput
   , callServerFn
-  , callServerFnWith
-  , callFormServerFn
-  , callServerFnAbortable
-  , callServerFnWithAbortable
-  , callFormServerFnAbortable
+  , callServerFnWithSignal
   , UseServerFn
-  , useServerFn0
   , useServerFn
-  , useFormServerFn
   , createServerOnlyFn
   , createClientOnlyFn
   , createIsomorphicFn
@@ -60,41 +41,40 @@ import Prelude
 import Control.Monad.Error.Class (try)
 import Control.Promise (Promise, fromAff, toAffE)
 import Data.Either (Either(..))
-import Data.Function.Uncurried (Fn2, Fn3, Fn4, Fn5, runFn2, runFn3, runFn4, runFn5)
+import Data.Function.Uncurried (Fn5, runFn5)
+import Data.Nullable (Nullable, notNull, null)
 import Effect (Effect)
 import Effect.Aff (Aff)
 import Effect.Exception (Error)
-import Effect.Uncurried (EffectFn1, EffectFn2, EffectFn3, runEffectFn1, runEffectFn2, runEffectFn3)
-import Foreign (Foreign)
+import Effect.Uncurried (EffectFn1, EffectFn3, runEffectFn1, runEffectFn3)
+import Foreign (Foreign, unsafeToForeign)
+import Prim.RowList (class RowToList, Cons, Nil, RowList)
+import Prim.TypeError (class Fail, Text)
 import React.Basic.Hooks (Hook, unsafeHook)
-import TanStack.Router.ClientM (ClientM, mkClientM)
+import TanStack.Router.ClientM (ClientM)
 import TanStack.Router.Route (AbortSignal, RouteOutcome(..), rawRedirect)
 import TanStack.Router.Serializable (class Wire, WireValue, fromWire, toWire)
-import TanStack.Start.Middleware (MiddlewareChain, toRawMiddlewareArray)
-import TanStack.Start.ServerM (ServerM, hideErrors, unsafeMkServerM, unsafeRunServerM)
+import TanStack.Start.Middleware (MiddlewareChain, notRewritten)
+import TanStack.Start.ServerM (ServerM, hideErrors, unsafeRunServerM)
 import Web.XHR.FormData (FormData)
 
 data GET = GET
 data POST = POST
 
-class IsHttpMethod m where
-  methodString :: m -> String
+class IsHttpMethod :: Type -> Constraint
+class IsHttpMethod method
 
-instance IsHttpMethod GET where
-  methodString _ = "GET"
+instance IsHttpMethod GET
+instance IsHttpMethod POST
 
-instance IsHttpMethod POST where
-  methodString _ = "POST"
-
--- | Library-agnostic JSON/Wire input decoder/validator for the network boundary.
+-- | Checks the input of a server function, for example `safeFromWire`. The input can be
+-- | anything, because anyone can send a request.
 type InputValidator input = Foreign -> Either String input
 
--- | Library-agnostic `FormData` validator for POST-only form server functions.
+-- | Checks the fields of a form.
 type FormValidator input = FormData -> Either String input
 
--- | Explicit outcome error ADT returned by `callServerFn*` / `useServerFn*`.
--- | Preserves TanStack Router `redirect` and `notFound` signals losslessly so they
--- | are never misclassified as `ServerError` or passed as `undefined` to `fromWire`.
+-- | Why a call to a server function gave no output.
 data ServerFnError
   = ValidationError String
   | ServerError String
@@ -122,227 +102,123 @@ serverFnToRouteOutcome = case _ of
 -- | validated input type, and wire-encoded output type.
 foreign import data ServerFn :: Type -> Type -> Type -> Type
 
--- | Create a zero-input server function. Output is automatically encoded via `Wire`.
+-- | The optional fields of `createServerFn`. Without `inputValidator` the input is `Unit`, and
+-- | without `middleware` the context is empty.
+class ServerFnOptions :: RowList Type -> Type -> Row Type -> Constraint
+class ServerFnOptions options input ctx | options -> input ctx
+
+instance ServerFnOptions Nil Unit ()
+else instance ServerFnOptions (Cons "inputValidator" (Foreign -> Either String input) Nil) input ()
+else instance ServerFnOptions (Cons "middleware" (MiddlewareChain ctx) Nil) Unit ctx
+else instance ServerFnOptions (Cons "inputValidator" (Foreign -> Either String input) (Cons "middleware" (MiddlewareChain ctx) Nil)) input ctx
+else instance
+  Fail (Text "The optional fields of a server function are `inputValidator :: InputValidator input` and `middleware :: MiddlewareChain ctx`.") =>
+  ServerFnOptions options input ctx
+
+-- | Create a server function. Assign it directly to a top-level value.
+-- |
+-- | ```purescript
+-- | getPost :: ServerFn GET { id :: Int } (Maybe Post)
+-- | getPost = createServerFn GET
+-- |   { inputValidator: safeFromWire
+-- |   , handler: \{ data: input } -> findPost input.id
+-- |   }
+-- | ```
+-- |
+-- | `inputValidator` and `middleware` are optional. Browsers can repeat or preload a `GET`, so
+-- | use `POST` for a function that changes something.
 createServerFn
-  :: forall method output
+  :: forall method options list input ctx output
    . IsHttpMethod method
+  => RowToList options list
+  => ServerFnOptions list input ctx
   => Wire output
   => method
-  -> { handler :: ServerM output }
-  -> ServerFn method Unit output
-createServerFn method spec =
-  runFn2 runtimeCreateServerFn_ (methodString method) (\_ -> runServerMToWirePromise spec.handler)
-
--- | Create a server function accepting validated input.
-createValidatedServerFn
-  :: forall method input output
-   . IsHttpMethod method
-  => Wire input
-  => Wire output
-  => method
-  -> { inputValidator :: InputValidator input
-     , handler :: { data :: input } -> ServerM output
-     }
+  -> { handler :: { data :: input, context :: Record ctx } -> ServerM output | options }
   -> ServerFn method input output
-createValidatedServerFn method spec =
-  runFn3 runtimeCreateValidatedServerFn_
-    (methodString method)
-    (runValidatorOrThrow spec.inputValidator)
-    (\ctx -> runServerMToWirePromise (spec.handler ctx))
+createServerFn _ _ = notRewritten "createServerFn"
 
--- | Create a zero-input server function with typed middleware context.
-createServerFnWithMiddleware
-  :: forall method ctx output
-   . IsHttpMethod method
-  => Wire output
-  => method
-  -> { middleware :: MiddlewareChain ctx
-     , handler :: { context :: Record ctx } -> ServerM output
-     }
-  -> ServerFn method Unit output
-createServerFnWithMiddleware method spec =
-  runFn3 runtimeCreateServerFnWithMiddleware_
-    (methodString method)
-    (toRawMiddlewareArray spec.middleware)
-    (\ctx -> runServerMToWirePromise (spec.handler ctx))
-
--- | Create a validated server function with typed middleware context.
-createValidatedServerFnWithMiddleware
-  :: forall method ctx input output
-   . IsHttpMethod method
-  => Wire input
-  => Wire output
-  => method
-  -> { middleware :: MiddlewareChain ctx
-     , inputValidator :: InputValidator input
-     , handler :: { data :: input, context :: Record ctx } -> ServerM output
-     }
-  -> ServerFn method input output
-createValidatedServerFnWithMiddleware method spec =
-  runFn4 runtimeCreateValidatedServerFnWithMiddleware_
-    (methodString method)
-    (toRawMiddlewareArray spec.middleware)
-    (runValidatorOrThrow spec.inputValidator)
-    (\ctx -> runServerMToWirePromise (spec.handler ctx))
-
--- | Create a `FormData` server function statically locked to `POST`.
--- | TanStack Start rejects `FormData` on `GET` at runtime; this type makes it a compile error.
+-- | Create a server function that receives a form. It is always a `POST`. `middleware` is
+-- | optional.
 createFormServerFn
-  :: forall input output
-   . Wire output
+  :: forall options list input ctx output
+   . RowToList options list
+  => ServerFnOptions list Unit ctx
+  => Wire output
   => { formValidator :: FormValidator input
-     , handler :: { data :: input } -> ServerM output
-     }
-  -> ServerFn POST FormData output
-createFormServerFn spec =
-  runFn3 runtimeCreateValidatedServerFn_
-    "POST"
-    (runFormValidatorOrThrow spec.formValidator)
-    (\ctx -> runServerMToWirePromise (spec.handler ctx))
-
--- | Create a `FormData` server function with typed middleware context, statically locked to `POST`.
-createFormServerFnWithMiddleware
-  :: forall ctx input output
-   . Wire output
-  => { middleware :: MiddlewareChain ctx
-     , formValidator :: FormValidator input
      , handler :: { data :: input, context :: Record ctx } -> ServerM output
+     | options
      }
   -> ServerFn POST FormData output
-createFormServerFnWithMiddleware spec =
-  runFn4 runtimeCreateValidatedServerFnWithMiddleware_
-    "POST"
-    (toRawMiddlewareArray spec.middleware)
-    (runFormValidatorOrThrow spec.formValidator)
-    (\ctx -> runServerMToWirePromise (spec.handler ctx))
+createFormServerFn _ = notRewritten "createFormServerFn"
 
-handleInvocation :: forall output. Wire output => Aff WireValue -> Aff (Either ServerFnError output)
-handleInvocation action = do
-  res <- try action
-  pure case res of
-    Right wireOut -> Right (fromWire wireOut)
-    Left err -> Left (runFn5 classifyError_ ValidationError ServerError RedirectError NotFoundError err)
+-- | What a server function can receive: a form, or a value with a `Wire` instance.
+class ServerFnInput input where
+  encodeInput :: input -> Foreign
 
--- | Invoke a zero-input server function safely, decoding `WireValue` into `output`.
+instance ServerFnInput FormData where
+  encodeInput = unsafeToForeign
+else instance Wire input => ServerFnInput input where
+  encodeInput = unsafeToForeign <<< toWire
+
+-- | Call a server function. Pass `unit` if it takes no input.
 callServerFn
-  :: forall method output
-   . Wire output
-  => ServerFn method Unit output
-  -> Aff (Either ServerFnError output)
-callServerFn fn = handleInvocation (toAffE (runEffectFn1 invokeServerFn_ fn))
-
--- | Invoke a validated server function with typed input, decoding `WireValue` into `output`.
-callServerFnWith
   :: forall method input output
-   . Wire input
+   . ServerFnInput input
   => Wire output
   => ServerFn method input output
   -> input
   -> Aff (Either ServerFnError output)
-callServerFnWith fn input =
-  handleInvocation (toAffE (runEffectFn2 invokeServerFnWith_ fn (toWire input)))
+callServerFn = callServerFn_ null
 
--- | Invoke a POST-only `FormData` server function safely (passes `FormData` directly, no Wire mangling).
-callFormServerFn
-  :: forall output
-   . Wire output
-  => ServerFn POST FormData output
-  -> FormData
-  -> Aff (Either ServerFnError output)
-callFormServerFn fn fd =
-  handleInvocation (toAffE (runEffectFn2 invokeFormServerFn_ fn fd))
-
--- | Invoke a zero-input server function with an `AbortSignal` for request cancellation.
-callServerFnAbortable
-  :: forall method output
-   . Wire output
-  => AbortSignal
-  -> ServerFn method Unit output
-  -> Aff (Either ServerFnError output)
-callServerFnAbortable signal fn =
-  handleInvocation (toAffE (runEffectFn2 invokeServerFnAbortable_ fn signal))
-
--- | Invoke a validated server function with typed input and an `AbortSignal`.
-callServerFnWithAbortable
+-- | Call a server function, and cancel the request when the signal aborts. Loaders and
+-- | `beforeLoad` get a `signal` that aborts when the user goes somewhere else.
+callServerFnWithSignal
   :: forall method input output
-   . Wire input
+   . ServerFnInput input
   => Wire output
   => AbortSignal
   -> ServerFn method input output
   -> input
   -> Aff (Either ServerFnError output)
-callServerFnWithAbortable signal fn input =
-  handleInvocation (toAffE (runEffectFn3 invokeServerFnWithAbortable_ fn (toWire input) signal))
+callServerFnWithSignal signal = callServerFn_ (notNull signal)
 
--- | Invoke a POST-only `FormData` server function with an `AbortSignal`.
-callFormServerFnAbortable
-  :: forall output
-   . Wire output
-  => AbortSignal
-  -> ServerFn POST FormData output
-  -> FormData
+callServerFn_
+  :: forall method input output
+   . ServerFnInput input
+  => Wire output
+  => Nullable AbortSignal
+  -> ServerFn method input output
+  -> input
   -> Aff (Either ServerFnError output)
-callFormServerFnAbortable signal fn fd =
-  handleInvocation (toAffE (runEffectFn3 invokeFormServerFnAbortable_ fn fd signal))
+callServerFn_ signal fn input = do
+  result <- try (toAffE (runEffectFn3 invokeServerFn_ fn (encodeInput input) signal))
+  pure case result of
+    Right output -> Right (fromWire output)
+    Left err -> Left (runFn5 classifyError_ ValidationError ServerError RedirectError NotFoundError err)
 
 foreign import data UseServerFn :: Type -> Type
 
--- | React hook binding a zero-input `ServerFn` to TanStack Router's redirect handling
--- | without ever passing `undefined` into `fromWire` on redirects.
-useServerFn0
-  :: forall method output
-   . Wire output
-  => ServerFn method Unit output
-  -> Hook UseServerFn (Aff (Either ServerFnError output))
-useServerFn0 fn = unsafeHook do
-  bound <- runEffectFn1 useServerFnSafe_ fn
-  pure (callServerFn bound)
-
--- | React hook binding a validated-input `ServerFn` to TanStack Router's redirect handling.
+-- | `callServerFn` for components. It also follows a redirect from the server function.
 useServerFn
   :: forall method input output
-   . Wire input
+   . ServerFnInput input
   => Wire output
   => ServerFn method input output
   -> Hook UseServerFn (input -> Aff (Either ServerFnError output))
-useServerFn fn = unsafeHook do
-  bound <- runEffectFn1 useServerFnSafe_ fn
-  pure (callServerFnWith bound)
+useServerFn fn = unsafeHook (callServerFn <$> runEffectFn1 useServerFnSafe_ fn)
 
--- | React hook binding a POST-only `FormData` `ServerFn` to TanStack Router's redirect handling.
-useFormServerFn
-  :: forall output
-   . Wire output
-  => ServerFn POST FormData output
-  -> Hook UseServerFn (FormData -> Aff (Either ServerFnError output))
-useFormServerFn fn = unsafeHook do
-  bound <- runEffectFn1 useServerFnSafe_ fn
-  pure (callFormServerFn bound)
-
--- | Mark a function as strictly server-only (stripped from client bundles by Vite plugin).
+-- | A function that only runs on the server. Its body is not in the client bundle.
 createServerOnlyFn :: forall a b. (a -> ServerM b) -> (a -> ServerM b)
-createServerOnlyFn fn =
-  let
-    wrapped = runtimeCreateServerOnlyFn_ (\a -> runServerMToPromise (fn a))
-  in
-    \a -> unsafeMkServerM (toAffE (runEffectFn1 wrapped a))
+createServerOnlyFn _ = notRewritten "createServerOnlyFn"
 
--- | Mark a function as strictly client-only (stripped from server bundles by Vite plugin).
--- | Returns `ClientM` so it cannot be accidentally executed inside `ServerM`.
+-- | A function that only runs in the browser. Its body is not in the server bundle.
 createClientOnlyFn :: forall a b. (a -> ClientM b) -> (a -> ClientM b)
-createClientOnlyFn fn =
-  let
-    wrapped = runtimeCreateClientOnlyFn_ fn
-  in
-    \a -> mkClientM (runEffectFn1 wrapped a)
+createClientOnlyFn _ = notRewritten "createClientOnlyFn"
 
 -- | A function with one body for the server and one for the browser.
 createIsomorphicFn :: forall a b. { server :: a -> ServerM b, client :: a -> ClientM b } -> (a -> Aff b)
-createIsomorphicFn spec =
-  let
-    wrapped = runFn2 runtimeCreateIsomorphicFn_ (\a -> runServerMToPromise (spec.server a)) spec.client
-  in
-    \a -> toAffE (runEffectFn1 wrapped a)
+createIsomorphicFn _ = notRewritten "createIsomorphicFn"
 
 -- | Internal bridge helper used by transformed `inputValidator` calls.
 runValidatorOrThrow :: forall input. InputValidator input -> Foreign -> input
@@ -367,38 +243,8 @@ runServerMToWirePromise m = hideErrors <$> fromAff (map toWire (unsafeRunServerM
 runServerMToPromise :: forall a. ServerM a -> Effect (Promise a)
 runServerMToPromise = fromAff <<< unsafeRunServerM
 
-foreign import invokeServerFn_ :: forall m o. EffectFn1 (ServerFn m Unit o) (Promise WireValue)
-foreign import invokeServerFnWith_ :: forall m i o. EffectFn2 (ServerFn m i o) WireValue (Promise WireValue)
-foreign import invokeFormServerFn_ :: forall o. EffectFn2 (ServerFn POST FormData o) FormData (Promise WireValue)
-foreign import invokeServerFnAbortable_ :: forall m o. EffectFn2 (ServerFn m Unit o) AbortSignal (Promise WireValue)
-foreign import invokeServerFnWithAbortable_ :: forall m i o. EffectFn3 (ServerFn m i o) WireValue AbortSignal (Promise WireValue)
-foreign import invokeFormServerFnAbortable_ :: forall o. EffectFn3 (ServerFn POST FormData o) FormData AbortSignal (Promise WireValue)
+foreign import invokeServerFn_ :: forall m i o. EffectFn3 (ServerFn m i o) Foreign (Nullable AbortSignal) (Promise WireValue)
 foreign import useServerFnSafe_ :: forall m i o. EffectFn1 (ServerFn m i o) (ServerFn m i o)
-
-foreign import runtimeCreateServerFn_
-  :: forall m o
-   . Fn2 String (Foreign -> Effect (Promise WireValue)) (ServerFn m Unit o)
-
-foreign import runtimeCreateValidatedServerFn_
-  :: forall m rawIn i o
-   . Fn3 String (Foreign -> i) ({ data :: i } -> Effect (Promise WireValue)) (ServerFn m rawIn o)
-
-foreign import runtimeCreateServerFnWithMiddleware_
-  :: forall m ctx mw o
-   . Fn3 String (Array mw) ({ context :: Record ctx } -> Effect (Promise WireValue)) (ServerFn m Unit o)
-
-foreign import runtimeCreateValidatedServerFnWithMiddleware_
-  :: forall m ctx mw rawIn i o
-   . Fn4 String (Array mw) (Foreign -> i) ({ data :: i, context :: Record ctx } -> Effect (Promise WireValue)) (ServerFn m rawIn o)
-
-foreign import runtimeCreateServerOnlyFn_
-  :: forall a b. (a -> Effect (Promise b)) -> EffectFn1 a (Promise b)
-
-foreign import runtimeCreateClientOnlyFn_
-  :: forall a b. (a -> ClientM b) -> EffectFn1 a b
-
-foreign import runtimeCreateIsomorphicFn_
-  :: forall a b. Fn2 (a -> Effect (Promise b)) (a -> ClientM b) (EffectFn1 a (Promise b))
 
 foreign import checkFormData_
   :: (String -> Either String FormData)

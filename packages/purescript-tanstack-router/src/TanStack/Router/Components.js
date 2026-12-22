@@ -34,9 +34,8 @@ export function await_({ promise, fallback, decode, children }) {
   });
 }
 
-export function normalizeLinkAttrs_(toRaw) {
-  return (attrs) => {
-    if (!attrs || attrs.preload === undefined) return attrs;
-    return Object.assign({}, attrs, { preload: toRaw(attrs.preload) });
-  };
+export function linkProps_(encoders, props) {
+  const encoded = { ...props };
+  for (const name in encoders) if (name in props) encoded[name] = encoders[name](props[name]);
+  return encoded;
 }

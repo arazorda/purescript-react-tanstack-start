@@ -22,6 +22,7 @@ let DataTuple;
 let Serializable;
 let ServerFnMod;
 let ControlPromise;
+let noInput;
 
 beforeAll(async () => {
   const serverMod = await import(path.join(appRoot, "dist/server/server.js"));
@@ -43,6 +44,7 @@ beforeAll(async () => {
   DataTuple = await import(path.join(repoRoot, "output/Data.Tuple/index.js"));
   Serializable = await import(path.join(repoRoot, "output/TanStack.Router.Serializable/index.js"));
   ServerFnMod = await import(path.join(repoRoot, "output/TanStack.Start.ServerFn/index.js"));
+  noInput = ServerFnMod.serverFnInput(Serializable.wireUnit);
   ControlPromise = await import(path.join(repoRoot, "output/Control.Promise/index.js"));
 });
 
@@ -167,14 +169,17 @@ describe("router and middleware boundaries", () => {
       return () => null;
     });
     const handle = Route.restrictSSR()(Route.isSSRModeSSRClientOnly)(Route.SSRClientOnly.value)(clientWidget);
-    const route = Route.defineClientOnlyRoute(Serializable.wireRecord()(Serializable.wireRowListNil))(handle)({
+    const none = Serializable.wireRecord()(Serializable.wireRowListNil);
+    const unit = Serializable.wireUnit;
+    const define = () => Route.defineClientOnlyRoute(none)(unit)(unit)(handle)({
+      ...Route.defaultRoute,
       component: () => factory,
-      lifecycle: Route.defaultStaticLifecycle,
     });
-    expect(route.component()()).toBeNull();
+    expect(define().component()()).toBeNull();
     expect(factory).not.toHaveBeenCalled();
     vi.stubGlobal("window", { localStorage: { getItem: vi.fn() } });
     try {
+      const route = define();
       expect(route.component()).toBe(route.component());
       expect(factory).toHaveBeenCalledTimes(1);
     } finally {
@@ -207,7 +212,7 @@ describe("router and middleware boundaries", () => {
     ]) {
       const fn = pass(pass(async () => { throw signal; }));
       await expect(fn()).rejects.toBe(signal);
-      const result = await ControlPromise.fromAff(ServerFnMod.callServerFn(Serializable.wireString)(fn))();
+      const result = await ControlPromise.fromAff(ServerFnMod.callServerFn(noInput)(Serializable.wireString)(fn)())();
       expect(result).toBeInstanceOf(DataEither.Left);
       expect(result.value0).toBeInstanceOf(type);
     }
@@ -239,7 +244,7 @@ describe("router and middleware boundaries", () => {
     const fn = ServerFnMod.runServerMToPromise(action);
     for (const wire of [Serializable.wireString, Serializable.wireMaybe(Serializable.wireString),
       Serializable.wireArray(Serializable.wireMaybe(Serializable.wireString))]) {
-      const result = await ControlPromise.fromAff(ServerFnMod.callServerFn(wire)(fn))();
+      const result = await ControlPromise.fromAff(ServerFnMod.callServerFn(noInput)(wire)(fn)())();
       expect(result).toBeInstanceOf(DataEither.Left);
       expect(result.value0).toBeInstanceOf(ServerFnMod.ServerError);
       expect(result.value0.value0).toContain("401");
@@ -487,7 +492,7 @@ describe("purescript-react-tanstack-start E2E (production build)", () => {
       throw redirect({ to: "/about" });
     };
     const outcome = await ControlPromise.fromAff(
-      ServerFnMod.callServerFn(Serializable.wireString)(fakeRedirectFn)
+      ServerFnMod.callServerFn(noInput)(Serializable.wireString)(fakeRedirectFn)()
     )();
     expect(outcome instanceof DataEither.Left).toBe(true);
     expect(outcome.value0 instanceof ServerFnMod.RedirectError).toBe(true);
@@ -523,7 +528,7 @@ describe("purescript-react-tanstack-start E2E (production build)", () => {
 
     // Validation error via safeFromWire + domain check
     const badEither = await ControlPromise.fromAff(
-      ServerFnMod.callServerFnWith(titleInWire)(noteWire)(clientAddNote)({ title: "   " })
+      ServerFnMod.callServerFn(ServerFnMod.serverFnInput(titleInWire))(noteWire)(clientAddNote)({ title: "   " })
     )();
     expect(badEither instanceof DataEither.Left).toBe(true);
     expect(badEither.value0 instanceof ServerFnMod.ValidationError).toBe(true);
@@ -531,7 +536,7 @@ describe("purescript-react-tanstack-start E2E (production build)", () => {
 
     // Valid JSON POST RPC
     const okEither = await ControlPromise.fromAff(
-      ServerFnMod.callServerFnWith(titleInWire)(noteWire)(clientAddNote)({
+      ServerFnMod.callServerFn(ServerFnMod.serverFnInput(titleInWire))(noteWire)(clientAddNote)({
         title: "Created over HTTP POST RPC",
       })
     )();
@@ -547,7 +552,7 @@ describe("purescript-react-tanstack-start E2E (production build)", () => {
     const badFd = new FormData();
     badFd.append("title", "  ");
     const badFormRes = await ControlPromise.fromAff(
-      ServerFnMod.callFormServerFn(noteWire)(clientFormNote)(badFd)
+      ServerFnMod.callServerFn(ServerFnMod.serverFnInputFormData)(noteWire)(clientFormNote)(badFd)
     )();
     expect(badFormRes instanceof DataEither.Left).toBe(true);
     expect(badFormRes.value0 instanceof ServerFnMod.ValidationError).toBe(true);
@@ -555,7 +560,7 @@ describe("purescript-react-tanstack-start E2E (production build)", () => {
     const goodFd = new FormData();
     goodFd.append("title", "Created via FormData POST");
     const goodFormRes = await ControlPromise.fromAff(
-      ServerFnMod.callFormServerFn(noteWire)(clientFormNote)(goodFd)
+      ServerFnMod.callServerFn(ServerFnMod.serverFnInputFormData)(noteWire)(clientFormNote)(goodFd)
     )();
     expect(goodFormRes instanceof DataEither.Right).toBe(true);
     expect(goodFormRes.value0.title).toBe("Created via FormData POST");
@@ -587,14 +592,14 @@ describe("purescript-react-tanstack-start E2E (production build)", () => {
     );
 
     const foundEither = await ControlPromise.fromAff(
-      ServerFnMod.callServerFnWith(postIdInWire)(maybePostWire)(clientGetPost)({ postId: "1" })
+      ServerFnMod.callServerFn(ServerFnMod.serverFnInput(postIdInWire))(maybePostWire)(clientGetPost)({ postId: "1" })
     )();
     expect(foundEither instanceof DataEither.Right).toBe(true);
     expect(foundEither.value0 instanceof DataMaybe.Just).toBe(true);
     expect(foundEither.value0.value0.title).toBe("Type-Safe Full-Stack PureScript");
 
     const missingEither = await ControlPromise.fromAff(
-      ServerFnMod.callServerFnWith(postIdInWire)(maybePostWire)(clientGetPost)({ postId: "999" })
+      ServerFnMod.callServerFn(ServerFnMod.serverFnInput(postIdInWire))(maybePostWire)(clientGetPost)({ postId: "999" })
     )();
     expect(missingEither instanceof DataEither.Right).toBe(true);
     expect(missingEither.value0 instanceof DataMaybe.Nothing).toBe(true);
@@ -720,12 +725,11 @@ describe("hooks", () => {
   // A new value on every render would run an effect that depends on it every time.
   it("return the same search value until the search changes", async () => {
     const Hooks = await import("../../../output/TanStack.Router.Hooks/index.js");
-    const Route = await import("../../../output/TanStack.Router.Route/index.js");
     const { index } = await import("../../../output/Generated.Routes/index.js");
     const seen = [];
     const component = () => {
       const [renders, setRenders] = useState(1);
-      seen.push(Hooks.useSearch(Route.hasRouteApiStaticRouteApi)(Route.staticRouteApi(index))());
+      seen.push(Hooks.useOptionalSearchFrom(index)());
       if (renders < 2) setRenders(2);
       return null;
     };

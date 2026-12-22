@@ -34,21 +34,21 @@ try {
   const routes = path.join(src, "Routes");
   fs.mkdirSync(path.join(routes, "LayoutPrivate"), { recursive: true });
   fs.writeFileSync(path.join(routes, "LayoutPrivate.purs"),
-    "route = defineLayoutRoute (restrictLayoutSSR SSRClientOnly Routes.layoutPrivate) {}");
+    "route = defineLayoutRoute (restrictLayoutSSR SSRClientOnly Routes.layoutPrivate) defaultLayoutRoute {}");
   fs.writeFileSync(path.join(routes, "LayoutPrivate/Home.purs"),
-    "route = defineStaticRoute Routes.layoutPrivateHome {}");
+    "route = defineRoute Routes.layoutPrivateHome defaultRoute {}");
   syncPureScriptRoutes({ pursSrcDir: src, pursOutputDir: out, shimRoutesDir: path.join(tmp, "routes") });
 
   compile("Hoisted", `
 import TanStack.Start (GET(..), ServerFn, createServerFn)
 a :: ServerFn GET Unit String
-a = createServerFn GET { handler: pure "a" }
+a = createServerFn GET { handler: \\_ -> pure "a" }
 b :: ServerFn GET Unit String
-b = createServerFn GET { handler: pure "b" }
+b = createServerFn GET { handler: \\_ -> pure "b" }
 c :: ServerFn GET Unit Int
-c = createServerFn GET { handler: pure 1 }
+c = createServerFn GET { handler: \\_ -> pure 1 }
 d :: ServerFn GET Unit Int
-d = createServerFn GET { handler: pure 2 }`);
+d = createServerFn GET { handler: \\_ -> pure 2 }`);
   const compiled = path.join(out, "Hoisted/index.js");
   const transformed = transformPureScriptStart(fs.readFileSync(compiled, "utf8"), compiled);
   assert.equal(transformed.code.match(/createServerFn\(\{ method: "GET" \}\)/g)?.length, 4);
@@ -68,19 +68,19 @@ tagged = createFunctionMiddleware { server: \\{ next } -> continue (next { tag: 
 logged :: RequestMiddleware () (seen :: Boolean)
 logged = createRequestMiddleware { server: \\{ next } -> continue (next { seen: true }) }
 plain :: ServerFn GET Unit String
-plain = createServerFn GET { handler: pure "SERVER_ONLY" }
+plain = createServerFn GET { handler: \\_ -> pure "SERVER_ONLY" }
 validated :: ServerFn POST { id :: Int } Int
-validated = createValidatedServerFn POST { inputValidator: safeFromWire, handler: \\{ data: input } -> pure input.id }
+validated = createServerFn POST { inputValidator: safeFromWire, handler: \\{ data: input } -> pure input.id }
 withMiddleware :: ServerFn GET Unit String
-withMiddleware = createServerFnWithMiddleware GET
+withMiddleware = createServerFn GET
   { middleware: singleMiddleware tagged, handler: \\{ context } -> pure context.tag }
 validatedWithMiddleware :: ServerFn GET { id :: Int } String
-validatedWithMiddleware = createValidatedServerFnWithMiddleware GET
+validatedWithMiddleware = createServerFn GET
   { middleware: singleMiddleware tagged, inputValidator: safeFromWire, handler: \\{ context } -> pure context.tag }
 form :: ServerFn POST FormData String
 form = createFormServerFn { formValidator: \\_ -> Right unit, handler: \\_ -> pure "form" }
 formWithMiddleware :: ServerFn POST FormData String
-formWithMiddleware = createFormServerFnWithMiddleware
+formWithMiddleware = createFormServerFn
   { middleware: singleMiddleware tagged, formValidator: \\_ -> Right unit, handler: \\_ -> pure "form" }
 serverOnly = createServerOnlyFn \\(name :: String) -> pure name
 clientOnlyFn = createClientOnlyFn \\(line :: String) -> liftEffect (log line)
@@ -169,15 +169,16 @@ import TanStack.Router (SSRFull(..), restrictSSR)
 bad = restrictSSR SSRFull Routes.layoutPrivateHome`, /CanRestrictSSR/);
   compile("FakeLoader", `
 import Generated.Routes as Routes
-import TanStack.Router.Route (LoadedRouteApi, loadedRouteApi)
-bad :: LoadedRouteApi "/home" () Unit () Boolean
-bad = loadedRouteApi Routes.layoutPrivateHome`, /loadedRouteApi/);
+import TanStack.Router.Route (RouteApi, routeApi)
+bad :: RouteApi "/home" () Unit () Boolean
+bad = routeApi Routes.layoutPrivateHome`, /routeApi/);
   compile("WrongLoaderType", `
 import Generated.Routes as Routes
-import TanStack.Router (LoadedRouteApi, RouteOutcome(..), defaultSplitLifecycle, defineSplitRoute)
-bad :: LoadedRouteApi "/home" () Unit () Boolean
-bad = (defineSplitRoute Routes.layoutPrivateHome
-  { loader: \\_ -> pure (Ok "text"), lifecycle: defaultSplitLifecycle }).api`, /Boolean|String/);
+import Data.Maybe (Maybe(..))
+import TanStack.Router (RouteApi, RouteOutcome(..), defaultSplitRoute, defineSplitRoute)
+bad :: RouteApi "/home" () Unit () Boolean
+bad = (defineSplitRoute Routes.layoutPrivateHome defaultSplitRoute
+  { loader = Just \\_ -> pure (Ok "text") }).api`, /Boolean|String/);
   compile("ClientOnServer", `
 import Effect.Class (liftEffect)
 import TanStack.Router.ClientM (ClientM, runClientM)
@@ -195,10 +196,22 @@ import Foreign.Object as Object
 import TanStack.Router (HeadScript, inlineScript)
 bad :: String -> HeadScript
 bad text = inlineScript text Object.empty`, /TrustedHtml/);
-  compile("StaticLoader", `
+  compile("NoComponent", `
 import Generated.Routes as Routes
-import TanStack.Router (staticRouteApi, useLoaderData)
-bad = useLoaderData (staticRouteApi Routes.layoutPrivateHome)`, /LoadedRouteApi/);
+import TanStack.Router (CompiledRouteSpec, defaultRoute, defineRoute)
+bad :: CompiledRouteSpec
+bad = defineRoute Routes.layoutPrivateHome defaultRoute`, /Unit/);
+  compile("LayoutContext", `
+import Data.Maybe (Maybe(..))
+import React.Basic.Hooks (reactComponent)
+import TanStack.Router (CompiledRouteSpec, LayoutHandle, RouteOutcome(..), SSRFull, defaultLayoutRoute, defineLayoutRoute)
+bad :: LayoutHandle "/private" () () ( user :: String ) SSRFull -> CompiledRouteSpec
+bad handle = defineLayoutRoute handle defaultLayoutRoute
+  { component = \\_ -> reactComponent "Private" \\_ -> pure mempty }`, /user/);
+  compile("UnknownOption", `
+import Data.Either (Either(..))
+import TanStack.Start (GET(..), createServerFn)
+bad = createServerFn GET { validator: \\_ -> Right 1, handler: \\_ -> pure "ok" }`, /inputValidator/);
   compile("PrivateEnv", `
 import TanStack.Start (getPublicEnv)
 import Type.Proxy (Proxy(..))
@@ -214,7 +227,7 @@ bad = createFormServerFn { formValidator: \\_ -> Right unit, handler: \\_ -> pur
   compile("MissingValidator", `
 import TanStack.Start (POST(..), ServerFn, createServerFn)
 bad :: ServerFn POST String String
-bad = createServerFn POST { handler: pure "ok" }`, /Unit/);
+bad = createServerFn POST { handler: \\_ -> pure "ok" }`, /Unit/);
   compile("EffectInContext", `
 import TanStack.Router (LayoutHandle, SSRFull, defineLayoutRoute)
 import Effect (Effect)
