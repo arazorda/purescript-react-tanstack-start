@@ -8,11 +8,11 @@ import Effect.Class (liftEffect)
 import Generated.Routes as Routes
 import React.Basic.DOM as R
 import React.Basic.Hooks (reactComponent)
-import TanStack.Router (CompiledRouteSpec, SSRClientOnly(..), defaultStaticLifecycle, defineClientOnlyRoute, restrictSSR)
+import TanStack.Router (CompiledRouteSpec, SSRClientOnly(..), defaultRoute, defineClientOnlyRoute, restrictSSR)
 
 route :: CompiledRouteSpec
-route = defineClientOnlyRoute (restrictSSR SSRClientOnly Routes.clientWidget)
-  { component: \_ -> liftEffect $ reactComponent "ClientWidgetPage" \_ -> pure $
+route = defineClientOnlyRoute (restrictSSR SSRClientOnly Routes.clientWidget) defaultRoute
+  { component = \_ -> liftEffect $ reactComponent "ClientWidgetPage" \_ -> pure $
       R.section
         { className: "card page-stack"
         , children:
@@ -24,5 +24,4 @@ route = defineClientOnlyRoute (restrictSSR SSRClientOnly Routes.clientWidget)
                 }
             ]
         }
-  , lifecycle: defaultStaticLifecycle
   }

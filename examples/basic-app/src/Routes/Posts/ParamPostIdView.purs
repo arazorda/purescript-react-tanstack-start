@@ -5,7 +5,6 @@ module Routes.Posts.ParamPostIdView (view) where
 import Prelude
 
 import Data.Either (Either(..))
-import Data.Maybe (Maybe(..))
 import Effect (Effect)
 import Generated.Routes as Routes
 import I18n (copy, locales)
@@ -13,7 +12,7 @@ import React.Basic.DOM as R
 import React.Basic.Hooks (ReactComponent, reactComponent)
 import React.Basic.Hooks as React
 import Routes.Posts.ParamPostId (api)
-import TanStack.Router (CompiledRouteView, await, defineRouteView, linkWithProps, useLoaderData, useLocale, useParams)
+import TanStack.Router (CompiledRouteView, await, defaultRouteView, defineRouteView, linkWith, useLoaderData, useLocale, useParams)
 
 mkPostPage :: Effect (ReactComponent {})
 mkPostPage = reactComponent "PostPage" \_ -> React.do
@@ -44,17 +43,12 @@ mkPostPage = reactComponent "PostPage" \_ -> React.do
         , R.div
             { className: "actions-row"
             , children:
-                [ linkWithProps Routes.index {} { className: "btn btn-secondary" } [ R.text text.backToHome ]
-                , linkWithProps Routes.postsPostId { postId: "2" } { className: "btn btn-primary" } [ R.text text.readNext ]
+                [ linkWith Routes.index {} { className: "btn btn-secondary" } [ R.text text.backToHome ]
+                , linkWith Routes.postsPostId { postId: "2" } { className: "btn btn-primary" } [ R.text text.readNext ]
                 ]
             }
         ]
     }
 
 view :: CompiledRouteView
-view = defineRouteView
-  { component: mkPostPage
-  , pendingComponent: Nothing
-  , notFoundComponent: Nothing
-  , errorComponent: Nothing
-  }
+view = defineRouteView defaultRouteView { component = mkPostPage }

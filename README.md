@@ -10,24 +10,24 @@ Full-stack, compile-time-safe **TanStack Start + TanStack Router** for **PureScr
   - `safeFromWire :: Foreign -> Either String a` provides a total, untrusted-input-safe decoder for `ServerFn` validators; `PlainJson` encodes tag-free standard JSON (`Nothing -> null`) for external REST APIs.
   - Non-serializable types (functions, `Effect`, `Aff`, `Ref`, DOM nodes) have no `Wire` instance and fail at compile time.
 - **True lazy route code-splitting (`autoCodeSplitting`):**
-  - Pure static routes (`defineStaticRoute` with `defaultStaticLifecycle`) and split routes paired with sibling `*View.purs` (`defineSplitRoute` + `defineRouteView`) move 100% of React UI code into on-demand lazy chunks — zero route UI bytes in the main client entry bundle.
+  - Pure static routes (`defineRoute` with only a `component`) and split routes paired with sibling `*View.purs` (`defineSplitRoute` + `defineRouteView`) move 100% of React UI code into on-demand lazy chunks — zero route UI bytes in the main client entry bundle.
 - **Selective SSR narrowing & hydration safety (`TanStack.Router.Route` & `Components`):**
   - `restrictSSR` / `restrictLayoutSSR` enforce TanStack Start's top-down SSR inheritance (`SSRFull -> SSRDataOnly -> SSRClientOnly`) at **compile time** via `CanRestrictSSR` (widening a parent's SSR mode is a compile error).
   - `defineClientOnlyRoute` and `clientOnly` (`<ClientOnly fallback={...}>`) run strictly in `ClientM`, preventing SSR crashes and React hydration mismatches from `window`, `localStorage`, or local timezones.
 - **Strict server/client isolation, import protection, and compile-time env safety:**
   - Server-only capabilities (`ServerM`) cannot be executed in client components; `ClientM` cannot be executed inside `ServerM`.
   - `getServerEnv` / `requireServerEnv` are restricted to `ServerM`; `getPublicEnv` requires `Prim.Symbol.Append "VITE_" rest name` so reading non-`VITE_` secrets on the client is a **compile error**.
-  - `vite-plugin-purescript-start` rewrites `createServerFn*`, `createFormServerFn*`, `createMiddleware*`, `createServerOnlyFn`, `createClientOnlyFn`, and `createIsomorphicFn` (including PureScript compiler-hoisted dictionary partials) into canonical `@tanstack/react-start` AST chains before `@tanstack/start-plugin-core` runs, **failing loudly** on any aliased/non-rewriteable reference or any `TanStack.Start.Server`, user `Server.*` / `*.Server`, `@tanstack/react-start/server`, or `node:*` module in a client chunk.
+  - `vite-plugin-purescript-start` rewrites `createServerFn`, `createFormServerFn`, `createFunctionMiddleware`, `createRequestMiddleware`, `createServerOnlyFn`, `createClientOnlyFn`, and `createIsomorphicFn` (including PureScript compiler-hoisted dictionary partials) into canonical `@tanstack/react-start` AST chains before `@tanstack/start-plugin-core` runs, **failing loudly** on any aliased/non-rewriteable reference or any `TanStack.Start.Server`, user `Server.*` / `*.Server`, `@tanstack/react-start/server`, or `node:*` module in a client chunk.
 - **CSRF-safe `Start.purs`, secure cookies, and short-circuiting row-typed middleware:**
   - Optional `src/Start.purs` auto-generates `.tanstack-purs/start.js` with `CsrfProtection` defaulting to `CsrfServerFunctions` (closing TanStack Start's footgun where adding `src/start.ts` silently disables built-in CSRF protection unless manually re-added).
   - `setCookie` defaults to `HttpOnly`, `Secure`, `SameSite=Lax`, `Path=/`; `SameSitePolicy` (`SameSiteStrict | SameSiteLax | SameSiteNoneSecure`) makes browser-invalid `SameSite=None` without `Secure` unrepresentable.
   - `FunctionMiddleware` and `RequestMiddleware` compose context rows statically via `Union` + `Nub` and return exhaustive `MiddlewareOutcome` (`Continue NextResult | ShortCircuitRedirect | ShortCircuitNotFound | ShortCircuitResponse`).
 - **Crash-free `ServerFn`, POST-only `FormData`, precision `loaderDeps`, and streaming SSR:**
-  - Non-`Unit` `ServerFn` inputs require `InputValidator` / `FormValidator`; `createFormServerFn*` is locked to `POST` (`FormData` on `GET` is a compile error).
-  - Redirects and `notFound()` from server functions or middleware are never swallowed into `ServerError` or passed as `undefined` to `fromWire` (`RedirectError` / `NotFoundError` + `serverFnToRouteOutcome` + safe `useServerFn*`).
-  - `defineRouteWithSearch` requires `loaderDeps :: search -> deps` and passes **only** `deps` to `loader` (preventing cache thrashing and undeclared-search-dep bugs).
+  - Non-`Unit` `ServerFn` inputs require `InputValidator` / `FormValidator`; `createFormServerFn` is locked to `POST` (`FormData` on `GET` is a compile error).
+  - Redirects and `notFound()` from server functions or middleware are never swallowed into `ServerError` or passed as `undefined` to `fromWire` (`RedirectError` / `NotFoundError` + `serverFnToRouteOutcome` + safe `useServerFn`).
+  - `loaderDeps :: search -> deps` picks what the `loader` uses, and the loader gets **only** `deps` (preventing cache thrashing and undeclared-search-dep bugs).
   - Pathless layouts (`Layout<Name>.purs` + `Layout<Name>Context.purs`) force `beforeLoad` to return `Record ownCtx` and automatically propagate ancestor context rows & SSR modes into child `RouteHandle`s.
-  - Supports React 19 streaming SSR (`Deferred a` + `await`), dynamic `head` & ISR `headers` with `Maybe loaderData`, `errorComponent` with `reset :: Effect Unit`, `AbortSignal` cancellation, and full REST/webhook `defineApiRoute*` with raw body reading and per-route middleware.
+  - Supports React 19 streaming SSR (`Deferred a` + `await`), dynamic `head` & ISR `headers` with `Maybe loaderData`, `errorComponent` with `reset :: Effect Unit`, `AbortSignal` cancellation, and full REST/webhook `defineApiRoute` with raw body reading and per-route middleware.
 
 ## Convention-Based Routing (`src/Routes/**/*.purs`)
 
@@ -87,7 +87,7 @@ Route files, handles, and params do not change. `link`, `navigateTo`, and `redir
 | :--- | :--- |
 | Components, `<html lang>` | `locale <- useLocale locales` |
 | `beforeLoad`, `loader`, `head`, `headers` | `localeOf locales ctx.localization` |
-| Root `head` | `defineLocalizedRootRoute`, whose `head` receives the `Localization` |
+| Root `head` | `defineRootRoute`, whose `head` receives the `Localization` |
 | Server functions | Pass `localeCode locales locale` as input. Their address has no language. |
 
 ```purescript
@@ -156,7 +156,7 @@ derive newtype instance Wire UserId
 
 ## Route and middleware contracts
 
-- Use the generated handle directly in a parent route definition. To narrow SSR, write `defineLayoutRoute (restrictLayoutSSR SSRClientOnly Routes.layoutPrivate)` or the corresponding `restrictSSR` call on an ordinary route. The generator passes the mode to descendants and rejects ambiguous parent definitions.
+- Use the generated handle directly in a parent route definition. To narrow SSR, write `defineLayoutRoute (restrictLayoutSSR SSRClientOnly Routes.layoutPrivate) defaultLayoutRoute { ... }` or the corresponding `restrictSSR` call on an ordinary route. The generator passes the mode to descendants and rejects ambiguous parent definitions.
 - Keep handwritten files separate from generated shims. The plugin identifies files it owns by the generated header and refuses to overwrite a handwritten file.
 - Layout and route contexts must have `Wire` instances. The router stores encoded fields for SSR and decodes them for PureScript hooks and callbacks. Give each stage of a middleware or layout chain distinct field names.
 - A function middleware that returns a raw HTTP response short-circuits the RPC with `Left (ServerError ...)` including its status. Request middleware can return an HTTP response directly. Redirect and not-found signals retain their distinct outcomes.
@@ -164,11 +164,10 @@ derive newtype instance Wire UserId
 
 ### Migrating split routes
 
-`defineSplitRoute` and `defineSplitRouteWithSearch` now return both the compiled route and the API inferred from its loader. Export the two fields from the route module. Import `api` from that module in the view. The old standalone `loadedRouteApi` constructor is private.
+`defineSplitRoute` returns both the compiled route and the API inferred from its loader. Export the two fields from the route module. Import `api` from that module in the view. The old standalone `loadedRouteApi` constructor is private.
 
 ```purescript
-postRoute = defineSplitRoute Routes.postsPostId
-  { loader: loadPost, lifecycle: defaultSplitLifecycle }
+postRoute = defineSplitRoute Routes.postsPostId defaultSplitRoute { loader = Just loadPost }
 
 route = postRoute.route
 api = postRoute.api

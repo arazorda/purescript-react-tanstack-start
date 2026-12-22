@@ -1,5 +1,4 @@
 import * as React from "react";
-import * as ReactStart from "@tanstack/react-start";
 import { isRedirect, isNotFound, useRouter } from "@tanstack/react-router";
 
 const REDIRECT_TAG = "__psRedirectSignal";
@@ -34,28 +33,8 @@ async function runChecked(promise) {
   }
 }
 
-export function invokeServerFn_(fn) {
-  return runChecked(fn());
-}
-
-export function invokeServerFnWith_(fn, data) {
-  return runChecked(fn({ data }));
-}
-
-export function invokeFormServerFn_(fn, formData) {
-  return runChecked(fn({ data: formData }));
-}
-
-export function invokeServerFnAbortable_(fn, signal) {
-  return runChecked(fn({ signal }));
-}
-
-export function invokeServerFnWithAbortable_(fn, data, signal) {
-  return runChecked(fn({ data, signal }));
-}
-
-export function invokeFormServerFnAbortable_(fn, formData, signal) {
-  return runChecked(fn({ data: formData, signal }));
+export function invokeServerFn_(fn, data, signal) {
+  return runChecked(fn({ data, signal: signal ?? undefined }));
 }
 
 // Safe React hook replacement for `@tanstack/react-start`'s `useServerFn`:
@@ -89,56 +68,6 @@ export function useServerFnSafe_(serverFn) {
     },
     [router, serverFn]
   );
-}
-
-// Runtime fallbacks used only outside Vite bundling (e.g. PureScript unit tests).
-// Accessed dynamically via bracket notation so `@tanstack/start-plugin-core` does not
-// mistake these library helpers for user-authored RPC call sites.
-const mkServerFn = ReactStart["create" + "ServerFn"];
-const mkServerOnly = ReactStart["create" + "ServerOnlyFn"];
-const mkClientOnly = ReactStart["create" + "ClientOnlyFn"];
-const mkIsomorphic = ReactStart["create" + "IsomorphicFn"];
-
-export function runtimeCreateServerFn_(method, runHandler) {
-  return mkServerFn({ method }).handler(async (ctx) => runHandler(ctx)());
-}
-
-export function runtimeCreateValidatedServerFn_(method, runValidator, runHandler) {
-  return mkServerFn({ method })
-    .validator((raw) => runValidator(raw))
-    .handler(async (ctx) => runHandler(ctx)());
-}
-
-export function runtimeCreateServerFnWithMiddleware_(method, middleware, runHandler) {
-  return mkServerFn({ method })
-    .middleware(middleware)
-    .handler(async (ctx) => runHandler(ctx)());
-}
-
-export function runtimeCreateValidatedServerFnWithMiddleware_(
-  method,
-  middleware,
-  runValidator,
-  runHandler
-) {
-  return mkServerFn({ method })
-    .middleware(middleware)
-    .validator((raw) => runValidator(raw))
-    .handler(async (ctx) => runHandler(ctx)());
-}
-
-export function runtimeCreateServerOnlyFn_(fn) {
-  return mkServerOnly((a) => fn(a)());
-}
-
-export function runtimeCreateClientOnlyFn_(fn) {
-  return mkClientOnly((a) => fn(a)());
-}
-
-export function runtimeCreateIsomorphicFn_(serverFn, clientFn) {
-  return mkIsomorphic()
-    .server((a) => serverFn(a)())
-    .client(async (a) => clientFn(a)());
 }
 
 export function checkFormData_(mkLeft) {

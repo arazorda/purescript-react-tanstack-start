@@ -14,12 +14,12 @@ import React.Basic.DOM as R
 import React.Basic.Events (handler_)
 import React.Basic.Hooks (reactComponent, useState')
 import React.Basic.Hooks as React
-import TanStack.Router (CompiledRouteSpec, defaultStaticLifecycle, defineStaticRoute, linkWithProps, navigateTo, useNavigate)
+import TanStack.Router (CompiledRouteSpec, defaultRoute, defineRoute, linkWith, navigateTo, useNavigate)
 import TanStack.Start (useServerFn)
 
 route :: CompiledRouteSpec
-route = defineStaticRoute Routes.about
-  { component: \_ -> reactComponent "AboutPage" \_ -> React.do
+route = defineRoute Routes.about defaultRoute
+  { component = \_ -> reactComponent "AboutPage" \_ -> React.do
       signIn <- useServerFn setDemoSessionCookie
       navigate <- useNavigate
       msg /\ setMsg <- useState' ""
@@ -72,11 +72,10 @@ route = defineStaticRoute Routes.about
                         , onClick: onDemoLogin
                         , children: [ R.text "Demo Sign In -> Dashboard" ]
                         }
-                    , linkWithProps Routes.index {} { className: "btn btn-secondary" } [ R.text "Back to Home" ]
+                    , linkWith Routes.index {} { className: "btn btn-secondary" } [ R.text "Back to Home" ]
                     ]
                 }
             , if msg == "" then mempty else R.p { className: "status-banner", children: [ R.text msg ] }
             ]
         }
-  , lifecycle: defaultStaticLifecycle
   }

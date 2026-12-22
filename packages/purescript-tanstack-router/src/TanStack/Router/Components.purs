@@ -6,16 +6,14 @@ module TanStack.Router.Components
   , scripts
   , clientOnly
   , await
-  , LinkExtraProps
+  , LinkProps
   , link
-  , linkWithProps
-  , linkWithSearch
-  , linkWithSearchAndProps
+  , linkWith
   ) where
 
 import Prelude
 
-import Foreign (Foreign)
+import Data.Function.Uncurried (Fn2, runFn2)
 import Prim.Row (class Union)
 import React.Basic (JSX, ReactComponent, element)
 import React.Basic.DOM.Internal (CSS)
@@ -23,7 +21,6 @@ import Record.Unsafe.Union (unsafeUnion)
 import TanStack.Router.ClientM (ClientM)
 import TanStack.Router.Route (PreloadStrategy, RouteHandle, preloadStrategyToRaw, routePath, routeSerializeSearch)
 import TanStack.Router.Serializable (class Wire, Deferred, WireValue, fromWire)
-import Unsafe.Coerce (unsafeCoerce)
 
 foreign import outlet :: JSX
 foreign import headContent :: JSX
@@ -57,8 +54,9 @@ await cfg = await_
 
 foreign import linkComponent :: forall props. ReactComponent props
 
-type LinkExtraProps =
-  ( className :: String
+type LinkProps search =
+  ( search :: search
+  , className :: String
   , style :: CSS
   , activeProps :: { className :: String }
   , inactiveProps :: { className :: String }
@@ -70,75 +68,26 @@ type LinkExtraProps =
   , rel :: String
   )
 
-normalizeLinkAttrs :: forall r. Record r -> Record r
-normalizeLinkAttrs attrs = normalizeLinkAttrs_ preloadStrategyToRaw attrs
-
-foreign import normalizeLinkAttrs_ :: forall r. (PreloadStrategy -> Foreign) -> Record r -> Record r
-
--- | Render a type-safe `<Link>` to a known route with its exact required params.
+-- | A link to a page.
 link
   :: forall path params search ctx ssr
    . RouteHandle path params search ctx ssr
   -> Record params
   -> Array JSX
   -> JSX
-link handle params children =
-  element linkComponent
-    { to: routePath handle
-    , params
-    , children
-    }
+link handle params = linkWith handle params {}
 
--- | Render a type-safe `<Link>` with extra styling/preload props.
-linkWithProps
-  :: forall path params search ctx ssr attrs attrs_
-   . Union attrs attrs_ LinkExtraProps
+-- | A link with any of `LinkProps`, such as `search` and `className`.
+linkWith
+  :: forall path params search ctx ssr props props_
+   . Union props props_ (LinkProps search)
   => RouteHandle path params search ctx ssr
   -> Record params
-  -> Record attrs
+  -> Record props
   -> Array JSX
   -> JSX
-linkWithProps handle params attrs children =
-  element linkComponent $
-    unsafeUnion
-      { to: routePath handle
-      , params
-      , children
-      }
-      (unsafeCoerce (normalizeLinkAttrs attrs))
+linkWith handle params props children = element linkComponent $ runFn2 linkProps_
+  { search: routeSerializeSearch handle, preload: preloadStrategyToRaw }
+  (unsafeUnion { to: routePath handle, params, children } props)
 
--- | Render a type-safe `<Link>` with both required params and cleanly serialized URL search state.
-linkWithSearch
-  :: forall path params search ctx ssr
-   . RouteHandle path params search ctx ssr
-  -> Record params
-  -> search
-  -> Array JSX
-  -> JSX
-linkWithSearch handle params search children =
-  element linkComponent
-    { to: routePath handle
-    , params
-    , search: routeSerializeSearch handle search
-    , children
-    }
-
--- | Render a type-safe `<Link>` with params, search state, and extra styling/preload props.
-linkWithSearchAndProps
-  :: forall path params search ctx ssr attrs attrs_
-   . Union attrs attrs_ LinkExtraProps
-  => RouteHandle path params search ctx ssr
-  -> Record params
-  -> search
-  -> Record attrs
-  -> Array JSX
-  -> JSX
-linkWithSearchAndProps handle params search attrs children =
-  element linkComponent $
-    unsafeUnion
-      { to: routePath handle
-      , params
-      , search: routeSerializeSearch handle search
-      , children
-      }
-      (unsafeCoerce (normalizeLinkAttrs attrs))
+foreign import linkProps_ :: forall encoders props. Fn2 encoders props props

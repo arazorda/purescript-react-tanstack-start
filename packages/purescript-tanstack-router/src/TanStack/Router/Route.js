@@ -56,9 +56,8 @@ export function once_(factory) {
 
 const Nothing = () => null;
 
-export function clientOnce_(factory) {
-  const component = once_(factory);
-  return () => (typeof window === "undefined" ? Nothing : component());
+export function onClient_(factory) {
+  return () => (typeof window === "undefined" ? Nothing : factory());
 }
 
 export function withView_(route) {

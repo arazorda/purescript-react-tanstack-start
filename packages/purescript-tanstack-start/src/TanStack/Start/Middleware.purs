@@ -27,11 +27,13 @@ module TanStack.Start.Middleware
   , composeMiddleware
   , singleRequestMiddleware
   , composeRequestMiddleware
+  , noRequestMiddleware
   , toRawMiddlewareArray
   , toRawRequestMiddlewareArray
   , runMiddlewareOutcome
   , awaitNext
   , runMiddlewareServer
+  , notRewritten
   ) where
 
 import Prelude
@@ -98,6 +100,9 @@ awaitNext next = unsafeMkServerM (liftEffect next >>= toAff' nextError_)
 runMiddlewareServer :: ServerM MiddlewareOutcome -> Effect (Promise NextResult)
 runMiddlewareServer m = hideErrors <<< restoreNextError_ <$> fromAff (unsafeRunServerM (m >>= runMiddlewareOutcome))
 
+-- | The body of the functions that the Vite plugin rewrites.
+foreign import notRewritten :: forall a. String -> a
+
 foreign import nextError_ :: Foreign -> Error
 foreign import restoreNextError_ :: Promise NextResult -> Promise NextResult
 
@@ -113,24 +118,7 @@ createFunctionMiddleware
          -> ServerM MiddlewareOutcome
      }
   -> FunctionMiddleware reqCtx addedCtx
-createFunctionMiddleware spec =
-  createFunctionMiddleware_
-    { server: \{ context, next } ->
-        runMiddlewareServer $ spec.server
-          { context
-          , next: \added -> awaitNext (next added)
-          }
-    }
-
-foreign import createFunctionMiddleware_
-  :: forall reqCtx addedCtx
-   . { server ::
-         { context :: Record reqCtx
-         , next :: Record addedCtx -> Effect (Promise NextResult)
-         }
-         -> Effect (Promise NextResult)
-     }
-  -> FunctionMiddleware reqCtx addedCtx
+createFunctionMiddleware _ = notRewritten "createFunctionMiddleware"
 
 -- | Define a request middleware that runs for HTTP requests (global `Start.purs` or
 -- | per-route API middleware) and injects `addedCtx`.
@@ -143,24 +131,7 @@ createRequestMiddleware
          -> ServerM MiddlewareOutcome
      }
   -> RequestMiddleware reqCtx addedCtx
-createRequestMiddleware spec =
-  createRequestMiddleware_
-    { server: \{ context, next } ->
-        runMiddlewareServer $ spec.server
-          { context
-          , next: \added -> awaitNext (next added)
-          }
-    }
-
-foreign import createRequestMiddleware_
-  :: forall reqCtx addedCtx
-   . { server ::
-         { context :: Record reqCtx
-         , next :: Record addedCtx -> Effect (Promise NextResult)
-         }
-         -> Effect (Promise NextResult)
-     }
-  -> RequestMiddleware reqCtx addedCtx
+createRequestMiddleware _ = notRewritten "createRequestMiddleware"
 
 -- | Lift a single root function middleware (requiring `()`) into a `MiddlewareChain`.
 singleMiddleware :: forall addedCtx. FunctionMiddleware () addedCtx -> MiddlewareChain addedCtx
@@ -193,6 +164,9 @@ composeRequestMiddleware
   -> RequestMiddlewareChain nextCtx
 composeRequestMiddleware (RequestMiddlewareChain mws) mw =
   RequestMiddlewareChain (mws <> [ unsafeCoerce mw ])
+
+noRequestMiddleware :: RequestMiddlewareChain ()
+noRequestMiddleware = RequestMiddlewareChain []
 
 toRawMiddlewareArray :: forall ctx. MiddlewareChain ctx -> Array RawMiddleware
 toRawMiddlewareArray (MiddlewareChain mws) = mws

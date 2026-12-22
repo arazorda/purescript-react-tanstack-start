@@ -38,14 +38,11 @@ module TanStack.Start.Server
   , readApiRequestJson
   , readApiRequestFormData
   , ApiContext
-  , ApiContextWithMiddleware
-  , ApiRouteSpec
-  , emptyApiRouteSpec
-  , ApiRouteSpecWithMiddleware
-  , emptyApiRouteSpecWithMiddleware
+  , ApiHandler
+  , ApiRouteConfig
+  , defaultApiRoute
   , CompiledApiRouteSpec
   , defineApiRoute
-  , defineApiRouteWithMiddleware
   ) where
 
 import Prelude
@@ -63,10 +60,10 @@ import Effect.Uncurried (EffectFn1, EffectFn2, EffectFn3, runEffectFn1, runEffec
 import Effect.Unsafe (unsafePerformEffect)
 import Foreign (Foreign)
 import Foreign.Object (Object)
-import TanStack.Router.Route (AbortSignal, RouteHandle, routeId, routePath)
+import TanStack.Router.Route (AbortSignal, RouteHandle)
 import TanStack.Start.Http (ApiResponse, HttpStatus(..), WebResponse, emptyResponse, jsonRawResponse, jsonResponse, statusCode, textResponse, toWebResponse, withResponseHeader) as Http
 import TanStack.Start.Http (ApiResponse, HttpStatus, WebResponse, statusCode, toWebResponse)
-import TanStack.Start.Middleware (RequestMiddlewareChain, toRawRequestMiddlewareArray)
+import TanStack.Start.Middleware (RequestMiddlewareChain, noRequestMiddleware, toRawRequestMiddlewareArray)
 import TanStack.Start.ServerM (ServerM, unsafeMkServerM, unsafeRunServerM)
 import Unsafe.Coerce (unsafeCoerce)
 import Web.XHR.FormData (FormData)
@@ -212,7 +209,7 @@ writeServerRef val (ServerRef ref) = liftEffect (Ref.write val ref)
 modifyServerRef :: forall a. (a -> a) -> ServerRef a -> ServerM a
 modifyServerRef f (ServerRef ref) = liftEffect (Ref.modify f ref)
 
--- | Opaque Web `Request` passed into `defineApiRoute*` handlers for raw body / header access
+-- | Opaque Web `Request` passed into `defineApiRoute` handlers for raw body / header access
 -- | (e.g. Stripe webhook HMAC signature verification, REST POST/PATCH JSON parsing).
 foreign import data ApiRequest :: Type
 
@@ -239,55 +236,39 @@ readApiRequestFormData :: ApiRequest -> ServerM (Either String FormData)
 readApiRequestFormData req =
   unsafeMkServerM (toAffE (runEffectFn3 readApiRequestFormData_ Left Right req))
 
-type ApiContext (params :: Row Type) =
-  { params :: Record params
-  , request :: ApiRequest
-  }
-
-type ApiContextWithMiddleware (params :: Row Type) (ctx :: Row Type) =
+type ApiContext (params :: Row Type) (ctx :: Row Type) =
   { params :: Record params
   , request :: ApiRequest
   , context :: Record ctx
   }
 
-type ApiRouteSpec (params :: Row Type) =
-  { get :: Maybe (ApiContext params -> ServerM ApiResponse)
-  , post :: Maybe (ApiContext params -> ServerM ApiResponse)
-  , put :: Maybe (ApiContext params -> ServerM ApiResponse)
-  , patch :: Maybe (ApiContext params -> ServerM ApiResponse)
-  , delete :: Maybe (ApiContext params -> ServerM ApiResponse)
-  , head :: Maybe (ApiContext params -> ServerM ApiResponse)
-  , options :: Maybe (ApiContext params -> ServerM ApiResponse)
-  }
+type ApiHandler params ctx = ApiContext params ctx -> ServerM ApiResponse
 
-emptyApiRouteSpec :: forall params. ApiRouteSpec params
-emptyApiRouteSpec =
-  { get: Nothing
-  , post: Nothing
-  , put: Nothing
-  , patch: Nothing
-  , delete: Nothing
-  , head: Nothing
-  , options: Nothing
-  }
-
-type ApiRouteSpecWithMiddleware (params :: Row Type) (ctx :: Row Type) =
+type ApiRouteConfig (params :: Row Type) (ctx :: Row Type) =
   { middleware :: RequestMiddlewareChain ctx
-  , get :: Maybe (ApiContextWithMiddleware params ctx -> ServerM ApiResponse)
-  , post :: Maybe (ApiContextWithMiddleware params ctx -> ServerM ApiResponse)
-  , put :: Maybe (ApiContextWithMiddleware params ctx -> ServerM ApiResponse)
-  , patch :: Maybe (ApiContextWithMiddleware params ctx -> ServerM ApiResponse)
-  , delete :: Maybe (ApiContextWithMiddleware params ctx -> ServerM ApiResponse)
-  , head :: Maybe (ApiContextWithMiddleware params ctx -> ServerM ApiResponse)
-  , options :: Maybe (ApiContextWithMiddleware params ctx -> ServerM ApiResponse)
+  , get :: Maybe (ApiHandler params ctx)
+  , post :: Maybe (ApiHandler params ctx)
+  , put :: Maybe (ApiHandler params ctx)
+  , patch :: Maybe (ApiHandler params ctx)
+  , delete :: Maybe (ApiHandler params ctx)
+  , head :: Maybe (ApiHandler params ctx)
+  , options :: Maybe (ApiHandler params ctx)
   }
 
-emptyApiRouteSpecWithMiddleware
-  :: forall params ctx
-   . RequestMiddlewareChain ctx
-  -> ApiRouteSpecWithMiddleware params ctx
-emptyApiRouteSpecWithMiddleware middleware =
-  { middleware
+-- | The defaults for `defineApiRoute`: no middleware and no methods.
+defaultApiRoute
+  :: forall get post put patch delete head options
+   . { middleware :: RequestMiddlewareChain ()
+     , get :: Maybe get
+     , post :: Maybe post
+     , put :: Maybe put
+     , patch :: Maybe patch
+     , delete :: Maybe delete
+     , head :: Maybe head
+     , options :: Maybe options
+     }
+defaultApiRoute =
+  { middleware: noRequestMiddleware
   , get: Nothing
   , post: Nothing
   , put: Nothing
@@ -299,59 +280,28 @@ emptyApiRouteSpecWithMiddleware middleware =
 
 foreign import data CompiledApiRouteSpec :: Type
 
--- | Define a server-side REST API route bound to a generated `RouteHandle`.
+-- | Define an API route: `apiRoute` in a module under `Routes`.
+-- |
+-- | Unlike server functions, API routes have no protection against cross-site requests.
 defineApiRoute
-  :: forall path params search ctx ssr
-   . RouteHandle path params search ctx ssr
-  -> ApiRouteSpec params
-  -> CompiledApiRouteSpec
-defineApiRoute handle spec =
-  unsafeCoerce
-    { routePath: routePath handle
-    , routeId: routeId handle
-    , middleware: toNullable (Nothing :: Maybe (Array Foreign))
-    , get: toNullable $ map wrapHandler spec.get
-    , post: toNullable $ map wrapHandler spec.post
-    , put: toNullable $ map wrapHandler spec.put
-    , patch: toNullable $ map wrapHandler spec.patch
-    , delete: toNullable $ map wrapHandler spec.delete
-    , head: toNullable $ map wrapHandler spec.head
-    , options: toNullable $ map wrapHandler spec.options
-    }
-  where
-  wrapHandler
-    :: (ApiContext params -> ServerM ApiResponse)
-    -> ApiContext params
-    -> Effect (Promise WebResponse)
-  wrapHandler fn ctx =
-    fromAff (map toWebResponse (unsafeRunServerM (fn ctx)))
-
--- | Define a server-side REST API route protected by a typed `RequestMiddlewareChain`.
-defineApiRouteWithMiddleware
-  :: forall path params search routeCtx mwCtx ssr
+  :: forall path params search routeCtx ctx ssr
    . RouteHandle path params search routeCtx ssr
-  -> ApiRouteSpecWithMiddleware params mwCtx
+  -> ApiRouteConfig params ctx
   -> CompiledApiRouteSpec
-defineApiRouteWithMiddleware handle spec =
+defineApiRoute _ cfg =
   unsafeCoerce
-    { routePath: routePath handle
-    , routeId: routeId handle
-    , middleware: toNullable $ Just (toRawRequestMiddlewareArray spec.middleware)
-    , get: toNullable $ map wrapHandler spec.get
-    , post: toNullable $ map wrapHandler spec.post
-    , put: toNullable $ map wrapHandler spec.put
-    , patch: toNullable $ map wrapHandler spec.patch
-    , delete: toNullable $ map wrapHandler spec.delete
-    , head: toNullable $ map wrapHandler spec.head
-    , options: toNullable $ map wrapHandler spec.options
+    { middleware: toRawRequestMiddlewareArray cfg.middleware
+    , get: handler cfg.get
+    , post: handler cfg.post
+    , put: handler cfg.put
+    , patch: handler cfg.patch
+    , delete: handler cfg.delete
+    , head: handler cfg.head
+    , options: handler cfg.options
     }
   where
-  wrapHandler
-    :: (ApiContextWithMiddleware params mwCtx -> ServerM ApiResponse)
-    -> ApiContextWithMiddleware params mwCtx
-    -> Effect (Promise WebResponse)
-  wrapHandler fn ctx =
-    fromAff (map toWebResponse (unsafeRunServerM (fn ctx)))
+  handler :: Maybe (ApiHandler params ctx) -> Nullable (ApiContext params ctx -> Effect (Promise WebResponse))
+  handler = toNullable <<< map \fn ctx -> fromAff (map toWebResponse (unsafeRunServerM (fn ctx)))
 
 foreign import getRequestHeader_ :: EffectFn1 String (Nullable String)
 foreign import getRequestHeaders_ :: Effect (Object String)

@@ -4,30 +4,13 @@ import MagicString from "magic-string";
 const SERVER_FN_MODULE_RE = /TanStack\.Start\.ServerFn\/index\.js$/;
 const MIDDLEWARE_MODULE_RE = /TanStack\.Start\.Middleware\/index\.js$/;
 
+const SERVER_RPC_NAMES = new Set(["createServerFn", "createFormServerFn"]);
+
 const SERVER_FN_NAMES = new Set([
-  "createServerFn",
-  "createValidatedServerFn",
-  "createServerFnWithMiddleware",
-  "createValidatedServerFnWithMiddleware",
-  "createFormServerFn",
-  "createFormServerFnWithMiddleware",
+  ...SERVER_RPC_NAMES,
   "createServerOnlyFn",
   "createClientOnlyFn",
   "createIsomorphicFn",
-]);
-
-const SERVER_RPC_NAMES = new Set([
-  "createServerFn",
-  "createValidatedServerFn",
-  "createServerFnWithMiddleware",
-  "createValidatedServerFnWithMiddleware",
-  "createFormServerFn",
-  "createFormServerFnWithMiddleware",
-]);
-
-const FORM_RPC_NAMES = new Set([
-  "createFormServerFn",
-  "createFormServerFnWithMiddleware",
 ]);
 
 const MIDDLEWARE_NAMES = new Set([
@@ -112,7 +95,7 @@ function walkAst(node, visit, ancestors = []) {
 /**
  * PureScript may wrap calls in a zero-arg IIFE `(function () { return <expr>; })()`.
  * Lift the replacement span to the outer IIFE and return its parent AST node so we
- * can verify `createServerFn*` is bound directly to a `VariableDeclarator`.
+ * can verify `createServerFn` is bound directly to a `VariableDeclarator`.
  */
 function getReplacementSpan(node, ancestors) {
   const n = ancestors.length;
@@ -258,11 +241,10 @@ export function transformPureScriptStart(code, id) {
     if (exportedNames.has(localName)) continue;
 
     const { rootCallee, args } = unwrapCurriedCalls(decl.init);
-    if (args.length === 0) continue;
 
     // Last argument must NOT be an object literal (if it is, this is a full call, not a partial)
     const lastArg = args[args.length - 1];
-    if (lastArg.type === "ObjectExpression") continue;
+    if (lastArg?.type === "ObjectExpression") continue;
 
     let resolvedFn = null;
     let boundArgs = null;
@@ -362,137 +344,29 @@ export function transformPureScriptStart(code, id) {
           );
         }
 
-        neededStartImports.add("createServerFn");
-        if (member) handledCalleeNodes.add(rootCallee);
-
-        if (FORM_RPC_NAMES.has(fnName)) {
-          if (args.length < 2) {
-            failTransform(
-              id,
-              node,
-              `${fnName} appears partially applied (got ${args.length} args, expected 2). Apply all arguments inline.`
-            );
-          }
-          const wireOutArg = args[args.length - 2];
-          const wireOutSrc = code.slice(wireOutArg.start, wireOutArg.end);
-
-          if (fnName === "createFormServerFn") {
-            if (!props.handler || !props.formValidator) {
-              failTransform(
-                id,
-                node,
-                `createFormServerFn record must include \`formValidator\` and \`handler\`.`
-              );
-            }
-            ms.overwrite(
-              span.start,
-              span.end,
-              `createServerFn({ method: "POST" }).validator((raw) => ${serverFnNs}.runFormValidatorOrThrow(${props.formValidator})(raw)).handler(async (ctx) => ${serverFnNs}.runServerMToWirePromise(${wireOutSrc})((${props.handler})(ctx))())`
-            );
-            transformed = true;
-            return false;
-          }
-
-          if (fnName === "createFormServerFnWithMiddleware") {
-            if (!props.handler || !props.formValidator || !props.middleware) {
-              failTransform(
-                id,
-                node,
-                `createFormServerFnWithMiddleware record must include \`middleware\`, \`formValidator\`, and \`handler\`.`
-              );
-            }
-            ms.overwrite(
-              span.start,
-              span.end,
-              `createServerFn({ method: "POST" }).middleware(${props.middleware}).validator((raw) => ${serverFnNs}.runFormValidatorOrThrow(${props.formValidator})(raw)).handler(async (ctx) => ${serverFnNs}.runServerMToWirePromise(${wireOutSrc})((${props.handler})(ctx))())`
-            );
-            transformed = true;
-            return false;
-          }
-        }
-
-        const method = detectHttpMethod(args.slice(0, -1), code);
+        const isForm = fnName === "createFormServerFn";
+        const method = isForm ? "POST" : detectHttpMethod(args.slice(0, -1), code);
         if (!method) {
           failTransform(id, node, `${fnName} requires a static HTTP method (GET or POST).`);
         }
-
-        const expectedMinArgs =
-          fnName === "createServerFn" || fnName === "createServerFnWithMiddleware" ? 4 : 5;
-        if (args.length < expectedMinArgs) {
-          failTransform(
-            id,
-            node,
-            `${fnName} appears partially applied (got ${args.length} args, expected ${expectedMinArgs}). Apply all arguments inline.`
-          );
-        }
-
-        // dictWireOutput is always args[args.length - 3] (right before method and spec)
-        const wireOutArg = args[args.length - 3];
+        // The `Wire output` dictionary comes right before the method and the record.
+        const wireOutArg = args[args.length - (isForm ? 2 : 3)];
         const wireOutSrc = code.slice(wireOutArg.start, wireOutArg.end);
+        const check = isForm ? "runFormValidatorOrThrow" : "runValidatorOrThrow";
+        const validator = isForm ? props.formValidator : props.inputValidator;
 
-        if (fnName === "createServerFn") {
-          if (!props.handler) {
-            failTransform(id, node, `createServerFn record is missing \`handler\`.`);
-          }
-          ms.overwrite(
-            span.start,
-            span.end,
-            `createServerFn({ method: "${method}" }).handler(async () => ${serverFnNs}.runServerMToWirePromise(${wireOutSrc})(${props.handler})())`
-          );
-          transformed = true;
-          return false;
-        }
-
-        if (fnName === "createValidatedServerFn") {
-          if (!props.handler || !props.inputValidator) {
-            failTransform(
-              id,
-              node,
-              `createValidatedServerFn record must include \`inputValidator\` and \`handler\`.`
-            );
-          }
-          ms.overwrite(
-            span.start,
-            span.end,
-            `createServerFn({ method: "${method}" }).validator((raw) => ${serverFnNs}.runValidatorOrThrow(${props.inputValidator})(raw)).handler(async (ctx) => ${serverFnNs}.runServerMToWirePromise(${wireOutSrc})((${props.handler})(ctx))())`
-          );
-          transformed = true;
-          return false;
-        }
-
-        if (fnName === "createServerFnWithMiddleware") {
-          if (!props.handler || !props.middleware) {
-            failTransform(
-              id,
-              node,
-              `createServerFnWithMiddleware record must include \`middleware\` and \`handler\`.`
-            );
-          }
-          ms.overwrite(
-            span.start,
-            span.end,
-            `createServerFn({ method: "${method}" }).middleware(${props.middleware}).handler(async (ctx) => ${serverFnNs}.runServerMToWirePromise(${wireOutSrc})((${props.handler})(ctx))())`
-          );
-          transformed = true;
-          return false;
-        }
-
-        if (fnName === "createValidatedServerFnWithMiddleware") {
-          if (!props.handler || !props.inputValidator || !props.middleware) {
-            failTransform(
-              id,
-              node,
-              `createValidatedServerFnWithMiddleware record must include \`middleware\`, \`inputValidator\`, and \`handler\`.`
-            );
-          }
-          ms.overwrite(
-            span.start,
-            span.end,
-            `createServerFn({ method: "${method}" }).middleware(${props.middleware}).validator((raw) => ${serverFnNs}.runValidatorOrThrow(${props.inputValidator})(raw)).handler(async (ctx) => ${serverFnNs}.runServerMToWirePromise(${wireOutSrc})((${props.handler})(ctx))())`
-          );
-          transformed = true;
-          return false;
-        }
+        neededStartImports.add("createServerFn");
+        if (member) handledCalleeNodes.add(rootCallee);
+        ms.overwrite(
+          span.start,
+          span.end,
+          `createServerFn({ method: "${method}" })` +
+            (props.middleware ? `.middleware(${props.middleware})` : "") +
+            (validator ? `.validator((raw) => ${serverFnNs}.${check}(${validator})(raw))` : "") +
+            `.handler(async (ctx) => ${serverFnNs}.runServerMToWirePromise(${wireOutSrc})((${props.handler})(ctx))())`
+        );
+        transformed = true;
+        return false;
       }
 
       if (fnName === "createServerOnlyFn") {

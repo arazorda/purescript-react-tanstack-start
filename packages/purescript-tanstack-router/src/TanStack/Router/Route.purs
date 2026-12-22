@@ -1,17 +1,15 @@
--- | Type-safe route handles, selective SSR narrowing proofs, pathless layouts,
--- | route context propagation, precision `loaderDeps`, and split-view route definitions.
+-- | Route handles and route definitions.
 -- |
--- | Static safety invariants:
--- | - `defineStaticRoute` passes `StaticRouteApi` (`useLoaderData` is a compile error).
--- | - `defineRoute` / `defineSplitRoute` passes `LoadedRouteApi` with automatic `Wire` decoding.
--- | - `defineRouteWithSearch` requires `loaderDeps :: search -> deps` and passes ONLY `deps`
--- |   (not raw `search`) to `loader`, preventing over-fetching and stale-dep bugs.
--- | - `restrictSSR` enforces TanStack Start's top-down SSR inheritance (`SSRFull -> SSRDataOnly
--- |   -> SSRClientOnly`) at compile time; widening a parent's SSR mode is a compile error.
--- | - `defineClientOnlyRoute` accepts `ClientM` ONLY on `SSRClientOnly` route handles.
--- | - `defineLayoutRoute` forces `beforeLoad` to return `Record ownCtx` matching the layout's
--- |   paired `*Context.purs` row, which automatically propagates into child `RouteHandle`s.
--- | - `head` and `headers` receive `Maybe loaderData`, preventing runtime crashes on 404/error.
+-- | Start from `defaultRoute` and set what the route needs:
+-- |
+-- | ```purescript
+-- | route = defineRoute Routes.postsPostId defaultRoute
+-- |   { loader = Just \{ params } -> loadPost params.postId
+-- |   , component = \api -> reactComponent "Post" \_ -> React.do
+-- |       post <- useLoaderData api
+-- |       pure (R.h1_ [ R.text post.title ])
+-- |   }
+-- | ```
 module TanStack.Router.Route
   ( Location
   , AbortSignal
@@ -44,18 +42,13 @@ module TanStack.Router.Route
   , routeSerializeSearch
   , routeSsrOverride
   , layoutId
-  , layoutSsrOverride
   , restrictSSR
   , restrictLayoutSSR
   , unsafeRouteHandle
   , unsafeRouteHandleWithSearch
   , unsafeLayoutHandle
-  , StaticRouteApi
-  , LoadedRouteApi
-  , staticRouteApi
-  , class HasRouteApi
+  , RouteApi
   , routeApiId
-  , routeApiPath
   , routeApiParseSearch
   , decodeLoaderWire
   , RedirectTarget(..)
@@ -75,41 +68,28 @@ module TanStack.Router.Route
   , ErrorComponentProps
   , BeforeLoadContext
   , LoaderContext
-  , StaticHeadContext
   , HeadContext
-  , RouteLifecycle
-  , defaultLifecycle
-  , StaticRouteLifecycle
-  , defaultStaticLifecycle
-  , SplitRouteLifecycle
-  , defaultSplitLifecycle
-  , RootRouteConfig
-  , RootRouteFields
-  , defineRootRoute
-  , LocalizedRootRouteConfig
-  , defineLocalizedRootRoute
-  , StaticRouteConfig
-  , defineStaticRoute
-  , defineStaticRouteWithSearch
+  , ViewFields
+  , RouteFields
+  , Guard
+  , RouteConfig
+  , defaultRoute
+  , defineRoute
+  , SplitRouteConfig
+  , defaultSplitRoute
+  , defineSplitRoute
   , ClientOnlyRouteConfig
   , defineClientOnlyRoute
-  , RouteConfig
-  , defineRoute
-  , SearchRouteConfig
-  , defineRouteWithSearch
-  , ContextRouteConfig
-  , defineRouteWithContext
-  , SplitRouteConfig
-  , defineSplitRoute
-  , SplitSearchRouteConfig
-  , defineSplitRouteWithSearch
-  , SplitStaticRouteConfig
-  , defineSplitStaticRoute
+  , LayoutRouteConfig
+  , defaultLayoutRoute
+  , defineLayoutRoute
+  , RootRouteConfig
+  , defaultRootRoute
+  , defineRootRoute
   , RouteViewConfig
   , CompiledRouteView
+  , defaultRouteView
   , defineRouteView
-  , LayoutRouteConfig
-  , defineLayoutRoute
   , CompiledRouteSpec
   , runRouteOutcome
   , throwRedirect
@@ -119,8 +99,8 @@ module TanStack.Router.Route
 
 import Prelude
 
-import Control.Promise (Promise, fromAff)
-import Data.Maybe (Maybe(..))
+import Control.Promise (fromAff)
+import Data.Maybe (Maybe(..), maybe)
 import Data.Nullable (Nullable, toMaybe, toNullable)
 import Effect (Effect)
 import Effect.Aff (Aff)
@@ -132,6 +112,7 @@ import Foreign.Object as Object
 import Prim.Row (class Nub, class Union)
 import React.Basic (ReactComponent)
 import React.Basic.DOM (TrustedHtml)
+import Record as Record
 import TanStack.Router.ClientM (ClientM)
 import TanStack.Router.Locale (InstallLocales, LocaleRouting, Locales, Localization, RawLocalization, installLocales, localizationFromRaw, localizedHref)
 import TanStack.Router.Serializable (class PlainJson, class Wire, WireValue, fromWire, toPlainJson, toWire)
@@ -290,8 +271,8 @@ newtype RouteHandle (path :: Symbol) (params :: Row Type) (search :: Type) (pare
   RouteHandle
     { path :: String
     , routeId :: String
+    , search :: Maybe (SearchCodec search)
     , parseSearch :: Foreign -> search
-    , serializeSearch :: search -> Foreign
     , ssrOverride :: Maybe Foreign
     }
 
@@ -317,16 +298,13 @@ routeParseSearch :: forall path params search ctx ssr. RouteHandle path params s
 routeParseSearch (RouteHandle r) = r.parseSearch
 
 routeSerializeSearch :: forall path params search ctx ssr. RouteHandle path params search ctx ssr -> search -> Foreign
-routeSerializeSearch (RouteHandle r) = r.serializeSearch
+routeSerializeSearch (RouteHandle r) = maybe (const emptySearch) _.serialize r.search
 
 routeSsrOverride :: forall path params search ctx ssr. RouteHandle path params search ctx ssr -> Maybe Foreign
 routeSsrOverride (RouteHandle r) = r.ssrOverride
 
 layoutId :: forall id params parentCtx ownCtx ssr. LayoutHandle id params parentCtx ownCtx ssr -> String
 layoutId (LayoutHandle r) = r.routeId
-
-layoutSsrOverride :: forall id params parentCtx ownCtx ssr. LayoutHandle id params parentCtx ownCtx ssr -> Maybe Foreign
-layoutSsrOverride (LayoutHandle r) = r.ssrOverride
 
 -- | Statically narrow a route's Selective SSR mode (`SSRFull -> SSRDataOnly -> SSRClientOnly`).
 -- | Attempting to widen a parent layout's SSR mode is a compile-time error.
@@ -356,8 +334,8 @@ unsafeRouteHandle :: forall path params ctx ssr. String -> String -> RouteHandle
 unsafeRouteHandle id p = RouteHandle
   { path: p
   , routeId: id
+  , search: Nothing
   , parseSearch: \_ -> unit
-  , serializeSearch: \_ -> unsafeCoerce {}
   , ssrOverride: Nothing
   }
 
@@ -371,8 +349,8 @@ unsafeRouteHandleWithSearch
 unsafeRouteHandleWithSearch id p codec = RouteHandle
   { path: p
   , routeId: id
+  , search: Just codec
   , parseSearch: codec.parse
-  , serializeSearch: codec.serialize
   , ssrOverride: Nothing
   }
 
@@ -383,74 +361,25 @@ unsafeLayoutHandle id = LayoutHandle
   , ssrOverride: Nothing
   }
 
--- | API handle for static (loader-less) routes.
--- | `useParams`, `useSearch`, and `useRouteContext` are available; `useLoaderData` is a compile error.
-newtype StaticRouteApi (path :: Symbol) (params :: Row Type) (search :: Type) (ctx :: Row Type) =
-  StaticRouteApi
+-- | Connects a route's component to the hooks that read its params, search, context and
+-- | loader data. A route without a loader has `Unit` loader data.
+newtype RouteApi (path :: Symbol) (params :: Row Type) (search :: Type) (ctx :: Row Type) (loaderData :: Type) =
+  RouteApi
     { routeId :: String
-    , path :: String
-    , parseSearch :: Foreign -> search
-    }
-
-type role StaticRouteApi nominal nominal nominal nominal
-
--- | API handle for routes with a loader.
--- | Carries route ID, path, search parser, context row, and `fromWire` decoder.
-newtype LoadedRouteApi (path :: Symbol) (params :: Row Type) (search :: Type) (ctx :: Row Type) (loaderData :: Type) =
-  LoadedRouteApi
-    { routeId :: String
-    , path :: String
     , parseSearch :: Foreign -> search
     , decode :: WireValue -> loaderData
     }
 
-type role LoadedRouteApi nominal nominal nominal nominal nominal
+type role RouteApi nominal nominal nominal nominal nominal
 
--- | Construct a `StaticRouteApi` from a `RouteHandle` (used by split `*View.purs` routes).
-staticRouteApi
-  :: forall path params search ctx ssr
-   . RouteHandle path params search ctx ssr
-  -> StaticRouteApi path params search ctx
-staticRouteApi h = StaticRouteApi
-  { routeId: routeId h
-  , path: routePath h
-  , parseSearch: routeParseSearch h
-  }
+routeApiId :: forall path params search ctx loaderData. RouteApi path params search ctx loaderData -> String
+routeApiId (RouteApi r) = r.routeId
 
--- The decoder must be fixed by the loader, never selected by a view.
-loadedRouteApi
-  :: forall path params search ctx ssr loaderData
-   . Wire loaderData
-  => RouteHandle path params search ctx ssr
-  -> LoadedRouteApi path params search ctx loaderData
-loadedRouteApi h = LoadedRouteApi
-  { routeId: routeId h
-  , path: routePath h
-  , parseSearch: routeParseSearch h
-  , decode: fromWire
-  }
+routeApiParseSearch :: forall path params search ctx loaderData. RouteApi path params search ctx loaderData -> Foreign -> search
+routeApiParseSearch (RouteApi r) = r.parseSearch
 
-class HasRouteApi api (path :: Symbol) (params :: Row Type) (search :: Type) (ctx :: Row Type) | api -> path params search ctx where
-  routeApiId :: api -> String
-  routeApiPath :: api -> String
-  routeApiParseSearch :: api -> Foreign -> search
-
-instance HasRouteApi (StaticRouteApi path params search ctx) path params search ctx where
-  routeApiId (StaticRouteApi r) = r.routeId
-  routeApiPath (StaticRouteApi r) = r.path
-  routeApiParseSearch (StaticRouteApi r) = r.parseSearch
-
-instance HasRouteApi (LoadedRouteApi path params search ctx loaderData) path params search ctx where
-  routeApiId (LoadedRouteApi r) = r.routeId
-  routeApiPath (LoadedRouteApi r) = r.path
-  routeApiParseSearch (LoadedRouteApi r) = r.parseSearch
-
-decodeLoaderWire
-  :: forall path params search ctx loaderData
-   . LoadedRouteApi path params search ctx loaderData
-  -> WireValue
-  -> loaderData
-decodeLoaderWire (LoadedRouteApi r) = r.decode
+decodeLoaderWire :: forall path params search ctx loaderData. RouteApi path params search ctx loaderData -> WireValue -> loaderData
+decodeLoaderWire (RouteApi r) = r.decode
 
 -- | A validated redirect target (internal type-safe route, external URL, or forwarded server redirect).
 data RedirectTarget
@@ -584,15 +513,8 @@ type LoaderContext (params :: Row Type) (deps :: Type) (ctx :: Row Type) =
   , preload :: Boolean
   }
 
--- | Context passed to `head` and `headers` on static routes.
-type StaticHeadContext (params :: Row Type) (ctx :: Row Type) =
-  { params :: Record params
-  , context :: Record ctx
-  , localization :: Localization
-  }
-
--- | Context passed to `head` and `headers` on loaded routes.
--- | `loaderData` is `Maybe` because TanStack Router may invoke `head` on 404/error states.
+-- | Context passed to `head` and `headers`. `loaderData` is `Nothing` when the loader failed
+-- | or found nothing.
 type HeadContext (params :: Row Type) (ctx :: Row Type) (loaderData :: Type) =
   { params :: Record params
   , loaderData :: Maybe loaderData
@@ -609,7 +531,7 @@ foreign import data CompiledRouteView :: Type
 -- Run a component factory at most once, on first render. Running it at import would let
 -- one route that reads `window` break every page of the app.
 foreign import once_ :: forall p. Effect (ReactComponent p) -> Effect (ReactComponent p)
-foreign import clientOnce_ :: ClientM (ReactComponent {}) -> Effect (ReactComponent {})
+foreign import onClient_ :: ClientM (ReactComponent {}) -> Effect (ReactComponent {})
 foreign import isAborted_ :: EffectFn1 AbortSignal Boolean
 foreign import onAbort_ :: EffectFn2 AbortSignal (Effect Unit) (Effect Unit)
 foreign import throwRedirect :: forall r a. Record r -> Effect a
@@ -647,488 +569,201 @@ formatHeadMeta h =
     , scripts: h.scripts
     }
 
-compileRootHead
-  :: Maybe (Localization -> Effect HeadMeta)
-  -> Nullable ({ raw :: RawLocalization } -> Effect RawHead)
-compileRootHead = toNullable <<< map \fn { raw } -> formatHeadMeta <$> fn (localizationFromRaw raw)
-
 type RawHeadContext params =
   { params :: Record params, loaderData :: Nullable WireValue, context :: WireValue, raw :: RawLocalization }
 
-compileStatic
-  :: forall params ctx a
-   . Wire (Record ctx)
-  => Maybe (StaticHeadContext params ctx -> a)
-  -> Nullable (RawHeadContext params -> a)
-compileStatic = toNullable <<< map \fn raw ->
-  fn { params: raw.params, context: fromWire raw.context, localization: localizationFromRaw raw.raw }
-
-compileStaticHead
-  :: forall params ctx
-   . Wire (Record ctx)
-  => Maybe (StaticHeadContext params ctx -> Effect HeadMeta)
-  -> Nullable (RawHeadContext params -> Effect RawHead)
-compileStaticHead = compileStatic <<< map (map formatHeadMeta <<< _)
-
-compileLoaded
-  :: forall params ctx loaderData a
-   . Wire (Record ctx)
-  => Wire loaderData
-  => Maybe (HeadContext params ctx loaderData -> a)
-  -> Nullable (RawHeadContext params -> a)
-compileLoaded = toNullable <<< map \fn raw ->
-  fn
-    { params: raw.params
-    , loaderData: map fromWire (toMaybe raw.loaderData)
-    , context: fromWire raw.context
-    , localization: localizationFromRaw raw.raw
-    }
-
-compileLoadedHead
+headContext
   :: forall params ctx loaderData
    . Wire (Record ctx)
   => Wire loaderData
-  => Maybe (HeadContext params ctx loaderData -> Effect HeadMeta)
-  -> Nullable (RawHeadContext params -> Effect RawHead)
-compileLoadedHead = compileLoaded <<< map (map formatHeadMeta <<< _)
+  => RawHeadContext params
+  -> HeadContext params ctx loaderData
+headContext raw =
+  { params: raw.params
+  , loaderData: map fromWire (toMaybe raw.loaderData)
+  , context: fromWire raw.context
+  , localization: localizationFromRaw raw.raw
+  }
 
--- | Optional lifecycle hooks for single-file loaded routes.
-type RouteLifecycle (params :: Row Type) (search :: Type) (ctx :: Row Type) (loaderData :: Type) =
-  { beforeLoad :: Maybe (BeforeLoadContext params search ctx -> Aff (RouteOutcome Unit))
-  , head :: Maybe (HeadContext params ctx loaderData -> Effect HeadMeta)
-  , headers :: Maybe (HeadContext params ctx loaderData -> Object String)
+-- | What a route shows.
+type ViewFields component r =
+  ( component :: component
   , pendingComponent :: Maybe (Effect (ReactComponent {}))
-  , pendingMs :: Maybe Int
-  , pendingMinMs :: Maybe Int
-  , staleTime :: Maybe Int
-  , gcTime :: Maybe Int
   , notFoundComponent :: Maybe (Effect (ReactComponent {}))
   , errorComponent :: Maybe (Effect (ReactComponent ErrorComponentProps))
-  }
+  | r
+  )
 
-defaultLifecycle :: forall params search ctx loaderData. RouteLifecycle params search ctx loaderData
-defaultLifecycle =
-  { beforeLoad: Nothing
-  , head: Nothing
-  , headers: Nothing
-  , pendingComponent: Nothing
-  , pendingMs: Nothing
-  , pendingMinMs: Nothing
-  , staleTime: Nothing
-  , gcTime: Nothing
-  , notFoundComponent: Nothing
-  , errorComponent: Nothing
-  }
-
--- | Optional lifecycle hooks for static (loader-less) routes.
-type StaticRouteLifecycle (params :: Row Type) (search :: Type) (ctx :: Row Type) =
-  { beforeLoad :: Maybe (BeforeLoadContext params search ctx -> Aff (RouteOutcome Unit))
-  , head :: Maybe (StaticHeadContext params ctx -> Effect HeadMeta)
-  , headers :: Maybe (StaticHeadContext params ctx -> Object String)
-  , pendingComponent :: Maybe (Effect (ReactComponent {}))
-  , pendingMs :: Maybe Int
-  , pendingMinMs :: Maybe Int
-  , staleTime :: Maybe Int
-  , gcTime :: Maybe Int
-  , notFoundComponent :: Maybe (Effect (ReactComponent {}))
-  , errorComponent :: Maybe (Effect (ReactComponent ErrorComponentProps))
-  }
-
-defaultStaticLifecycle :: forall params search ctx. StaticRouteLifecycle params search ctx
-defaultStaticLifecycle =
-  { beforeLoad: Nothing
-  , head: Nothing
-  , headers: Nothing
-  , pendingComponent: Nothing
-  , pendingMs: Nothing
-  , pendingMinMs: Nothing
-  , staleTime: Nothing
-  , gcTime: Nothing
-  , notFoundComponent: Nothing
-  , errorComponent: Nothing
-  }
-
--- | Optional critical-chunk lifecycle hooks for code-split routes paired with `*View.purs`
--- | (UI components live exclusively in `*View.purs` so zero UI code enters the main chunk).
-type SplitRouteLifecycle (params :: Row Type) (search :: Type) (ctx :: Row Type) (loaderData :: Type) =
-  { beforeLoad :: Maybe (BeforeLoadContext params search ctx -> Aff (RouteOutcome Unit))
+-- | What a route does.
+-- |
+-- | - `beforeLoad` runs before the loaders. Use it to redirect or to answer "not found". In a
+-- |   layout it also returns the context for the layout and all pages in it.
+-- | - `loaderDeps` picks the part of the search that the loader uses. The loader only gets
+-- |   that part, and runs again only when it changes.
+type RouteFields beforeLoad (params :: Row Type) (search :: Type) (ctx :: Row Type) (deps :: Type) (loaderData :: Type) r =
+  ( beforeLoad :: beforeLoad
+  , loaderDeps :: search -> deps
+  , loader :: Maybe (LoaderContext params deps ctx -> Aff (RouteOutcome loaderData))
   , head :: Maybe (HeadContext params ctx loaderData -> Effect HeadMeta)
   , headers :: Maybe (HeadContext params ctx loaderData -> Object String)
   , pendingMs :: Maybe Int
   , pendingMinMs :: Maybe Int
   , staleTime :: Maybe Int
   , gcTime :: Maybe Int
+  | r
+  )
+
+-- | A `beforeLoad` that adds nothing to the context.
+type Guard params search ctx = Maybe (BeforeLoadContext params search ctx -> Aff (RouteOutcome Unit))
+
+type RouteConfig path params search ctx deps loaderData =
+  { | RouteFields (Guard params search ctx) params search ctx deps loaderData
+      (ViewFields (RouteApi path params search ctx loaderData -> Effect (ReactComponent {})) ())
   }
 
-defaultSplitLifecycle :: forall params search ctx loaderData. SplitRouteLifecycle params search ctx loaderData
-defaultSplitLifecycle =
-  { beforeLoad: Nothing
-  , head: Nothing
-  , headers: Nothing
-  , pendingMs: Nothing
-  , pendingMinMs: Nothing
-  , staleTime: Nothing
-  , gcTime: Nothing
-  }
-
-type RootRouteConfig = RootRouteFields (Effect HeadMeta)
-
--- | `RootRouteConfig` whose `head` receives the current language and page.
-type LocalizedRootRouteConfig = RootRouteFields (Localization -> Effect HeadMeta)
-
-type RootRouteFields head =
-  { component :: Effect (ReactComponent {})
+-- Each field has its own type variables, so that setting one leaves the others free.
+type DefaultFields beforeLoad search loader head headers r =
+  ( beforeLoad :: beforeLoad
+  , loaderDeps :: search -> Unit
+  , loader :: Maybe (loader -> Aff (RouteOutcome Unit))
   , head :: Maybe head
-  , headers :: Maybe (Effect (Object String))
-  , pendingComponent :: Maybe (Effect (ReactComponent {}))
-  , notFoundComponent :: Maybe (Effect (ReactComponent {}))
-  , errorComponent :: Maybe (Effect (ReactComponent ErrorComponentProps))
-  }
+  , headers :: Maybe headers
+  , pendingMs :: Maybe Int
+  , pendingMinMs :: Maybe Int
+  , staleTime :: Maybe Int
+  , gcTime :: Maybe Int
+  | r
+  )
 
--- | Define the root layout route (`Routes.Root`).
-defineRootRoute :: RootRouteConfig -> CompiledRouteSpec
-defineRootRoute cfg = defineLocalizedRootRoute (cfg { head = map const cfg.head })
+-- | The defaults for `defineRoute` and `defineClientOnlyRoute`. Set at least `component`.
+defaultRoute :: forall beforeLoad search loader head headers. { | DefaultFields (Maybe beforeLoad) search loader head headers (ViewFields Unit ()) }
+defaultRoute = Record.merge defaultSplitRoute defaultRouteView
 
--- | Define the root layout route with a `head` that depends on the language.
-defineLocalizedRootRoute :: LocalizedRootRouteConfig -> CompiledRouteSpec
-defineLocalizedRootRoute cfg = makeRouteOptions_
-  { routePath: "__root__"
-  , routeId: "__root__"
-  , component: once_ cfg.component
-  , head: compileRootHead cfg.head
-  , headers: toNullable cfg.headers
-  , pendingComponent: toNullable (map once_ cfg.pendingComponent)
-  , notFoundComponent: toNullable (map once_ cfg.notFoundComponent)
-  , errorComponent: toNullable (map once_ cfg.errorComponent)
-  }
-
-type StaticRouteConfig (path :: Symbol) (params :: Row Type) (search :: Type) (ctx :: Row Type) =
-  { component :: StaticRouteApi path params search ctx -> Effect (ReactComponent {})
-  , lifecycle :: StaticRouteLifecycle params search ctx
-  }
-
--- | Define a static route with no loader (`useLoaderData` is a compile error)
--- | and no search params (`search = Unit`).
-defineStaticRoute
-  :: forall path params ctx ssr
-   . Wire (Record ctx)
-  => RouteHandle path params Unit ctx ssr
-  -> StaticRouteConfig path params Unit ctx
-  -> CompiledRouteSpec
-defineStaticRoute handle cfg =
-  compileStaticRoute handle (routeSsrOverride handle) Nothing
-    (once_ (cfg.component (staticRouteApi handle))) cfg.lifecycle
-
--- | Define a static route with its paired `*Search.purs` codec and no loader.
-defineStaticRouteWithSearch
-  :: forall path params search ctx ssr
-   . Wire (Record ctx)
-  => RouteHandle path params search ctx ssr
-  -> StaticRouteConfig path params search ctx
-  -> CompiledRouteSpec
-defineStaticRouteWithSearch handle cfg =
-  compileStaticRoute handle (routeSsrOverride handle)
-    (Just (routeSerializeSearch handle <<< routeParseSearch handle))
-    (once_ (cfg.component (staticRouteApi handle))) cfg.lifecycle
-
-compileStaticRoute
-  :: forall path params search ctx ssr
-   . Wire (Record ctx)
-  => RouteHandle path params search ctx ssr
-  -> Maybe Foreign
-  -> Maybe (Foreign -> Foreign)
-  -> Effect (ReactComponent {})
-  -> StaticRouteLifecycle params search ctx
-  -> CompiledRouteSpec
-compileStaticRoute handle ssr validate component lc =
-  makeRouteOptions_
-    { routePath: routePath handle
-    , routeId: routeId handle
-    , component
-    , ssr: toNullable ssr
-    , validateSearch: toNullable validate
-    , beforeLoad: toNullable $ map (compileBeforeLoadUnit (routeParseSearch handle)) lc.beforeLoad
-    , loaderDeps: toNullable (Nothing :: Maybe (Foreign -> WireValue))
-    , loader: toNullable (Nothing :: Maybe (Foreign -> Effect (Promise WireValue)))
-    , head: compileStaticHead lc.head
-    , headers: compileStatic lc.headers
-    , pendingComponent: toNullable (map once_ lc.pendingComponent)
-    , pendingMs: toNullable lc.pendingMs
-    , pendingMinMs: toNullable lc.pendingMinMs
-    , staleTime: toNullable lc.staleTime
-    , gcTime: toNullable lc.gcTime
-    , notFoundComponent: toNullable (map once_ lc.notFoundComponent)
-    , errorComponent: toNullable (map once_ lc.errorComponent)
-    }
-
-type ClientOnlyRouteConfig (path :: Symbol) (params :: Row Type) (search :: Type) (ctx :: Row Type) =
-  { component :: StaticRouteApi path params search ctx -> ClientM (ReactComponent {})
-  , lifecycle :: StaticRouteLifecycle params search ctx
-  }
-
--- | Define a client-only (`ssr: false`) route whose component factory runs in `ClientM`.
--- | Statically requires `SSRClientOnly` (use `restrictSSR SSRClientOnly Routes.myRoute`),
--- | guaranteeing browser-only APIs can never run during SSR.
-defineClientOnlyRoute
-  :: forall path params search ctx
-   . Wire (Record ctx)
-  => RouteHandle path params search ctx SSRClientOnly
-  -> ClientOnlyRouteConfig path params search ctx
-  -> CompiledRouteSpec
-defineClientOnlyRoute handle cfg =
-  compileStaticRoute handle (Just (staticSsrToRaw SSRClientOnly)) Nothing
-    (clientOnce_ (cfg.component (staticRouteApi handle))) cfg.lifecycle
-
-type RouteConfig (path :: Symbol) (params :: Row Type) (ctx :: Row Type) (loaderData :: Type) =
-  { component :: LoadedRouteApi path params Unit ctx loaderData -> Effect (ReactComponent {})
-  , loader :: LoaderContext params Unit ctx -> Aff (RouteOutcome loaderData)
-  , lifecycle :: RouteLifecycle params Unit ctx loaderData
-  }
-
--- | Define a loaded route with no search params (`search = Unit`) and zero unnecessary `loaderDeps`.
+-- | Define a page.
 defineRoute
-  :: forall path params ctx ssr loaderData
+  :: forall path params search ctx ssr deps loaderData
    . Wire (Record ctx)
+  => Wire deps
   => Wire loaderData
-  => RouteHandle path params Unit ctx ssr
-  -> RouteConfig path params ctx loaderData
+  => RouteHandle path params search ctx ssr
+  -> RouteConfig path params search ctx deps loaderData
   -> CompiledRouteSpec
 defineRoute handle cfg =
-  let
-    split = defineSplitRoute handle { loader: cfg.loader, lifecycle: criticalLifecycle cfg.lifecycle }
-  in
-    attachView split.route (cfg.component split.api) cfg.lifecycle
+  withView_ (compileRoute handle cfg.beforeLoad cfg) (defineRouteView (viewConfig (cfg.component (routeApi handle)) cfg))
 
--- | Loaded route with search params: `loaderDeps` selects ONLY the minimal cache key
--- | from `search`, and `loader` receives ONLY `deps` — making over-fetching and
--- | undeclared-search-dep bugs impossible at compile time.
-type SearchRouteConfig (path :: Symbol) (params :: Row Type) (search :: Type) (deps :: Type) (ctx :: Row Type) (loaderData :: Type) =
-  { component :: LoadedRouteApi path params search ctx loaderData -> Effect (ReactComponent {})
-  , loaderDeps :: search -> deps
-  , loader :: LoaderContext params deps ctx -> Aff (RouteOutcome loaderData)
-  , lifecycle :: RouteLifecycle params search ctx loaderData
+type SplitRouteConfig params search ctx deps loaderData =
+  { | RouteFields (Guard params search ctx) params search ctx deps loaderData () }
+
+-- | The defaults for `defineSplitRoute`. The components belong in the view module.
+defaultSplitRoute :: forall beforeLoad search loader head headers. { | DefaultFields (Maybe beforeLoad) search loader head headers () }
+defaultSplitRoute =
+  { beforeLoad: Nothing
+  , loaderDeps: \_ -> unit
+  , loader: Nothing
+  , head: Nothing
+  , headers: Nothing
+  , pendingMs: Nothing
+  , pendingMinMs: Nothing
+  , staleTime: Nothing
+  , gcTime: Nothing
   }
 
-defineRouteWithSearch
-  :: forall path params search deps ctx ssr loaderData
-   . Wire (Record ctx)
-  => Wire deps
-  => Wire loaderData
-  => RouteHandle path params search ctx ssr
-  -> SearchRouteConfig path params search deps ctx loaderData
-  -> CompiledRouteSpec
-defineRouteWithSearch handle cfg =
-  let
-    split = defineSplitRouteWithSearch handle
-      { loader: cfg.loader, loaderDeps: cfg.loaderDeps, lifecycle: criticalLifecycle cfg.lifecycle }
-  in
-    attachView split.route (cfg.component split.api) cfg.lifecycle
-
--- Single-file and split routes share one implementation of each loader.
-criticalLifecycle
-  :: forall params search ctx loaderData
-   . RouteLifecycle params search ctx loaderData
-  -> SplitRouteLifecycle params search ctx loaderData
-criticalLifecycle lc =
-  { beforeLoad: lc.beforeLoad
-  , head: lc.head
-  , headers: lc.headers
-  , pendingMs: lc.pendingMs
-  , pendingMinMs: lc.pendingMinMs
-  , staleTime: lc.staleTime
-  , gcTime: lc.gcTime
-  }
-
-attachView
-  :: forall r
-   . CompiledRouteSpec
-  -> Effect (ReactComponent {})
-  -> { pendingComponent :: Maybe (Effect (ReactComponent {}))
-     , notFoundComponent :: Maybe (Effect (ReactComponent {}))
-     , errorComponent :: Maybe (Effect (ReactComponent ErrorComponentProps))
-     | r
-     }
-  -> CompiledRouteSpec
-attachView route component lc = withView_ route $ defineRouteView
-  { component
-  , pendingComponent: lc.pendingComponent
-  , notFoundComponent: lc.notFoundComponent
-  , errorComponent: lc.errorComponent
-  }
-
-foreign import withView_ :: CompiledRouteSpec -> CompiledRouteView -> CompiledRouteSpec
-
--- | Route whose `beforeLoad` injects typed `addedCtx` into `loader`, `head`, `headers`, and component.
-type ContextRouteConfig (path :: Symbol) (params :: Row Type) (parentCtx :: Row Type) (addedCtx :: Row Type) (fullCtx :: Row Type) (loaderData :: Type) =
-  { beforeLoad :: BeforeLoadContext params Unit parentCtx -> Aff (RouteOutcome (Record addedCtx))
-  , loader :: LoaderContext params Unit fullCtx -> Aff (RouteOutcome loaderData)
-  , component :: LoadedRouteApi path params Unit fullCtx loaderData -> Effect (ReactComponent {})
-  , head :: Maybe (HeadContext params fullCtx loaderData -> Effect HeadMeta)
-  , headers :: Maybe (HeadContext params fullCtx loaderData -> Object String)
-  , pendingComponent :: Maybe (Effect (ReactComponent {}))
-  , pendingMs :: Maybe Int
-  , pendingMinMs :: Maybe Int
-  , staleTime :: Maybe Int
-  , gcTime :: Maybe Int
-  , notFoundComponent :: Maybe (Effect (ReactComponent {}))
-  , errorComponent :: Maybe (Effect (ReactComponent ErrorComponentProps))
-  }
-
-defineRouteWithContext
-  :: forall path params parentCtx addedCtx fullCtx ssr loaderData
-   . Union parentCtx addedCtx fullCtx
-  => Nub fullCtx fullCtx
-  => Wire (Record parentCtx)
-  => Wire (Record addedCtx)
-  => Wire (Record fullCtx)
-  => Wire loaderData
-  => RouteHandle path params Unit parentCtx ssr
-  -> ContextRouteConfig path params parentCtx addedCtx fullCtx loaderData
-  -> CompiledRouteSpec
-defineRouteWithContext handle cfg =
-  let
-    api = LoadedRouteApi
-      { routeId: routeId handle
-      , path: routePath handle
-      , parseSearch: routeParseSearch handle
-      , decode: fromWire
-      }
-  in
-    attachView (makeRouteOptions_
-      { routePath: routePath handle
-      , routeId: routeId handle
-      , ssr: toNullable (routeSsrOverride handle)
-      , validateSearch: toNullable (Nothing :: Maybe (Foreign -> Foreign))
-      , beforeLoad: compileContext cfg.beforeLoad
-      , loaderDeps: toNullable (Nothing :: Maybe (Foreign -> WireValue))
-      , loader: toNullable $ Just \ctx ->
-          fromAff (toWire <$> (cfg.loader (loaderContext unit ctx) >>= runRouteOutcome))
-      , head: compileLoadedHead cfg.head
-      , headers: compileLoaded cfg.headers
-      , pendingMs: toNullable cfg.pendingMs
-      , pendingMinMs: toNullable cfg.pendingMinMs
-      , staleTime: toNullable cfg.staleTime
-      , gcTime: toNullable cfg.gcTime
-      }) (cfg.component api) cfg
-
--- | Code-split loaded route (paired with a sibling `*View.purs` exporting `view`).
--- | Contains ZERO React UI imports so Vite/Rolldown puts 100% of the component chunk into a lazy bundle.
-type SplitRouteConfig (params :: Row Type) (ctx :: Row Type) (loaderData :: Type) =
-  { loader :: LoaderContext params Unit ctx -> Aff (RouteOutcome loaderData)
-  , lifecycle :: SplitRouteLifecycle params Unit ctx loaderData
-  }
-
+-- | Define a page whose components are in a `*View.purs` module next to it. The browser
+-- | loads that module when it first shows the page. Export both `route` and `api`, and use
+-- | `api` in the view.
 defineSplitRoute
-  :: forall path params ctx ssr loaderData
-   . Wire (Record ctx)
-  => Wire loaderData
-  => RouteHandle path params Unit ctx ssr
-  -> SplitRouteConfig params ctx loaderData
-  -> { route :: CompiledRouteSpec, api :: LoadedRouteApi path params Unit ctx loaderData }
-defineSplitRoute handle cfg =
-  let
-    lc = cfg.lifecycle
-  in
-    { api: loadedRouteApi handle
-    , route: makeRouteOptions_
-      { routePath: routePath handle
-      , routeId: routeId handle
-      , ssr: toNullable (routeSsrOverride handle)
-      , validateSearch: toNullable (Nothing :: Maybe (Foreign -> Foreign))
-      , beforeLoad: toNullable $ map (compileBeforeLoadUnit (\_ -> unit)) lc.beforeLoad
-      , loaderDeps: toNullable (Nothing :: Maybe (Foreign -> WireValue))
-      , loader: toNullable $ Just \ctx ->
-          fromAff (toWire <$> (cfg.loader (loaderContext unit ctx) >>= runRouteOutcome))
-      , head: compileLoadedHead lc.head
-      , headers: compileLoaded lc.headers
-      , pendingMs: toNullable lc.pendingMs
-      , pendingMinMs: toNullable lc.pendingMinMs
-      , staleTime: toNullable lc.staleTime
-      , gcTime: toNullable lc.gcTime
-      }
-    }
-
-type SplitSearchRouteConfig (params :: Row Type) (search :: Type) (deps :: Type) (ctx :: Row Type) (loaderData :: Type) =
-  { loaderDeps :: search -> deps
-  , loader :: LoaderContext params deps ctx -> Aff (RouteOutcome loaderData)
-  , lifecycle :: SplitRouteLifecycle params search ctx loaderData
-  }
-
-defineSplitRouteWithSearch
-  :: forall path params search deps ctx ssr loaderData
+  :: forall path params search ctx ssr deps loaderData
    . Wire (Record ctx)
   => Wire deps
   => Wire loaderData
   => RouteHandle path params search ctx ssr
-  -> SplitSearchRouteConfig params search deps ctx loaderData
-  -> { route :: CompiledRouteSpec, api :: LoadedRouteApi path params search ctx loaderData }
-defineSplitRouteWithSearch handle cfg =
-  let
-    lc = cfg.lifecycle
-  in
-    { api: loadedRouteApi handle
-    , route: makeRouteOptions_
-      { routePath: routePath handle
-      , routeId: routeId handle
-      , ssr: toNullable (routeSsrOverride handle)
-      , validateSearch: toNullable $ Just (\raw -> routeSerializeSearch handle (routeParseSearch handle raw))
-      , beforeLoad: toNullable $ map (compileBeforeLoadUnit (routeParseSearch handle)) lc.beforeLoad
-      , loaderDeps: toNullable $ Just (\rawSearch -> toWire (cfg.loaderDeps (routeParseSearch handle rawSearch)))
-      , loader: toNullable $ Just \ctx ->
-          fromAff
-            ( toWire <$>
-                (cfg.loader (loaderContext (fromWire ctx.deps) ctx) >>= runRouteOutcome)
-            )
-      , head: compileLoadedHead lc.head
-      , headers: compileLoaded lc.headers
-      , pendingMs: toNullable lc.pendingMs
-      , pendingMinMs: toNullable lc.pendingMinMs
-      , staleTime: toNullable lc.staleTime
-      , gcTime: toNullable lc.gcTime
-      }
-    }
+  -> SplitRouteConfig params search ctx deps loaderData
+  -> { route :: CompiledRouteSpec, api :: RouteApi path params search ctx loaderData }
+defineSplitRoute handle cfg = { route: compileRoute handle cfg.beforeLoad cfg, api: routeApi handle }
 
-type SplitStaticRouteConfig (params :: Row Type) (ctx :: Row Type) =
-  { beforeLoad :: Maybe (BeforeLoadContext params Unit ctx -> Aff (RouteOutcome Unit))
-  , head :: Maybe (StaticHeadContext params ctx -> Effect HeadMeta)
-  , headers :: Maybe (StaticHeadContext params ctx -> Object String)
-  , pendingMs :: Maybe Int
-  , pendingMinMs :: Maybe Int
-  , staleTime :: Maybe Int
-  , gcTime :: Maybe Int
+type ClientOnlyRouteConfig path params search ctx deps loaderData =
+  { | RouteFields (Guard params search ctx) params search ctx deps loaderData
+      (ViewFields (RouteApi path params search ctx loaderData -> ClientM (ReactComponent {})) ())
   }
 
-defineSplitStaticRoute
-  :: forall path params ctx ssr
+-- | Define a page that only renders in the browser, so its component is made in `ClientM`.
+-- | It needs a handle narrowed with `restrictSSR SSRClientOnly`.
+defineClientOnlyRoute
+  :: forall path params search ctx deps loaderData
    . Wire (Record ctx)
-  => RouteHandle path params Unit ctx ssr
-  -> SplitStaticRouteConfig params ctx
+  => Wire deps
+  => Wire loaderData
+  => RouteHandle path params search ctx SSRClientOnly
+  -> ClientOnlyRouteConfig path params search ctx deps loaderData
   -> CompiledRouteSpec
-defineSplitStaticRoute handle cfg =
-  makeRouteOptions_
-    { routePath: routePath handle
-    , routeId: routeId handle
-    , ssr: toNullable (routeSsrOverride handle)
-    , validateSearch: toNullable (Nothing :: Maybe (Foreign -> Foreign))
-    , beforeLoad: toNullable $ map (compileBeforeLoadUnit (\_ -> unit)) cfg.beforeLoad
-    , loaderDeps: toNullable (Nothing :: Maybe (Foreign -> WireValue))
-    , loader: toNullable (Nothing :: Maybe (Foreign -> Effect (Promise WireValue)))
-    , head: compileStaticHead cfg.head
-    , headers: compileStatic cfg.headers
-    , pendingMs: toNullable cfg.pendingMs
-    , pendingMinMs: toNullable cfg.pendingMinMs
-    , staleTime: toNullable cfg.staleTime
-    , gcTime: toNullable cfg.gcTime
-    }
+defineClientOnlyRoute handle cfg =
+  withView_ (compileRoute handle cfg.beforeLoad cfg) (defineRouteView (viewConfig (onClient_ (cfg.component (routeApi handle))) cfg))
 
--- | Lazy UI view exported from a sibling `*View.purs` module for true code-splitting.
-type RouteViewConfig =
-  { component :: Effect (ReactComponent {})
-  , pendingComponent :: Maybe (Effect (ReactComponent {}))
-  , notFoundComponent :: Maybe (Effect (ReactComponent {}))
-  , errorComponent :: Maybe (Effect (ReactComponent ErrorComponentProps))
+type LayoutRouteConfig id params parentCtx ownCtx ctx deps loaderData =
+  { | RouteFields (BeforeLoadContext params Unit parentCtx -> Aff (RouteOutcome (Record ownCtx))) params Unit ctx deps loaderData
+      (ViewFields (RouteApi id params Unit ctx loaderData -> Effect (ReactComponent {})) ())
   }
 
+-- | The defaults for `defineLayoutRoute`. Set at least `component`, and `beforeLoad` if the
+-- | layout has a `*Context.purs` module.
+defaultLayoutRoute :: forall ctx search loader head headers. { | DefaultFields (ctx -> Aff (RouteOutcome {})) search loader head headers (ViewFields Unit ()) }
+defaultLayoutRoute = defaultRoute { beforeLoad = \_ -> pure (Ok {}) }
+
+-- | Define a layout around other pages (`Routes/Layout<Name>.purs`). `beforeLoad` must
+-- | return the record in the layout's `*Context.purs` module.
+defineLayoutRoute
+  :: forall id params parentCtx ownCtx ctx ssr deps loaderData
+   . Union parentCtx ownCtx ctx
+  => Nub ctx ctx
+  => Wire (Record parentCtx)
+  => Wire (Record ownCtx)
+  => Wire (Record ctx)
+  => Wire deps
+  => Wire loaderData
+  => LayoutHandle id params parentCtx ownCtx ssr
+  -> LayoutRouteConfig id params parentCtx ownCtx ctx deps loaderData
+  -> CompiledRouteSpec
+defineLayoutRoute (LayoutHandle r) cfg =
+  withView_ (compileRoute handle (Just cfg.beforeLoad) cfg) (defineRouteView (viewConfig (cfg.component (routeApi handle)) cfg))
+  where
+  handle :: RouteHandle id params Unit parentCtx ssr
+  handle = RouteHandle { path: r.routeId, routeId: r.routeId, search: Nothing, parseSearch: \_ -> unit, ssrOverride: r.ssrOverride }
+
+type RootRouteConfig =
+  { | ViewFields (Effect (ReactComponent {}))
+      ( head :: Maybe (Localization -> Effect HeadMeta)
+      , headers :: Maybe (Effect (Object String))
+      )
+  }
+
+-- | The defaults for `defineRootRoute`. Set at least `component`.
+defaultRootRoute :: { | ViewFields Unit (head :: Maybe (Localization -> Effect HeadMeta), headers :: Maybe (Effect (Object String))) }
+defaultRootRoute =
+  { component: unit
+  , pendingComponent: Nothing
+  , notFoundComponent: Nothing
+  , errorComponent: Nothing
+  , head: Nothing
+  , headers: Nothing
+  }
+
+-- | Define the document around every page (`Routes/Root.purs`).
+defineRootRoute :: RootRouteConfig -> CompiledRouteSpec
+defineRootRoute cfg = withView_
+  ( makeRouteOptions_
+      { head: toNullable $ cfg.head <#> \fn { raw } -> formatHeadMeta <$> fn (localizationFromRaw raw)
+      , headers: toNullable cfg.headers
+      }
+  )
+  (defineRouteView (viewConfig cfg.component cfg))
+
+type RouteViewConfig = { | ViewFields (Effect (ReactComponent {})) () }
+
+-- | The defaults for `defineRouteView`. Set at least `component`.
+defaultRouteView :: { | ViewFields Unit () }
+defaultRouteView = viewConfig unit defaultRootRoute
+
+-- | Define the components of a page made with `defineSplitRoute`, in its `*View.purs` module.
 defineRouteView :: RouteViewConfig -> CompiledRouteView
 defineRouteView cfg = makeRouteView_
   { component: once_ cfg.component
@@ -1137,48 +772,52 @@ defineRouteView cfg = makeRouteView_
   , errorComponent: toNullable (map once_ cfg.errorComponent)
   }
 
--- | Pathless layout route (`Routes/Layout<Name>.purs` -> `_<name>.tsx`).
--- | `beforeLoad` MUST produce `Record ownCtx` matching the layout's `*Context.purs` row,
--- | which is merged with `parentCtx` into `fullCtx` for the layout component and all child routes.
-type LayoutRouteConfig (id :: Symbol) (params :: Row Type) (parentCtx :: Row Type) (ownCtx :: Row Type) (fullCtx :: Row Type) =
-  { beforeLoad :: BeforeLoadContext params Unit parentCtx -> Aff (RouteOutcome (Record ownCtx))
-  , component :: StaticRouteApi id params Unit fullCtx -> Effect (ReactComponent {})
-  , head :: Maybe (StaticHeadContext params fullCtx -> Effect HeadMeta)
-  , headers :: Maybe (StaticHeadContext params fullCtx -> Object String)
-  , pendingComponent :: Maybe (Effect (ReactComponent {}))
-  , notFoundComponent :: Maybe (Effect (ReactComponent {}))
-  , errorComponent :: Maybe (Effect (ReactComponent ErrorComponentProps))
+viewConfig :: forall component other r. component -> { | ViewFields other r } -> { | ViewFields component () }
+viewConfig component cfg =
+  { component
+  , pendingComponent: cfg.pendingComponent
+  , notFoundComponent: cfg.notFoundComponent
+  , errorComponent: cfg.errorComponent
   }
 
-defineLayoutRoute
-  :: forall id params parentCtx ownCtx fullCtx ssr
-   . Union parentCtx ownCtx fullCtx
-  => Nub fullCtx fullCtx
-  => Wire (Record parentCtx)
-  => Wire (Record ownCtx)
-  => Wire (Record fullCtx)
-  => LayoutHandle id params parentCtx ownCtx ssr
-  -> LayoutRouteConfig id params parentCtx ownCtx fullCtx
+foreign import withView_ :: CompiledRouteSpec -> CompiledRouteView -> CompiledRouteSpec
+
+-- The loader decides the type of the loader data. A view can't choose it, so this isn't exported.
+routeApi
+  :: forall path params search parentCtx ctx ssr loaderData
+   . Wire loaderData
+  => RouteHandle path params search parentCtx ssr
+  -> RouteApi path params search ctx loaderData
+routeApi (RouteHandle r) = RouteApi { routeId: r.routeId, parseSearch: r.parseSearch, decode: fromWire }
+
+-- Router merges the records of `beforeLoad` and sends them to the browser, so each one is
+-- encoded first, and the merged record is decoded wherever it is used.
+compileRoute
+  :: forall path params search parentCtx added ctx ssr deps loaderData beforeLoad r
+   . Wire (Record parentCtx)
+  => Wire added
+  => Wire (Record ctx)
+  => Wire deps
+  => Wire loaderData
+  => RouteHandle path params search parentCtx ssr
+  -> Maybe (BeforeLoadContext params search parentCtx -> Aff (RouteOutcome added))
+  -> { | RouteFields beforeLoad params search ctx deps loaderData r }
   -> CompiledRouteSpec
-defineLayoutRoute handle cfg =
-  let
-    api = StaticRouteApi
-      { routeId: layoutId handle
-      , path: layoutId handle
-      , parseSearch: \_ -> unit
-      }
-  in
-    attachView (makeRouteOptions_
-      { routePath: layoutId handle
-      , routeId: layoutId handle
-      , ssr: toNullable (layoutSsrOverride handle)
-      , validateSearch: toNullable (Nothing :: Maybe (Foreign -> Foreign))
-      , beforeLoad: compileContext cfg.beforeLoad
-      , loaderDeps: toNullable (Nothing :: Maybe (Foreign -> WireValue))
-      , loader: toNullable (Nothing :: Maybe (Foreign -> Effect (Promise WireValue)))
-      , head: compileStaticHead cfg.head
-      , headers: compileStatic cfg.headers
-      }) (cfg.component api) cfg
+compileRoute (RouteHandle handle) beforeLoad cfg = makeRouteOptions_
+  { ssr: toNullable handle.ssrOverride
+  , validateSearch: toNullable $ handle.search <#> \codec -> codec.serialize <<< codec.parse
+  , beforeLoad: toNullable $ beforeLoad <#> \fn ctx ->
+      fromAff (toWire <$> (fn (beforeLoadContext handle.parseSearch ctx) >>= runRouteOutcome))
+  , loaderDeps: toWire <<< cfg.loaderDeps <<< handle.parseSearch
+  , loader: toNullable $ cfg.loader <#> \fn ctx ->
+      fromAff (toWire <$> (fn (loaderContext ctx) >>= runRouteOutcome))
+  , head: toNullable $ cfg.head <#> \fn ctx -> formatHeadMeta <$> fn (headContext ctx)
+  , headers: toNullable $ cfg.headers <#> \fn ctx -> fn (headContext ctx)
+  , pendingMs: toNullable cfg.pendingMs
+  , pendingMinMs: toNullable cfg.pendingMinMs
+  , staleTime: toNullable cfg.staleTime
+  , gcTime: toNullable cfg.gcTime
+  }
 
 type RawBeforeLoad params =
   { params :: Record params
@@ -1202,28 +841,17 @@ type RawLoader params =
 loaderContext
   :: forall params deps ctx
    . Wire (Record ctx)
-  => deps
-  -> RawLoader params
+  => Wire deps
+  => RawLoader params
   -> LoaderContext params deps ctx
-loaderContext deps ctx =
+loaderContext ctx =
   { params: ctx.params
-  , deps
+  , deps: fromWire ctx.deps
   , context: fromWire ctx.context
   , localization: localizationFromRaw ctx.raw
   , signal: ctx.signal
   , preload: ctx.preload
   }
-
--- Router merges and dehydrates these records. Encode each contribution
--- before it reaches Router and decode the merged context at each consumer.
-compileContext
-  :: forall params parent own
-   . Wire (Record parent)
-  => Wire (Record own)
-  => (BeforeLoadContext params Unit parent -> Aff (RouteOutcome (Record own)))
-  -> RawBeforeLoad params
-  -> Effect (Promise WireValue)
-compileContext fn raw = fromAff (toWire <$> (fn (beforeLoadContext (const unit) raw) >>= runRouteOutcome))
 
 beforeLoadContext
   :: forall params search ctx
@@ -1240,13 +868,3 @@ beforeLoadContext parseSearch ctx =
   , signal: ctx.signal
   , preload: ctx.preload
   }
-
-compileBeforeLoadUnit
-  :: forall params search ctx
-   . Wire (Record ctx)
-  => (Foreign -> search)
-  -> (BeforeLoadContext params search ctx -> Aff (RouteOutcome Unit))
-  -> RawBeforeLoad params
-  -> Effect (Promise Unit)
-compileBeforeLoadUnit parseSearch fn ctx =
-  fromAff (fn (beforeLoadContext parseSearch ctx) >>= runRouteOutcome)

@@ -117,7 +117,7 @@ function routeSource(source) {
 export function validateRouteHandleBinding(srcText, route) {
   if (route.isRoot) return;
   const defineRe =
-    /\b(defineRoute|defineRouteWithSearch|defineRouteWithContext|defineStaticRoute|defineStaticRouteWithSearch|defineClientOnlyRoute|defineSplitRoute|defineSplitRouteWithSearch|defineSplitStaticRoute|defineLayoutRoute|defineApiRoute|defineApiRouteWithMiddleware)\s+(?:\(\s*(?:[A-Za-z0-9_.]*\.)?(?:restrictSSR|restrictLayoutSSR)\s+([A-Za-z0-9_.]+)\s+(?:[A-Za-z0-9_]+\.)*([a-z][A-Za-z0-9_']*)\s*\)|(?:[A-Za-z0-9_]+\.)*([a-z][A-Za-z0-9_']*))/g;
+    /\b(defineRoute|defineSplitRoute|defineClientOnlyRoute|defineLayoutRoute|defineApiRoute)\s+(?:\(\s*(?:[A-Za-z0-9_.]*\.)?(?:restrictSSR|restrictLayoutSSR)\s+([A-Za-z0-9_.]+)\s+(?:[A-Za-z0-9_]+\.)*([a-z][A-Za-z0-9_']*)\s*\)|(?:[A-Za-z0-9_]+\.)*([a-z][A-Za-z0-9_']*))/g;
   let mode;
   let matches = 0;
   let match;
@@ -144,36 +144,24 @@ export function validateRouteHandleBinding(srcText, route) {
 }
 
 /**
- * Detect whether a single-file static route has no critical-chunk hooks (no loader,
- * beforeLoad, validateSearch, head, headers, ssr, pendingMs, staleTime, gcTime).
- * Pure component-only static routes can be imported exclusively inside `RouteComponent`
- * so TanStack Router's `autoCodeSplitting` moves 100% of the route into a lazy chunk.
+ * Whether a route is only `defineRoute Routes.x defaultRoute { component = ... }`. Its module
+ * is then used only inside `RouteComponent`, so TanStack Router can load all of it lazily.
  */
 function isPureComponentOnlyStaticRoute(srcText, route) {
   if (route.isRoot || route.isApi || route.isLayout || route.searchModule || route.viewModule) {
     return false;
   }
-  // Only optimize an unambiguous, direct record literal. A newline can be
-  // followed by a record update, so it never terminates a field on its own.
-  const binding = /^route\s*=\s*(?:\w+\.)?defineStaticRoute\s+(?:\w+\.)?\w+\s*\{/m.exec(srcText);
-  if (!binding || /\brestrictSSR\b/.test(srcText)) return false;
+  const binding = /^route\s*=\s*(?:\w+\.)?defineRoute\s+(?:\w+\.)?\w+\s+(?:\$\s*|\(\s*)?(?:\w+\.)?defaultRoute\s*\{\s*component\s*=/m.exec(srcText);
+  if (!binding) return false;
   const body = srcText.slice(binding.index + binding[0].length);
   let depth = 0;
-  let start = 0;
-  const fields = [];
   for (let i = 0; i < body.length; i++) {
     const ch = body[i];
-    if (depth === 0 && (ch === "," || ch === "}")) {
-      fields.push(body.slice(start, i).trim());
-      if (ch === "}") {
-        return fields.length === 2 &&
-          fields.some((f) => /^component\s*:/.test(f)) &&
-          fields.some((f) => /^lifecycle\s*:\s*defaultStaticLifecycle$/.test(f)) &&
-          /^(?:[ \t\r]*$|[ \t\r]*\n(?:\s*$|[^\s]))/.test(body.slice(i + 1));
-      }
-      start = i + 1;
-    } else if ("{[(".includes(ch)) depth++;
-    else if ("}])".includes(ch)) depth--;
+    if ("{[(".includes(ch)) depth++;
+    else if (depth && "}])".includes(ch)) depth--;
+    else if (!depth && ch === ",") return false;
+    // Another record update could follow this one.
+    else if (!depth && ch === "}") return /^\s*\)?[ \t\r]*(?:\n\s*)*(?:$|\n\S)/.test(body.slice(i + 1));
   }
   return false;
 }

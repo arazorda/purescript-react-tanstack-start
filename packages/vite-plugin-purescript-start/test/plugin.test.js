@@ -41,15 +41,15 @@ describe("convention-based PureScript routes", () => {
 
       fs.writeFileSync(path.join(srcDir, "Routes/Root.purs"), "module Routes.Root where\nroute :: CompiledRouteSpec\n");
       fs.writeFileSync(path.join(srcDir, "Routes/IndexSearch.purs"), "module Routes.IndexSearch where\ntype Search = { q :: String }\n");
-      fs.writeFileSync(path.join(srcDir, "Routes/Index.purs"), "module Routes.Index where\nroute = defineRouteWithSearch Routes.index {}\n");
+      fs.writeFileSync(path.join(srcDir, "Routes/Index.purs"), "module Routes.Index where\nroute = defineRoute Routes.index {}\n");
       fs.writeFileSync(
         path.join(srcDir, "Routes/About.purs"),
-        "module Routes.About where\nroute = defineStaticRoute Routes.about { component: c, lifecycle: defaultStaticLifecycle }\n"
+        "module Routes.About where\nroute = defineRoute Routes.about defaultRoute { component = c }\n"
       );
       fs.writeFileSync(path.join(srcDir, "Routes/Posts/ParamPostId.purs"), "module Routes.Posts.ParamPostId where\nroute = defineSplitRoute Routes.postsPostId {}\n");
       fs.writeFileSync(
         path.join(srcDir, "Routes/Posts/ParamPostIdView.purs"),
-        "module Routes.Posts.ParamPostIdView where\nview = defineRouteView { component: c, pendingComponent: Nothing, notFoundComponent: Nothing, errorComponent: Nothing }\n"
+        "module Routes.Posts.ParamPostIdView where\nview = defineRouteView defaultRouteView { component = c }\n"
       );
       fs.writeFileSync(
         path.join(srcDir, "Routes/LayoutAuthenticatedContext.purs"),
@@ -61,7 +61,7 @@ describe("convention-based PureScript routes", () => {
       );
       fs.writeFileSync(
         path.join(srcDir, "Routes/LayoutAuthenticated/Dashboard.purs"),
-        "module Routes.LayoutAuthenticated.Dashboard where\nroute = defineStaticRoute Routes.layoutAuthenticatedDashboard {}\n"
+        "module Routes.LayoutAuthenticated.Dashboard where\nroute = defineRoute Routes.layoutAuthenticatedDashboard {}\n"
       );
       fs.writeFileSync(path.join(srcDir, "Routes/Api/Health.purs"), "module Routes.Api.Health where\napiRoute = defineApiRoute Routes.apiHealth {}\n");
 
@@ -146,7 +146,7 @@ describe("convention-based PureScript routes", () => {
   it("throws a loud build error on mismatched RouteHandle (including inside restrictSSR)", () => {
     expect(() =>
       validateRouteHandleBinding(
-        "module Routes.About where\nroute = defineStaticRoute Routes.index {}",
+        "module Routes.About where\nroute = defineRoute Routes.index {}",
         {
           isRoot: false,
           moduleName: "Routes.About",
@@ -227,20 +227,20 @@ describe("route generation regressions", () => {
     }
   }
 
-  it("keeps lifecycle updates despite line breaks, comments, and misleading literals", () => {
+  // A page that is loaded lazily as a whole can't have hooks that run before it loads.
+  it("finds every hook next to `component`", () => {
     fixture(({ route, sync, shims }) => {
-      for (const separator of [" ", "\n    ", " -- defaults\n    ", " {- nested {- comment -} -} "]) {
-        route("Guarded", `
--- lifecycle: defaultStaticLifecycle }
-text = "lifecycle: defaultStaticLifecycle }"
-route = defineStaticRoute Routes.guarded
-  { component: page
-  , lifecycle: defaultStaticLifecycle${separator}{ beforeLoad = Just guard }
-  }`);
+      for (const [config, lazy] of [
+        ['{ component = page "}, beforeLoad = Just" }', true],
+        ["{ component = \\_ -> page { title: a, list: [ b, c ] } -- , beforeLoad\n  }", true],
+        ["{ component = page, beforeLoad = Just guard }", false],
+        ["{ component = page }\n    { beforeLoad = Just guard }", false],
+        ["{ component = page } {- nested {- comment -} -} { beforeLoad = Just guard }", false],
+      ]) {
+        route("Guarded", `route = defineRoute Routes.guarded defaultRoute\n  ${config}\n\npage = 1`);
         sync();
         const shim = fs.readFileSync(path.join(shims, "guarded.tsx"), "utf8");
-        expect(shim).toContain("__psRoute.beforeLoad");
-        expect(shim).toContain("__psRoute.headers");
+        expect([config, !shim.includes("__psRoute.beforeLoad")]).toEqual([config, lazy]);
       }
     });
   });
@@ -249,8 +249,8 @@ route = defineStaticRoute Routes.guarded
     fixture(({ route, sync, src }) => {
       route("Blog", "route = defineRoute (restrictSSR SSRDataOnly Routes.blog) {}");
       route("Blog/LayoutAuth", "route = defineLayoutRoute (R.restrictLayoutSSR R.SSRClientOnly Routes.blogLayoutAuth) {}");
-      route("Blog/LayoutAuth/Posts", "route = defineStaticRoute Routes.blogLayoutAuthPosts {}");
-      route("Blog/LayoutAuth/Posts/Index", "route = defineStaticRoute Routes.blogLayoutAuthPostsIndex {}");
+      route("Blog/LayoutAuth/Posts", "route = defineRoute Routes.blogLayoutAuthPosts {}");
+      route("Blog/LayoutAuth/Posts/Index", "route = defineRoute Routes.blogLayoutAuthPostsIndex {}");
       sync();
       const handles = fs.readFileSync(path.join(src, "Generated/Routes.purs"), "utf8");
       expect(handles).toMatch(/blogLayoutAuth :: LayoutHandle .* SSRDataOnly\n/);
@@ -261,7 +261,7 @@ route = defineStaticRoute Routes.guarded
   it("refuses to guess the effective mode of an indirect parent", () => {
     fixture(({ route, sync }) => {
       route("Blog", "route = makePage (restrictSSR SSRClientOnly Routes.blog)");
-      route("Blog/Index", "route = defineStaticRoute Routes.blogIndex {}");
+      route("Blog/Index", "route = defineRoute Routes.blogIndex {}");
       expect(sync).toThrow(/Cannot infer SSR for Routes.Blog/);
     });
   });
@@ -279,7 +279,7 @@ route = defineStaticRoute Routes.guarded
 
   it("keeps a page whose name ends like a companion module", () => {
     fixture(({ route, sync, shims }) => {
-      route("UserSearch", "type Search = {}\nroute = defineStaticRoute Routes.userSearch {}");
+      route("UserSearch", "type Search = {}\nroute = defineRoute Routes.userSearch {}");
       sync();
       expect(fs.readdirSync(shims, { recursive: true }).join()).toMatch(/user/);
     });
@@ -287,8 +287,8 @@ route = defineStaticRoute Routes.guarded
 
   it("uses a view's pending component that isn't written as `Just`", () => {
     fixture(({ route, sync, shims }) => {
-      route("Page", "route = defineStaticRoute Routes.page {}");
-      route("PageView", "view = defineRouteView { component: page, pendingComponent: spinner, notFoundComponent:\n  Nothing }");
+      route("Page", "route = defineRoute Routes.page {}");
+      route("PageView", "view = defineRouteView defaultRouteView { component = page, pendingComponent = spinner, notFoundComponent =\n  Nothing }");
       sync();
       const shim = fs.readFileSync(path.join(shims, "page.tsx"), "utf8");
       expect(shim).toContain("pendingComponent");
@@ -303,7 +303,7 @@ route = defineStaticRoute Routes.guarded
       const generated = path.join(shims, "old.tsx");
       write(manual, "manual route");
       write(start, "manual entry");
-      route("Old", "route = defineStaticRoute Routes.old {}");
+      route("Old", "route = defineRoute Routes.old {}");
       sync();
       expect(fs.existsSync(generated)).toBe(true);
       fs.unlinkSync(path.join(src, "Routes/Old.purs"));
@@ -311,7 +311,7 @@ route = defineStaticRoute Routes.guarded
       expect(fs.existsSync(generated)).toBe(false);
       expect(fs.readFileSync(start, "utf8")).toBe("manual entry");
       expect(fs.readFileSync(manual, "utf8")).toBe("manual route");
-      route("Nested/Manual", "route = defineStaticRoute Routes.nestedManual {}");
+      route("Nested/Manual", "route = defineRoute Routes.nestedManual {}");
       expect(sync).toThrow(/Refusing to overwrite/);
       expect(fs.readFileSync(manual, "utf8")).toBe("manual route");
     });
