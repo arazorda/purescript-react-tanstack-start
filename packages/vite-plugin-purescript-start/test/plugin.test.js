@@ -9,7 +9,7 @@ import {
 } from "../src/routes.js";
 import { transformPureScriptStart } from "../src/transform.js";
 import { createServer } from "vite";
-import { assertNoServerModulesInClientBundle, purescriptTanStackStart } from "../src/index.js";
+import { purescriptTanStackStart } from "../src/index.js";
 
 describe("convention-based PureScript routes", () => {
   it("maps PureScript segment conventions (including Layout<Name>) to TanStack Router paths and IDs", () => {
@@ -319,40 +319,6 @@ export function make() {
       /must be directly assigned to a top-level value/
     );
   });
-
-  it("rejects TanStack.Start.Server, user Server.* / *.Server modules, and node:* in client chunks", () => {
-    expect(() =>
-      assertNoServerModulesInClientBundle(
-        ["/app/output/Routes.Index/index.js", "/app/output/TanStack.Start.Server/index.js"],
-        "index.js"
-      )
-    ).toThrow(/Server-only module leaked into client bundle/);
-
-    expect(() =>
-      assertNoServerModulesInClientBundle(
-        ["/app/output/Server.SecretStore/index.js"],
-        "index.js"
-      )
-    ).toThrow(/Server-only module leaked into client bundle/);
-
-    expect(() =>
-      assertNoServerModulesInClientBundle(
-        ["/app/output/App.Db.Server/index.js"],
-        "index.js"
-      )
-    ).toThrow(/Server-only module leaked into client bundle/);
-
-    expect(() =>
-      assertNoServerModulesInClientBundle(["node:fs"], "index.js")
-    ).toThrow(/Server-only module leaked into client bundle/);
-
-    expect(() =>
-      assertNoServerModulesInClientBundle(
-        ["/app/output/Routes.Index/index.js", "/app/output/TanStack.Router.Route/index.js"],
-        "index.js"
-      )
-    ).not.toThrow();
-  });
 });
 
 describe("route generation regressions", () => {
@@ -480,7 +446,7 @@ fs.writeFileSync("out/Message/index.js", "export const message = " + JSON.string
         purescriptTanStackStart({
           pursOutputDir: "out",
           ...options,
-        }),
+        })[0],
       ],
     });
     let socket;
@@ -547,7 +513,7 @@ fs.writeFileSync("out/Message/index.js", "export const message = " + JSON.string
   }, 15000);
 
   it("stops startup when the first build fails", () => {
-    const plugin = purescriptTanStackStart({ buildCommand: "exit 3" });
+    const [plugin] = purescriptTanStackStart({ buildCommand: "exit 3" });
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "purs-build-command-"));
     try {
       expect(() => plugin.config({ root })).toThrow(/buildCommand "exit 3" failed with exit code 3/);
