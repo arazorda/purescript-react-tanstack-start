@@ -13,11 +13,19 @@ import React.Basic.DOM as R
 import React.Basic.Hooks (reactComponent)
 import React.Basic.Hooks as React
 import TanStack.Router (CompiledRouteSpec, RouteOutcome(..), clientOnly, defaultRoute, defineRoute, useRouteContext)
-import TanStack.Start (getPublicEnv)
+import TanStack.Start (RequestMiddleware, continue, createRequestMiddleware, getPublicEnv, setResponseHeader, singleRequestMiddleware, withServerMiddleware)
 import Type.Proxy (Proxy(..))
 
+dashboardHeaderMiddleware :: RequestMiddleware () ()
+dashboardHeaderMiddleware =
+  createRequestMiddleware
+    { server: \{ next } -> do
+        setResponseHeader "x-dashboard-mw" "active"
+        continue (next {})
+    }
+
 route :: CompiledRouteSpec
-route = defineRoute Routes.layoutAuthenticatedDashboard defaultRoute
+route = withServerMiddleware (singleRequestMiddleware dashboardHeaderMiddleware) $ defineRoute Routes.layoutAuthenticatedDashboard defaultRoute
   { component = \api -> reactComponent "DashboardPage" \_ -> React.do
       ctx <- useRouteContext api
       pure $ R.div

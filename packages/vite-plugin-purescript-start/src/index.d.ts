@@ -1,0 +1,107 @@
+import type { PluginOption } from "vite";
+import type { tanstackStart } from "@tanstack/react-start/plugin/vite";
+
+export type TanStackStartOptions = NonNullable<Parameters<typeof tanstackStart>[0]>;
+
+export interface StrictOptions {
+  /** Module names or prefix globs (e.g. `"My.Module"`, `"Interop.*"`) allowed to use `foreign import` or `unsafe*`. */
+  allow?: string[];
+}
+
+export interface PureScriptTanStackStartOptions {
+  /** PureScript source directory relative to Vite root. Defaults to `"src"`. */
+  pursSrcDir?: string;
+  /** Compiled PureScript output directory relative to Vite root. Defaults to `<workspace>/output`. */
+  pursOutputDir?: string;
+  /** Generated TanStack Start shim directory relative to Vite root. Defaults to `".tanstack-purs"`. */
+  generatedDir?: string;
+  /** Spago workspace package to build (passed to `spago -p`). */
+  spagoPackage?: string;
+  /** Compile PureScript automatically in `vite dev` and `vite build`. Defaults to `true`. */
+  autoBuild?: boolean;
+  /** Custom shell command replacing `spago build` during `vite build` (runs in spago workspace). */
+  buildCommand?: string;
+  /** Stop on `foreign import`, `unsafe*`, and internal `TanStack.*` imports. Defaults to `true`. */
+  strict?: boolean | StrictOptions;
+  /**
+   * Stylesheets injected into the root `<head>` via Vite `?url` imports (local paths or package specifiers).
+   * When omitted, auto-discovers `styles.css` and `app.css` in `pursSrcDir`. Pass `[]` to disable.
+   */
+  stylesheets?: string[];
+  /** Options forwarded to `@tanstack/react-start`'s `tanstackStart()` Vite plugin. */
+  tanstackStart?: Omit<TanStackStartOptions, "srcDirectory">;
+}
+
+export interface RouteDescriptor {
+  moduleName: string;
+  absPath: string;
+  segments: string[];
+  handleName: string;
+  isRoot: boolean;
+  isLayout: boolean;
+  isApi: boolean;
+  routeId: string;
+  routePath: string;
+  tanstackRelFile: string;
+  params: string[];
+  searchModule: string | null;
+  viewModule:
+    | {
+        moduleName: string;
+        hasPending: boolean;
+        hasNotFound: boolean;
+        hasError: boolean;
+      }
+    | null;
+  ancestorContexts: Array<{
+    key: string;
+    moduleName: string;
+    isOpenRow: boolean;
+    hasSsrType: boolean;
+  }>;
+  ownContext: {
+    moduleName: string;
+    isOpenRow: boolean;
+    hasSsrType: boolean;
+  } | null;
+  hasCustomPattern: boolean;
+  pureStaticViewOnly: boolean;
+  ssrMode: string | null;
+}
+
+export interface SyncPureScriptRoutesOptions {
+  pursSrcDir: string;
+  pursOutputDir: string;
+  shimRoutesDir: string;
+  generatedPursFile?: string;
+  generatedRouterFile?: string;
+  generatedStartFile?: string;
+  stylesheets?: string[];
+  projectRoot?: string;
+  pursOnly?: boolean;
+}
+
+export function purescriptTanStackStart(
+  options?: PureScriptTanStackStartOptions
+): PluginOption[];
+
+export function scanPureScriptRoutes(pursSrcDir: string): RouteDescriptor[];
+
+export function syncPureScriptRoutes(
+  options: SyncPureScriptRoutesOptions
+): { routes: RouteDescriptor[]; pursChanged: boolean };
+
+export function validateRouteHandleBinding(
+  srcText: string,
+  route: Pick<RouteDescriptor, "isRoot" | "moduleName" | "absPath" | "handleName" | "routeId">
+): string | null;
+
+export function transformPureScriptStart(
+  code: string,
+  id: string
+): { code: string; map: unknown } | null;
+
+export function mergeImportProtection(
+  base: NonNullable<TanStackStartOptions["importProtection"]>,
+  override?: TanStackStartOptions["importProtection"]
+): NonNullable<TanStackStartOptions["importProtection"]>;

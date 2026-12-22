@@ -1,10 +1,9 @@
-module Start (startOptions, globalHeaderMiddleware) where
+module Start (startOptions, startContext, globalHeaderMiddleware) where
 
 import Prelude
 
-import Data.Maybe (Maybe(..))
 import TanStack.Router (SSRMode(..))
-import TanStack.Start (CompiledStartOptions, RequestMiddleware, continue, createRequestMiddleware, defaultStartOptions, defineStartOptions, setResponseHeader, singleRequestMiddleware)
+import TanStack.Start (CompiledStartOptions, RequestMiddleware, StartContext, continue, createRequestMiddleware, defaultStartOptions, defineStart, setResponseHeader, singleRequestMiddleware)
 
 globalHeaderMiddleware :: RequestMiddleware () ( globalMw :: Boolean )
 globalHeaderMiddleware =
@@ -14,10 +13,16 @@ globalHeaderMiddleware =
         continue (next { globalMw: true })
     }
 
-startOptions :: CompiledStartOptions
-startOptions = defineStartOptions
+start :: { options :: CompiledStartOptions, context :: StartContext ( globalMw :: Boolean ) ( globalMw :: Boolean ) }
+start = defineStart
   ( defaultStartOptions
       { defaultSsr = ModeSSRFull
-      , requestMiddleware = Just (singleRequestMiddleware globalHeaderMiddleware)
+      , requestMiddleware = singleRequestMiddleware globalHeaderMiddleware
       }
   )
+
+startOptions :: CompiledStartOptions
+startOptions = start.options
+
+startContext :: StartContext ( globalMw :: Boolean ) ( globalMw :: Boolean )
+startContext = start.context

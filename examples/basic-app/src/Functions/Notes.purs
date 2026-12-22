@@ -11,6 +11,9 @@ module Functions.Notes
   , setDemoSessionCookie
   , redirectToAboutFn
   , readServerEnvDemo
+  , exportNotesJsonRaw
+  , exportNotesCsv
+  , streamNoteLines
   ) where
 
 import Prelude
@@ -19,11 +22,12 @@ import Data.Array as Array
 import Data.Either (Either(..))
 import Data.Maybe (Maybe(..), isJust)
 import Data.String (trim)
+import Effect.Class (liftEffect)
 import Generated.Routes as Routes
 import Routes.LayoutAuthenticatedContext (SessionUser)
 import Server.SecretStore (Note, Post, appendNote, lookupPost, readNotes, readServerMeta)
-import TanStack.Router (redirectTo, safeFromWire)
-import TanStack.Start (FormData, FormValidator, FunctionMiddleware, GET(..), InputValidator, POST(..), ServerFn, composeMiddleware, continue, createFormServerFn, createFunctionMiddleware, createServerFn, getCookie, getServerEnv, readFormField, setCookie, setResponseHeader, singleMiddleware, throwServerRedirect)
+import TanStack.Router (createByteStream, redirectTo, safeFromWire)
+import TanStack.Start (FormData, FormValidator, FunctionMiddleware, GET(..), HttpStatus(..), InputValidator, POST(..), RawServerFn, RawStream, ServerFn, composeMiddleware, continue, createFormServerFn, createFunctionMiddleware, createRawServerFn, createServerFn, getCookie, getServerEnv, jsonResponse, rawTextStream, readFormField, setCookie, setResponseHeader, singleMiddleware, textResponse, throwServerRedirect)
 
 type NotesPayload =
   { notes :: Array Note
@@ -144,4 +148,35 @@ readServerEnvDemo :: ServerFn GET Unit Boolean
 readServerEnvDemo =
   createServerFn GET
     { handler: \_ -> isJust <$> getServerEnv "PS_DEMO_SERVER_SECRET"
+    }
+
+-- | Raw HTTP server function returning a JSON `ApiResponse`.
+exportNotesJsonRaw :: RawServerFn GET Unit
+exportNotesJsonRaw =
+  createRawServerFn GET
+    { handler: \_ -> do
+        notes <- readNotes
+        pure $ jsonResponse StatusOK { count: Array.length notes, kind: "raw-json" }
+    }
+
+-- | Raw HTTP server function with validated input returning CSV text.
+exportNotesCsv :: RawServerFn GET { label :: String }
+exportNotesCsv =
+  createRawServerFn GET
+    { inputValidator: safeFromWire
+    , handler: \{ data: input } -> do
+        notes <- readNotes
+        pure $ textResponse StatusOK ("label,count\n" <> input.label <> "," <> show (Array.length notes) <> "\n")
+    }
+
+-- | Server function returning a streaming `RawStream` (`ReadableStream<Uint8Array>`).
+streamNoteLines :: ServerFn GET Unit RawStream
+streamNoteLines =
+  createServerFn GET
+    { handler: \_ -> do
+        stream <- liftEffect $ createByteStream \{ enqueueText, close } -> do
+          liftEffect $ enqueueText "chunk-1\n"
+          liftEffect $ enqueueText "chunk-2\n"
+          liftEffect close
+        pure (rawTextStream stream)
     }

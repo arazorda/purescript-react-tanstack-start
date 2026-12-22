@@ -10,7 +10,7 @@ import {
 import { checkSources } from "../src/strict.js";
 import { transformPureScriptStart } from "../src/transform.js";
 import { createServer } from "vite";
-import { purescriptTanStackStart } from "../src/index.js";
+import { mergeImportProtection, purescriptTanStackStart } from "../src/index.js";
 
 describe("convention-based PureScript routes", () => {
   it("maps PureScript segment conventions (including Layout<Name>) to TanStack Router paths and IDs", () => {
@@ -39,7 +39,7 @@ describe("convention-based PureScript routes", () => {
       fs.mkdirSync(path.join(srcDir, "Routes/Api"), { recursive: true });
       fs.mkdirSync(path.join(srcDir, "Routes/LayoutAuthenticated"), { recursive: true });
 
-      fs.writeFileSync(path.join(srcDir, "Routes/Root.purs"), "module Routes.Root where\nroute :: CompiledRouteSpec\n");
+      fs.writeFileSync(path.join(srcDir, "Routes/Root.purs"), "module Routes.Root where\nroute = defineRootRoute Routes.root defaultRootRoute {}\n");
       fs.writeFileSync(path.join(srcDir, "Routes/IndexSearch.purs"), "module Routes.IndexSearch where\ntype Search = { q :: String }\n");
       fs.writeFileSync(path.join(srcDir, "Routes/Index.purs"), "module Routes.Index where\nroute = defineRoute Routes.index {}\n");
       fs.writeFileSync(
@@ -84,9 +84,10 @@ describe("convention-based PureScript routes", () => {
       const genPurs = fs.readFileSync(path.join(srcDir, "Generated/Routes.purs"), "utf8");
       expect(genPurs).toContain("import Routes.IndexSearch as SearchIndex");
       expect(genPurs).toContain("import Routes.LayoutAuthenticatedContext as CtxLayoutAuthenticated");
-      expect(genPurs).toContain('index :: RouteHandle "/" () SearchIndex.Search () SSRFull');
-      expect(genPurs).toContain('layoutAuthenticated :: LayoutHandle "/_authenticated" () () (CtxLayoutAuthenticated.Context ()) SSRFull');
-      expect(genPurs).toContain('layoutAuthenticatedDashboard :: RouteHandle "/dashboard" () Unit (CtxLayoutAuthenticated.Context ()) SSRFull');
+      expect(genPurs).toContain("root :: RootHandle Unit () SSRFull");
+      expect(genPurs).toContain('index :: RouteHandle "/" () SearchIndex.Search () () SSRFull');
+      expect(genPurs).toContain('layoutAuthenticated :: LayoutHandle "/_authenticated" () Unit () (CtxLayoutAuthenticated.Context ()) SSRFull');
+      expect(genPurs).toContain('layoutAuthenticatedDashboard :: RouteHandle "/dashboard" () Unit (CtxLayoutAuthenticated.Context ()) () SSRFull');
       expect(genPurs).toContain('unsafeRouteHandle "/_authenticated/dashboard" "/dashboard"');
 
       // Pure static route shim references __psRoute ONLY inside RouteComponent -> full lazy split
@@ -126,7 +127,9 @@ describe("convention-based PureScript routes", () => {
       });
       const customRouter = fs.readFileSync(path.join(tmp, ".tanstack-purs/router.js"), "utf8");
       expect(customRouter).toContain("Router/index.js");
-      expect(customRouter).toContain("notFoundMode: __psRouterOpts.notFoundMode");
+      expect(customRouter).toContain("notFoundMode: __opts.notFoundMode");
+      expect(customRouter).toContain('typeof __psRouterOpts === "function"');
+      expect(customRouter).toContain("__opts.ssrNonce()");
 
       expect(customRouter).toContain('["/about",false],["/",false],["/dashboard",false],["/api/health",true],["/posts/$postId",false]');
 
@@ -138,6 +141,130 @@ describe("convention-based PureScript routes", () => {
       const styledRootShim = fs.readFileSync(path.join(shimDir, "__root.tsx"), "utf8");
       expect(styledRootShim).toContain("styles.css?url");
       expect(styledRootShim).toContain('rel: "stylesheet"');
+      expect(styledRootShim).toContain("__psRoute.serverMiddleware");
+
+      // Explicit `stylesheets` supports local paths & bare package specifiers, and `[]` disables auto-discovery
+      fs.writeFileSync(path.join(srcDir, "index.css"), "h1 { color: red; }\n");
+      syncPureScriptRoutes({
+        pursSrcDir: srcDir,
+        pursOutputDir: outDir,
+        shimRoutesDir: shimDir,
+        stylesheets: ["src/index.css", "@fontsource/inter/index.css"],
+        projectRoot: tmp,
+      });
+      const customStyleShim = fs.readFileSync(path.join(shimDir, "__root.tsx"), "utf8");
+      expect(customStyleShim).toContain("index.css?url");
+      expect(customStyleShim).toContain('"@fontsource/inter/index.css?url"');
+      expect(customStyleShim).not.toContain("styles.css?url");
+
+      syncPureScriptRoutes({
+        pursSrcDir: srcDir,
+        pursOutputDir: outDir,
+        shimRoutesDir: shimDir,
+        stylesheets: [],
+        projectRoot: tmp,
+      });
+      const noStyleShim = fs.readFileSync(path.join(shimDir, "__root.tsx"), "utf8");
+      expect(noStyleShim).not.toContain("__psStyleLinks");
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("merges user tanstackStart.importProtection without dropping Server.* or node: guards", () => {
+    const base = {
+      behavior: "error",
+      include: [/output\//],
+      client: { specifiers: [/^node:/], files: ["**/*.server.*"] },
+    };
+    const merged = mergeImportProtection(base, {
+      client: { specifiers: ["my-secret-sdk"], files: ["**/db.*"] },
+    });
+    expect(merged.client.specifiers).toEqual([/^node:/, "my-secret-sdk"]);
+    expect(merged.client.files).toEqual(["**/*.server.*", "**/db.*"]);
+    expect(merged.include).toEqual([/output\//]);
+  });
+
+  it("validates the stylesheets plugin option", () => {
+    expect(() => purescriptTanStackStart({ stylesheets: "src/app.css" })).toThrow(/stylesheets must be an array/);
+    expect(() => purescriptTanStackStart({ stylesheets: [""] })).toThrow(/stylesheets must be an array/);
+  });
+
+  it("supports RootContext, path-bearing parent *Context, layout *Search, and explicit routePattern (dotted & breakout routes)", () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "purs-ts-v3-"));
+    try {
+      const srcDir = path.join(tmp, "src");
+      const outDir = path.join(tmp, "output");
+      const shimDir = path.join(tmp, ".tanstack-purs/routes");
+
+      fs.mkdirSync(path.join(srcDir, "Routes/Org/ParamOrgId"), { recursive: true });
+      fs.mkdirSync(path.join(srcDir, "Routes/LayoutApp"), { recursive: true });
+
+      fs.writeFileSync(path.join(srcDir, "Routes/RootContext.purs"), "module Routes.RootContext where\ntype Context (r :: Row Type) = ( theme :: String | r )\n");
+      fs.writeFileSync(path.join(srcDir, "Routes/Root.purs"), "module Routes.Root where\nroute = defineRootRoute Routes.root {}\n");
+      fs.writeFileSync(path.join(srcDir, "Routes/Org/ParamOrgIdContext.purs"), "module Routes.Org.ParamOrgIdContext where\ntype Context r = ( org :: String | r )\n");
+      fs.writeFileSync(path.join(srcDir, "Routes/Org/ParamOrgId.purs"), "module Routes.Org.ParamOrgId where\nroute = defineParentRoute (restrictSSR SSRDataOnly $ Routes.orgOrgId) {}\n");
+      fs.writeFileSync(path.join(srcDir, "Routes/Org/ParamOrgId/Settings.purs"), "module Routes.Org.ParamOrgId.Settings where\nroute = defineRoute Routes.orgOrgIdSettings {}\n");
+      fs.writeFileSync(path.join(srcDir, "Routes/LayoutAppSearch.purs"), "module Routes.LayoutAppSearch where\ntype Search = { tab :: String }\n");
+      fs.writeFileSync(path.join(srcDir, "Routes/LayoutApp.purs"), "module Routes.LayoutApp where\nroute = defineLayoutRoute Routes.layoutApp {}\n");
+      fs.writeFileSync(path.join(srcDir, "Routes/Robots.purs"), 'module Routes.Robots where\nroutePattern = "/robots.txt"\napiRoute = defineApiRoute Routes.robots {}\n');
+      fs.writeFileSync(path.join(srcDir, "Routes/DoubleDash.purs"), 'module Routes.DoubleDash where\nroutePattern = "/my--route.txt"\napiRoute = defineApiRoute Routes.doubleDash {}\n');
+      fs.writeFileSync(path.join(srcDir, "Routes/OgImage.purs"), 'module Routes.OgImage where\nroutePattern = "/og/$slug.png"\napiRoute = defineApiRoute Routes.ogImage {}\n');
+      fs.writeFileSync(path.join(srcDir, "Routes/PostsStandalone.purs"), 'module Routes.PostsStandalone where\nroutePattern = "/posts_/new"\nroute = defineRoute Routes.postsStandalone {}\n');
+      fs.writeFileSync(path.join(srcDir, "Routes/OrgCustomChild.purs"), 'module Routes.OrgCustomChild where\nroutePattern = "/org/$orgId/billing"\nroute = defineRoute Routes.orgCustomChild {}\n');
+      fs.writeFileSync(path.join(srcDir, "Routes/PathlessCustom.purs"), 'module Routes.PathlessCustom where\nroutePattern = "/_app/custom"\nroute = defineRoute Routes.pathlessCustom {}\n');
+
+      syncPureScriptRoutes({ pursSrcDir: srcDir, pursOutputDir: outDir, shimRoutesDir: shimDir });
+
+      const genPurs = fs.readFileSync(path.join(srcDir, "Generated/Routes.purs"), "utf8");
+      expect(genPurs).toContain("root :: RootHandle Unit (CtxRoot.Context ()) SSRFull");
+      expect(genPurs).toContain('orgOrgId :: RouteHandle "/org/$orgId" ( orgId :: String ) Unit (CtxRoot.Context ()) (CtxOrgParamOrgId.Context ()) SSRFull');
+      expect(genPurs).toContain('orgOrgIdSettings :: RouteHandle "/org/$orgId/settings" ( orgId :: String ) Unit (CtxRoot.Context (CtxOrgParamOrgId.Context ())) () SSRDataOnly');
+      expect(genPurs).toContain('orgCustomChild :: RouteHandle "/org/$orgId/billing" ( orgId :: String ) Unit (CtxRoot.Context (CtxOrgParamOrgId.Context ())) () SSRDataOnly');
+      expect(genPurs).toContain('layoutApp :: LayoutHandle "/_app" () SearchLayoutApp.Search (CtxRoot.Context ()) () SSRFull');
+      expect(genPurs).toContain('robots :: RouteHandle "/robots.txt" () Unit (CtxRoot.Context ()) () SSRFull');
+      expect(genPurs).toContain('doubleDash :: RouteHandle "/my--route.txt" () Unit (CtxRoot.Context ()) () SSRFull');
+      expect(genPurs).toContain('ogImage :: RouteHandle "/og/{$slug}.png" ( slug :: String ) Unit (CtxRoot.Context ()) () SSRFull');
+      expect(genPurs).toContain('postsStandalone :: RouteHandle "/posts/new" () Unit (CtxRoot.Context ()) () SSRFull');
+      expect(genPurs).toContain('unsafeRouteHandle "/posts_/new" "/posts/new"');
+      expect(genPurs).toContain('pathlessCustom :: RouteHandle "/custom" () Unit (CtxRoot.Context ()) () SSRFull');
+      expect(genPurs).toContain('unsafeRouteHandle "/_app/custom" "/custom"');
+
+      expect(fs.existsSync(path.join(shimDir, "robots[.]txt.tsx"))).toBe(true);
+      expect(fs.existsSync(path.join(shimDir, "my--route[.]txt.tsx"))).toBe(true);
+      expect(fs.existsSync(path.join(shimDir, "og/{$slug}[.]png.tsx"))).toBe(true);
+      expect(fs.existsSync(path.join(shimDir, "posts_/new.tsx"))).toBe(true);
+      expect(fs.existsSync(path.join(shimDir, "_app/custom.tsx"))).toBe(true);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects duplicate routePattern/routeId collisions and invalid Start.purs defineStart wiring", () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "purs-ts-v3-err-"));
+    try {
+      const srcDir = path.join(tmp, "src");
+      const outDir = path.join(tmp, "output");
+      const shimDir = path.join(tmp, ".tanstack-purs/routes");
+      fs.mkdirSync(path.join(srcDir, "Routes"), { recursive: true });
+      fs.writeFileSync(path.join(srcDir, "Routes/Index.purs"), "module Routes.Index where\nroute = defineRoute Routes.index {}\n");
+      fs.writeFileSync(path.join(srcDir, "Routes/Home.purs"), 'module Routes.Home where\nroutePattern = "/"\nroute = defineRoute Routes.home {}\n');
+      expect(() => syncPureScriptRoutes({ pursSrcDir: srcDir, pursOutputDir: outDir, shimRoutesDir: shimDir })).toThrow(/both map to route "\/"/);
+
+      fs.unlinkSync(path.join(srcDir, "Routes/Home.purs"));
+      fs.writeFileSync(
+        path.join(srcDir, "Start.purs"),
+        "module Start (startOptions, startContext) where\nimport TanStack.Start (defaultStartOptions, defineStart)\nstart = defineStart defaultStartOptions\nstartOptions = start.options\nstartContext = start.context\n"
+      );
+      expect(() => syncPureScriptRoutes({ pursSrcDir: srcDir, pursOutputDir: outDir, shimRoutesDir: shimDir })).not.toThrow();
+
+      fs.writeFileSync(
+        path.join(srcDir, "Start.purs"),
+        "module Start where\nimport TanStack.Start (defaultStartOptions, defineStart, defineStartOptions)\nfake = defineStart defaultStartOptions\nstartOptions = defineStartOptions defaultStartOptions\n"
+      );
+      expect(() => syncPureScriptRoutes({ pursSrcDir: srcDir, pursOutputDir: outDir, shimRoutesDir: shimDir })).toThrow(
+        /startOptions.*bound directly/
+      );
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
@@ -204,6 +331,34 @@ export function make() {
     expect(() => transformPureScriptStart(inline, "/app/output/Inline/index.js")).toThrow(
       /must be directly assigned to a top-level value/
     );
+  });
+
+  it("FAILS LOUDLY when createServerFn is assigned to a local variable inside a function", () => {
+    const localVar = `
+import * as TanStack_Start_ServerFn from "../TanStack.Start.ServerFn/index.js";
+export function make() {
+  var localFn = TanStack_Start_ServerFn.createServerFn(TanStack_Start_ServerFn.isHttpMethodGET)(wireString)(TanStack_Start_ServerFn.GET.value)({ handler: myHandler });
+  return localFn;
+}
+`;
+    expect(() => transformPureScriptStart(localVar, "/app/output/Local/index.js")).toThrow(
+      /must be directly assigned to a top-level value/
+    );
+  });
+
+  it("rewrites middleware with request?.signal fallback, serverFnMeta handlerType, and ignores POST-named Wire dicts", () => {
+    const src = `
+import * as TanStack_Start_ServerFn from "../TanStack.Start.ServerFn/index.js";
+import * as TanStack_Start_Middleware from "../TanStack.Start.Middleware/index.js";
+export var mwFn = TanStack_Start_Middleware.createFunctionMiddleware({ server: fnServer });
+export var mwReq = TanStack_Start_Middleware.createRequestMiddleware({ server: reqServer });
+export var getPost = TanStack_Start_ServerFn.createServerFn(TanStack_Start_ServerFn.isHttpMethodGET)(dictRow)(dictOpts)(POST.wireItem)(TanStack_Start_ServerFn.GET.value)({ handler: myHandler });
+`;
+    const { code } = transformPureScriptStart(src, "/app/output/Mw/index.js");
+    expect(code).toContain("signal ?? request?.signal ?? new AbortController().signal");
+    expect(code).toContain('serverFnMeta ? "serverFn" : "router"');
+    expect(code).toContain("new URL(request.url).pathname");
+    expect(code).toContain('createServerFn({ method: "GET" })');
   });
 });
 
@@ -343,6 +498,28 @@ describe("strict", () => {
     expect(() => check(`module Page where\n-- unsafeCoerce\n{- unsafeCoerce -}\nx = "unsafeCoerce" <> """unsafeCoerce"""\n`)).not.toThrow();
     expect(() => check("module Page where\nx = a --> unsafeCoerce b\n")).toThrow(/unsafeCoerce/);
   });
+
+  it("supports prefix globs in strict.allow, ignores record field access, and blocks qualified unsafe* & nested-comment bypasses & forged defineStart", () => {
+    const ffiModule = `module Interop.Charts where\nforeign import chart :: Int\n`;
+    expect(() => check(ffiModule)).toThrow(/foreign import chart/);
+    expect(() => check(ffiModule, { allow: ["Interop.*"] })).not.toThrow();
+    expect(() => check("module Page where\nx cfg = cfg.unsafeMode\ny f = (f 1).unsafeMode\nz = _.unsafeMode\n")).not.toThrow();
+
+    // Qualified module calls to unsafe* MUST be blocked
+    expect(() => check('module Page where\nimport React.Basic.DOM as R\nx = R.unsafeTrustedHtml "<script>"\n')).toThrow(/unsafeTrustedHtml/);
+    expect(() => check("module Page where\nimport Unsafe.Coerce as U\nx = U.unsafeCoerce 1\n")).toThrow(/unsafeCoerce/);
+    expect(() => check("module Page where\nx = Unsafe.Coerce.unsafeCoerce 1\n")).toThrow(/unsafeCoerce/);
+
+    // Nested block comment containing a quote MUST NOT hide live unsafeCoerce code
+    expect(() =>
+      check('module Page where\n{- {- -} " -}\nimport Unsafe.Coerce (unsafeCoerce)\nx = unsafeCoerce 1\ny = "ok"\n')
+    ).toThrow(/unsafeCoerce/);
+
+    // defineStart / defineStartWith are only allowed in module Start
+    expect(() => check("module Forged where\ns = defineStart defaultStartOptions\n")).toThrow(/defineStart/);
+    expect(() => check("module Forged where\ns = defineStartWith defaultStartOptions (\\_ -> noFunctionMiddleware)\n")).toThrow(/defineStartWith/);
+    expect(() => check("module Start where\ns = defineStart defaultStartOptions\n")).not.toThrow();
+  });
 });
 
 describe("development rebuilds", () => {
@@ -437,10 +614,12 @@ if (text !== "broken") {
     });
   }, 15000);
 
-  it("stops `vite build` when its buildCommand fails", async () => {
+  it("stops `vite build` when its buildCommand fails and retries on subsequent builds", async () => {
     const [plugin] = purescriptTanStackStart({ buildCommand: "exit 3" });
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "purs-build-command-"));
     try {
+      await expect(plugin.config({ root }, { command: "build" })).rejects.toThrow(/buildCommand "exit 3" failed with exit code 3/);
+      // Must NOT cache failed builds in builtKeys
       await expect(plugin.config({ root }, { command: "build" })).rejects.toThrow(/buildCommand "exit 3" failed with exit code 3/);
     } finally {
       fs.rmSync(root, { recursive: true, force: true });

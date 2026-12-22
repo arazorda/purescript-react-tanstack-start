@@ -9,11 +9,26 @@ function withPathname(url, pathname) {
 }
 
 // The router ignores case and a trailing slash.
+function escapeRegex(str) {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
 function pathPattern(path) {
   const source = path
     .split("/")
     .filter(Boolean)
-    .map((s) => (s === "$" ? "(?:/.*)?" : s.startsWith("$") ? "/[^/]+" : `/${s}`))
+    .map((s) => {
+      if (s === "$") return "(?:/.*)?";
+      if (s.includes("$")) {
+        return (
+          "/" +
+          s.replace(/\{\$[A-Za-z0-9_]+\}|\$[A-Za-z0-9_]+|[^${]+/g, (part) =>
+            part.startsWith("$") || part.startsWith("{$") ? "[^/]+" : escapeRegex(part)
+          )
+        );
+      }
+      return `/${escapeRegex(s)}`;
+    })
     .join("");
   return new RegExp(`^${source}/?$`, "i");
 }
@@ -49,10 +64,15 @@ export function installLocales_({ default: defaultCode, prefixed }) {
     const currentCode = () => {
       const base = basepath();
       const pathname = router.history.location.pathname;
-      const inBase =
-        base && pathname.toLowerCase().startsWith(`${base.toLowerCase()}/`)
-          ? pathname.slice(base.length)
-          : pathname;
+      const lowerPath = pathname.toLowerCase();
+      const lowerBase = base.toLowerCase();
+      const inBase = !base
+        ? pathname
+        : lowerPath === lowerBase
+          ? "/"
+          : lowerPath.startsWith(`${lowerBase}/`)
+            ? pathname.slice(base.length)
+            : pathname;
       return split(inBase)?.code ?? null;
     };
 

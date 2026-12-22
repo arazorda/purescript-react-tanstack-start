@@ -1,6 +1,11 @@
 -- | Reads form fields and connects React forms to form server functions.
 module TanStack.Start.FormData
   ( module Web.XHR.FormData
+  , newFormData
+  , appendFormField
+  , appendFormFile
+  , setFormField
+  , hasFormField
   , readFormField
   , readFormFields
   , readFormFile
@@ -14,14 +19,36 @@ import Prelude
 
 import Data.Array (head)
 import Data.Function.Uncurried (Fn2, runFn2)
-import Data.Maybe (Maybe)
+import Data.Maybe (Maybe(..))
 import Effect (Effect)
 import React.Basic.DOM.Events (preventDefault)
 import React.Basic.DOM.Form (FormStatus, unsafeUseFormStatus)
 import React.Basic.Events (EventHandler, SyntheticEvent, handler, unsafeEventFn)
 import React.Basic.Hooks (Hook, unsafeHook)
 import Web.File.File (File)
-import Web.XHR.FormData (FormData)
+import Web.File.File as File
+import Web.XHR.FormData (EntryName(..), FileName(..), FormData)
+import Web.XHR.FormData as XHRFormData
+
+-- | Create an empty `FormData`.
+newFormData :: Effect FormData
+newFormData = XHRFormData.new
+
+-- | Append a text field to `FormData`.
+appendFormField :: String -> String -> FormData -> Effect Unit
+appendFormField name value fd = XHRFormData.append (EntryName name) value fd
+
+-- | Append a `File` field to `FormData`, preserving its filename.
+appendFormFile :: String -> File -> FormData -> Effect Unit
+appendFormFile name file fd = XHRFormData.appendBlob (EntryName name) (File.toBlob file) (Just (FileName (File.name file))) fd
+
+-- | Set (replacing any existing values of) a text field on `FormData`.
+setFormField :: String -> String -> FormData -> Effect Unit
+setFormField name value fd = XHRFormData.set (EntryName name) value fd
+
+-- | Check whether `FormData` contains a field with the given name.
+hasFormField :: String -> FormData -> Effect Boolean
+hasFormField name fd = XHRFormData.has (EntryName name) fd
 
 -- | The first text value of a field.
 readFormField :: String -> FormData -> Maybe String

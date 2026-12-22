@@ -14,6 +14,168 @@ export function deferPromise_(promise) {
   return () => defer(promise);
 }
 
+let _textEncoder;
+let _textDecoder;
+const getTextEncoder = () => (_textEncoder ??= new TextEncoder());
+const getTextDecoder = () => (_textDecoder ??= new TextDecoder());
+
+export function utf8Encode(str) {
+  return getTextEncoder().encode(str);
+}
+
+export function utf8Decode(bytes) {
+  return getTextDecoder().decode(bytes);
+}
+
+export function formatSseEvent_(event) {
+  return (id) => (data) => {
+    let out = "";
+    if (event != null) out += `event: ${String(event).replace(/[\r\n]/g, "")}\n`;
+    if (id != null) out += `id: ${String(id).replace(/[\r\n\0]/g, "")}\n`;
+    for (const line of String(data).split(/\r\n|\r|\n/)) {
+      out += `data: ${line}\n`;
+    }
+    return `${out}\n`;
+  };
+}
+
+export function createByteStream_(startProducer) {
+  let closed = false;
+  let cancelFiber = null;
+  return new ReadableStream({
+    start(controller) {
+      const safeClose = () => {
+        if (!closed) {
+          closed = true;
+          cancelFiber = null;
+          try {
+            controller.close();
+          } catch {}
+        }
+      };
+      const safeError = (err) => {
+        if (!closed) {
+          closed = true;
+          cancelFiber = null;
+          try {
+            controller.error(err);
+          } catch {}
+        }
+      };
+      const ctrl = {
+        enqueue: (chunk) => () => {
+          if (!closed) {
+            try {
+              controller.enqueue(chunk);
+            } catch {
+              closed = true;
+            }
+          }
+        },
+        enqueueText: (text) => () => {
+          if (!closed) {
+            try {
+              controller.enqueue(getTextEncoder().encode(text));
+            } catch {
+              closed = true;
+            }
+          }
+        },
+        close: () => {
+          safeClose();
+        },
+        error: (err) => () => {
+          safeError(err);
+        },
+      };
+      cancelFiber = startProducer(ctrl)(safeClose)((err) => () => safeError(err))();
+    },
+    cancel() {
+      closed = true;
+      if (cancelFiber) {
+        const kill = cancelFiber;
+        cancelFiber = null;
+        kill();
+      }
+    },
+  });
+}
+
+export function readByteStreamChunks_(stream, onChunk) {
+  return (async () => {
+    const reader = stream.getReader();
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) onChunk(value)();
+      }
+    } catch (err) {
+      try {
+        await reader.cancel(err);
+      } catch {}
+      throw err;
+    } finally {
+      reader.releaseLock();
+    }
+  })();
+}
+
+export function readByteStreamText_(stream) {
+  return new Response(stream).text();
+}
+
+const ISO_DATE_RE =
+  /^(?:[+-]\d{6}|\d{4})-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
+
+export function jsDateToIso_(d) {
+  if (!(d instanceof Date) || Number.isNaN(d.getTime())) {
+    throw new RangeError("Cannot serialize invalid JSDate to ISO-8601 string");
+  }
+  return d.toISOString();
+}
+
+export function parseIsoJsDate_(mkLeft) {
+  return (mkRight) => (s) => {
+    if (typeof s !== "string" || !ISO_DATE_RE.test(s)) {
+      return mkLeft("Expected valid ISO date string");
+    }
+    const d = new Date(s);
+    return Number.isNaN(d.getTime()) ? mkLeft("Expected valid ISO date string") : mkRight(d);
+  };
+}
+
+export function bytesToBase64_(bytes) {
+  if (typeof Buffer !== "undefined") {
+    return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString("base64");
+  }
+  const parts = [];
+  for (let i = 0; i < bytes.length; i += 0x8000) {
+    parts.push(String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000)));
+  }
+  return btoa(parts.join(""));
+}
+
+export function base64ToBytes_(mkLeft) {
+  return (mkRight) => (str) => {
+    if (typeof str !== "string" || !/^[A-Za-z0-9+/]*={0,2}$/.test(str) || str.length % 4 !== 0) {
+      return mkLeft("Expected valid base64 string");
+    }
+    try {
+      if (typeof Buffer !== "undefined") {
+        const buf = Buffer.from(str, "base64");
+        return mkRight(new Uint8Array(buf));
+      }
+      const bin = atob(str);
+      const out = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+      return mkRight(out);
+    } catch {
+      return mkLeft("Expected valid base64 string");
+    }
+  };
+}
+
 export const wireNothing_ = { __ps: "N" };
 
 export function wireJust_(v) {
@@ -80,7 +242,12 @@ export function encodeObject_(toWireA) {
   return (obj) => {
     const out = {};
     for (const k of Object.keys(obj)) {
-      out[k] = toWireA(obj[k]);
+      Object.defineProperty(out, k, {
+        value: toWireA(obj[k]),
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
     }
     return out;
   };
@@ -91,10 +258,24 @@ export function decodeObject_(fromWireA) {
   return (obj) => {
     const out = {};
     for (const k of Object.keys(obj)) {
-      out[k] = fromWireA(obj[k]);
+      Object.defineProperty(out, k, {
+        value: fromWireA(obj[k]),
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
     }
     return out;
   };
+}
+
+function defineOwn(obj, key, value) {
+  Object.defineProperty(obj, key, {
+    value,
+    enumerable: true,
+    writable: true,
+    configurable: true,
+  });
 }
 
 export function encodeRecord_(entries) {
@@ -110,7 +291,7 @@ export function encodeRecord_(entries) {
     const out = {};
     for (let i = 0; i < entries.length; i++) {
       const { key, fn } = entries[i];
-      out[key] = fn(rec[key]);
+      defineOwn(out, key, fn(rec[key]));
     }
     return out;
   };
@@ -185,9 +366,15 @@ export function safeDecodeObject_(foldA) {
     }
     const out = {};
     for (const k of Object.keys(v)) {
+      if (k === "__proto__") return mkLeft("Forbidden key: __proto__");
       const r = unpackEither(foldA, decodeA(v[k]));
       if (!r.ok) return mkLeft(`.${k}: ${r.err}`);
-      out[k] = r.val;
+      Object.defineProperty(out, k, {
+        value: r.val,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
     }
     return mkRight(out);
   };
@@ -250,9 +437,10 @@ export function safeDecodeRecord_(foldVal) {
     const out = {};
     for (let i = 0; i < entries.length; i++) {
       const { key, fn } = entries[i];
-      const r = unpackEither(foldVal, fn(v[key]));
+      const rawField = Object.prototype.hasOwnProperty.call(v, key) ? v[key] : undefined;
+      const r = unpackEither(foldVal, fn(rawField));
       if (!r.ok) return mkLeft(`.${key}: ${r.err}`);
-      out[key] = r.val;
+      defineOwn(out, key, r.val);
     }
     return mkRight(out);
   };

@@ -1,12 +1,15 @@
-import { useMemo } from "react";
+import { useCallback, useMemo, useRef } from "react";
 import {
   useParams,
   useSearch,
   useRouteContext,
   useLoaderData,
   useMatch,
+  useMatchRoute,
   useNavigate,
   useLocation,
+  useRouterState,
+  useBlocker,
   useCanGoBack,
   useHydrated,
   useRouter,
@@ -14,6 +17,21 @@ import {
 
 // Decoding gives a new object. Give components the same one until the data changes.
 const useDecoded = (decode, from, raw) => useMemo(() => decode(raw), [from, raw]);
+
+function encodeNavOpts(encoders, opts) {
+  const out = { ...opts };
+  if ("search" in opts && "updateSearch" in opts) {
+    throw new Error("navigateWith: pass either `search` or `updateSearch`, not both.");
+  }
+  if ("search" in opts) {
+    out.search = encoders.serializeSearch(opts.search);
+  } else if ("updateSearch" in opts) {
+    const updater = opts.updateSearch;
+    delete out.updateSearch;
+    out.search = (prev) => encoders.serializeSearch(updater(encoders.parseSearch(prev)));
+  }
+  return out;
+}
 
 export function useParams_(from) {
   return useParams({ from });
@@ -50,12 +68,78 @@ export function useNavigate_() {
   return useNavigate();
 }
 
-export function navigate_(nav, opts) {
-  return nav(opts);
+export function navigateWith_(encoders, nav, opts) {
+  return nav(encodeNavOpts(encoders, opts));
 }
 
 export function useLocation_() {
   return useLocation();
+}
+
+export function useRouterState_(idle, pending) {
+  const state = useRouterState({
+    select: (s) => ({
+      status: s.status,
+      isLoading: s.isLoading,
+      location: s.location,
+    }),
+    structuralSharing: true,
+  });
+  return useMemo(
+    () => ({
+      status: state.status === "pending" ? pending : idle,
+      isLoading: Boolean(state.isLoading),
+      location: state.location,
+    }),
+    [state.status, state.isLoading, state.location, idle, pending]
+  );
+}
+
+export function useBlocker_(idle, mkBlocked, cfg) {
+  const shouldBlockRef = useRef(cfg.shouldBlock);
+  shouldBlockRef.current = cfg.shouldBlock;
+  const shouldBlockFn = useCallback(
+    ({ current, next, action }) =>
+      shouldBlockRef.current({
+        currentPathname: current?.pathname ?? "",
+        nextPathname: next?.pathname ?? "",
+        action: String(action ?? ""),
+      })(),
+    []
+  );
+  const blocker = useBlocker({
+    shouldBlockFn,
+    enableBeforeUnload: cfg.enableBeforeUnload,
+    disabled: cfg.disabled,
+    withResolver: true,
+  });
+  const status = blocker.status;
+  const currentPathname = blocker.current?.pathname ?? "";
+  const nextPathname = blocker.next?.pathname ?? "";
+  const action = String(blocker.action ?? "");
+  const proceed = blocker.proceed;
+  const reset = blocker.reset;
+  return useMemo(() => {
+    if (status === "blocked") {
+      return mkBlocked({
+        currentPathname,
+        nextPathname,
+        action,
+        proceed: () => proceed?.(),
+        reset: () => reset?.(),
+      });
+    }
+    return idle;
+  }, [status, currentPathname, nextPathname, action, proceed, reset, idle, mkBlocked]);
+}
+
+export function useMatchRoute_() {
+  return useMatchRoute();
+}
+
+export function matchRoute_(matcher, opts) {
+  const res = matcher(opts);
+  return res === false ? null : res;
 }
 
 export function useLocalization_() {
@@ -78,4 +162,28 @@ export function useRouter_() {
 
 export function invalidateRouter_(router) {
   return router.invalidate();
+}
+
+export function invalidateRouterWith_(router, opts) {
+  return router.invalidate(opts);
+}
+
+export function historyBack_(router) {
+  router.history.back();
+}
+
+export function historyForward_(router) {
+  router.history.forward();
+}
+
+export function historyGo_(router, n) {
+  router.history.go(n);
+}
+
+export function preloadRouteWith_(encoders, router, opts) {
+  return router.preloadRoute(encodeNavOpts(encoders, opts)).then(() => undefined);
+}
+
+export function clearCache_(router) {
+  router.clearCache();
 }

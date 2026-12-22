@@ -1,3 +1,4 @@
+import * as React from "react";
 import { redirect, notFound } from "@tanstack/react-router";
 
 export function isAborted_(signal) {
@@ -37,8 +38,34 @@ export function documentRedirect_(href) {
   return redirect({ href, reloadDocument: true });
 }
 
+export function encodeRedirectOpts_(serializeSearch) {
+  return (opts) => {
+    const out = { ...opts };
+    if ("search" in opts) {
+      out.search = serializeSearch(opts.search);
+    }
+    return out;
+  };
+}
+
 export function throwNotFound() {
   throw notFound();
+}
+
+export function throwNotFoundWith_(opts) {
+  return () => {
+    const payload = {};
+    if (opts.routeId != null) payload.routeId = opts.routeId;
+    if (opts.headers && Object.keys(opts.headers).length > 0) payload.headers = opts.headers;
+    throw notFound(payload);
+  };
+}
+
+export function errorMessage(err) {
+  if (err && typeof err === "object" && typeof err.message === "string") {
+    return err.message;
+  }
+  return String(err);
 }
 
 export function makeRouteOptions_(spec) {
@@ -54,6 +81,25 @@ export function once_(factory) {
   return () => (Component ??= factory());
 }
 
+export function wrapErrorComponent_(nothing) {
+  return (just) => (factory) => {
+    let Wrapped;
+    return () => {
+      if (!Wrapped) {
+        const Inner = factory();
+        Wrapped = function PureScriptErrorComponent(props) {
+          return React.createElement(Inner, {
+            error: props.error,
+            componentStack: props.componentStack != null ? just(props.componentStack) : nothing,
+            reset: props.reset,
+          });
+        };
+      }
+      return Wrapped;
+    };
+  };
+}
+
 const Nothing = () => null;
 
 export function onClient_(factory) {
@@ -62,4 +108,8 @@ export function onClient_(factory) {
 
 export function withView_(route) {
   return (view) => ({ ...route, ...view });
+}
+
+export function withShell_(shellComponent) {
+  return (route) => (shellComponent == null ? route : { ...route, shellComponent });
 }

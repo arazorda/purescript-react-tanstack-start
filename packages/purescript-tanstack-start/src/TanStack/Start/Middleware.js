@@ -18,6 +18,52 @@ export function responseAsNextResult_(webRes) {
   return webRes;
 }
 
+export function nextResultStatus_(res) {
+  return res && res.response && typeof res.response.status === "number"
+    ? res.response.status
+    : 0;
+}
+
+export function nextResultHeader_(name, res) {
+  if (!res || !res.response || !res.response.headers || typeof res.response.headers.get !== "function") {
+    return null;
+  }
+  return res.response.headers.get(name) ?? null;
+}
+
+function mutateNextResultHeader(res, op, name, value) {
+  if (!res || !res.response || !res.response.headers || typeof res.response.headers[op] !== "function") {
+    return;
+  }
+  try {
+    res.response.headers[op](name, value);
+  } catch (err) {
+    if (err instanceof TypeError) {
+      const headers = new Headers(res.response.headers);
+      headers[op](name, value);
+      res.response = new Response(res.response.body, {
+        status: res.response.status,
+        statusText: res.response.statusText,
+        headers,
+      });
+    } else {
+      throw err;
+    }
+  }
+}
+
+export function setNextResultHeader_(name, value, res) {
+  mutateNextResultHeader(res, "set", name, value);
+}
+
+export function appendNextResultHeader_(name, value, res) {
+  mutateNextResultHeader(res, "append", name, value);
+}
+
+export function withServerMiddleware_(middleware) {
+  return (route) => ({ ...route, serverMiddleware: middleware });
+}
+
 export function notRewritten(name) {
   throw new Error(`${name} only works in a build with vite-plugin-purescript-start.`);
 }

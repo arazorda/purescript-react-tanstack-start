@@ -7,10 +7,18 @@ module TanStack.Router.Serializable
   ( WireValue
   , Deferred
   , defer
+  , ByteStream
+  , utf8Encode
+  , utf8Decode
+  , createByteStream
+  , createSseStream
+  , readByteStreamChunks
+  , readByteStreamText
   , class Wire
   , wire
   , Codec
   , wireVia
+  , unchanged
   , toWire
   , fromWire
   , safeFromWire
@@ -27,16 +35,36 @@ module TanStack.Router.Serializable
 import Prelude
 
 import Control.Lazy (class Lazy)
-import Control.Promise (Promise, fromAff)
-import Data.Either (Either(..), either)
+import Control.Promise (Promise, fromAff, toAffE)
+import Data.Array as Array
+import Data.Array.NonEmpty (NonEmptyArray)
+import Data.Array.NonEmpty as NEA
+import Data.ArrayBuffer.Types (Uint8Array)
+import Data.DateTime (DateTime)
+import Data.DateTime.Instant (Instant)
+import Data.DateTime.Instant as Instant
+import Data.Either (Either(..), either, note)
+import Data.JSDate (JSDate)
 import Data.Lazy as Lazy
+import Data.List (List)
+import Data.List as List
+import Data.Map (Map)
+import Data.Map as Map
 import Data.Maybe (Maybe(..))
-import Data.Nullable (Nullable)
+import Data.Nullable (Nullable, toNullable)
+import Data.Set (Set)
+import Data.Set as Set
+import Data.String.CodeUnits as SCU
 import Data.Symbol (class IsSymbol, reflectSymbol)
+import Data.Time.Duration (Milliseconds(..))
 import Data.Tuple (Tuple(..))
 import Effect (Effect)
 import Effect.Aff (Aff)
+import Effect.Aff as Aff
+import Effect.Exception (Error)
+import Effect.Exception as Exception
 import Effect.Exception.Unsafe (unsafeThrow)
+import Effect.Uncurried (EffectFn1, EffectFn2, runEffectFn1, runEffectFn2)
 import Foreign (Foreign)
 import Foreign.Object (Object)
 import Prim.RowList (class RowToList, Cons, Nil, RowList)
@@ -53,6 +81,60 @@ foreign import data Deferred :: Type -> Type
 -- | Start an `Aff` without waiting for it, and stream its result.
 defer :: forall a. Wire a => Aff a -> Effect (Deferred a)
 defer aff = deferPromise_ =<< fromAff (map toWire aff)
+
+-- | Opaque Web `ReadableStream<Uint8Array>` shared by streaming API routes and `RawStream`.
+foreign import data ByteStream :: Type
+
+-- | Encode a UTF-8 `String` into a `Uint8Array`.
+foreign import utf8Encode :: String -> Uint8Array
+
+-- | Decode a UTF-8 `Uint8Array` into a `String`.
+foreign import utf8Decode :: Uint8Array -> String
+
+-- | Create a Web `ReadableStream<Uint8Array>` backed by a PureScript `Aff` producer.
+-- | Cancelling the stream (e.g. when an SSE client disconnects) kills the producer `Aff`
+-- | fiber so `bracket` / `finally` cleanups run immediately.
+createByteStream
+  :: ( { enqueue :: Uint8Array -> Effect Unit
+       , enqueueText :: String -> Effect Unit
+       , close :: Effect Unit
+       , error :: Error -> Effect Unit
+       }
+       -> Aff Unit
+     )
+  -> Effect ByteStream
+createByteStream producer = runEffectFn1 createByteStream_ \ctrl onDone onError -> do
+  fiber <- Aff.runAff
+    ( case _ of
+        Right _ -> onDone
+        Left err -> onError err
+    )
+    (producer ctrl)
+  pure (Aff.launchAff_ (Aff.killFiber (Exception.error "Stream cancelled") fiber))
+
+-- | Create a Server-Sent Events (`text/event-stream`) `ByteStream`.
+createSseStream
+  :: ( { send :: { event :: Maybe String, id :: Maybe String, data :: String } -> Effect Unit
+       , close :: Effect Unit
+       }
+       -> Aff Unit
+     )
+  -> Effect ByteStream
+createSseStream producer =
+  createByteStream \ctrl ->
+    producer
+      { send: \msg ->
+          ctrl.enqueueText (formatSseEvent_ (toNullable msg.event) (toNullable msg.id) msg.data)
+      , close: ctrl.close
+      }
+
+-- | Consume every `Uint8Array` chunk of a `ByteStream` until it closes.
+readByteStreamChunks :: ByteStream -> (Uint8Array -> Effect Unit) -> Aff Unit
+readByteStreamChunks stream onChunk = toAffE (runEffectFn2 readByteStreamChunks_ stream onChunk)
+
+-- | Read a UTF-8 `ByteStream` to completion as a `String`.
+readByteStreamText :: ByteStream -> Aff String
+readByteStreamText stream = toAffE (runEffectFn1 readByteStreamText_ stream)
 
 -- | Types that can cross between the server and the browser. Give your own type an instance
 -- | with `wireVia`, or derive it for a newtype:
@@ -126,6 +208,35 @@ instance Wire Number where
 
 instance Wire String where
   wire = unchanged (safeDecodeString_ Left Right)
+
+instance Wire Char where
+  wire = wireVia SCU.singleton (note "Expected single-character String" <<< SCU.toChar)
+
+instance Wire a => Wire (NonEmptyArray a) where
+  wire = wireVia NEA.toArray (note "Expected non-empty Array" <<< NEA.fromArray)
+
+instance Wire a => Wire (List a) where
+  wire = wireVia Array.fromFoldable (Right <<< List.fromFoldable)
+
+instance (Ord a, Wire a) => Wire (Set a) where
+  wire = wireVia Array.fromFoldable (Right <<< Set.fromFoldable)
+
+instance (Ord k, Wire k, Wire v) => Wire (Map k v) where
+  wire = wireVia (Map.toUnfoldable :: Map k v -> Array (Tuple k v)) (Right <<< Map.fromFoldable)
+
+instance Wire JSDate where
+  wire = wireVia jsDateToIso_ (parseIsoJsDate_ Left Right)
+
+instance Wire Instant where
+  wire = wireVia
+    (\inst -> case Instant.unInstant inst of Milliseconds ms -> ms)
+    (\ms -> note "Expected valid epoch millisecond timestamp" (Instant.instant (Milliseconds ms)))
+
+instance Wire DateTime where
+  wire = wireVia Instant.fromDateTime (Right <<< Instant.toDateTime)
+
+instance Wire Uint8Array where
+  wire = wireVia bytesToBase64_ (base64ToBytes_ Left Right)
 
 instance Wire a => Wire (Array a) where
   wire = case wire :: Codec a of
@@ -210,8 +321,12 @@ instance (IsSymbol k, Wire a, WireRowList tail) => WireRowList (Cons k a tail) w
     [ { key: reflectSymbol (Proxy :: Proxy k), codec: unsafeCoerce (wire :: Codec a) } ]
       <> wireRowList (Proxy :: Proxy tail)
 
--- | Ordinary JSON for other programs, such as the clients of an API route. `Nothing` is `null`,
--- | and `Just x` is `x`.
+-- | Ordinary JSON for other programs, such as the clients of an API route.
+-- |
+-- | Format notes:
+-- | - `Nothing` encodes as `null` and `Just x` as `x`.
+-- | - `JSDate` encodes as an ISO-8601 string; `Instant` and `DateTime` encode as numeric
+-- |   epoch milliseconds; `Uint8Array` encodes as base64; `Map k v` encodes as `[[k, v], ...]`.
 class PlainJson a where
   toPlainJson :: a -> Foreign
 
@@ -229,6 +344,34 @@ instance PlainJson Number where
 
 instance PlainJson String where
   toPlainJson = unsafeCoerce identityWire_
+
+instance PlainJson Char where
+  toPlainJson = toPlainJson <<< SCU.singleton
+
+instance PlainJson a => PlainJson (NonEmptyArray a) where
+  toPlainJson = toPlainJson <<< NEA.toArray
+
+instance PlainJson a => PlainJson (List a) where
+  toPlainJson = toPlainJson <<< (Array.fromFoldable :: List a -> Array a)
+
+instance PlainJson a => PlainJson (Set a) where
+  toPlainJson = toPlainJson <<< (Array.fromFoldable :: Set a -> Array a)
+
+instance (PlainJson k, PlainJson v) => PlainJson (Map k v) where
+  toPlainJson = toPlainJson <<< (Map.toUnfoldable :: Map k v -> Array (Tuple k v))
+
+instance PlainJson JSDate where
+  toPlainJson = toPlainJson <<< jsDateToIso_
+
+instance PlainJson Instant where
+  toPlainJson inst = case Instant.unInstant inst of
+    Milliseconds ms -> toPlainJson ms
+
+instance PlainJson DateTime where
+  toPlainJson = toPlainJson <<< Instant.fromDateTime
+
+instance PlainJson Uint8Array where
+  toPlainJson = toPlainJson <<< bytesToBase64_
 
 instance PlainJson a => PlainJson (Array a) where
   toPlainJson = unsafeCoerce (encodeArray_ (unsafeCoerce (toPlainJson :: a -> Foreign)))
@@ -270,6 +413,25 @@ type FoldEither a = forall c. (String -> c) -> (a -> c) -> Either String a -> c
 foreign import identityWire_ :: WireValue -> WireValue
 foreign import nullJson_ :: Foreign
 foreign import deferPromise_ :: forall a. Promise WireValue -> Effect (Deferred a)
+foreign import createByteStream_
+  :: EffectFn1
+       ( { enqueue :: Uint8Array -> Effect Unit
+         , enqueueText :: String -> Effect Unit
+         , close :: Effect Unit
+         , error :: Error -> Effect Unit
+         }
+         -> Effect Unit
+         -> (Error -> Effect Unit)
+         -> Effect (Effect Unit)
+       )
+       ByteStream
+foreign import formatSseEvent_ :: Nullable String -> Nullable String -> String -> String
+foreign import readByteStreamChunks_ :: EffectFn2 ByteStream (Uint8Array -> Effect Unit) (Promise Unit)
+foreign import readByteStreamText_ :: EffectFn1 ByteStream (Promise String)
+foreign import jsDateToIso_ :: JSDate -> String
+foreign import parseIsoJsDate_ :: (String -> Either String JSDate) -> (JSDate -> Either String JSDate) -> String -> Either String JSDate
+foreign import bytesToBase64_ :: Uint8Array -> String
+foreign import base64ToBytes_ :: (String -> Either String Uint8Array) -> (Uint8Array -> Either String Uint8Array) -> String -> Either String Uint8Array
 foreign import wireNothing_ :: WireValue
 foreign import wireJust_ :: WireValue -> WireValue
 foreign import wireLeft_ :: WireValue -> WireValue

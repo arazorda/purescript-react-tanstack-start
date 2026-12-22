@@ -12,6 +12,7 @@
 -- | ```
 module TanStack.Router.Route
   ( Location
+  , LoaderCause(..)
   , AbortSignal
   , isAborted
   , onAbort
@@ -30,42 +31,54 @@ module TanStack.Router.Route
   , emptySearch
   , PreloadStrategy(..)
   , preloadStrategyToRaw
+  , TrailingSlash(..)
+  , trailingSlashToRaw
   , RouterOptions
   , defaultRouterOptions
   , CompiledRouterOptions
   , defineRouterOptions
+  , defineRouterOptionsPerRequest
+  , class ExclusiveSearchOption
+  , class HasNoUpdateSearch
   , RouteHandle
   , LayoutHandle
+  , RootHandle
   , routePath
   , routeId
   , routeParseSearch
   , routeSerializeSearch
   , routeSsrOverride
   , layoutId
+  , layoutParseSearch
+  , rootParseSearch
   , restrictSSR
   , restrictLayoutSSR
+  , restrictRootSSR
   , unsafeRouteHandle
   , unsafeRouteHandleWithSearch
   , unsafeLayoutHandle
+  , unsafeLayoutHandleWithSearch
+  , unsafeRootHandle
+  , unsafeRootHandleWithSearch
   , RouteApi
   , routeApiId
   , routeApiParseSearch
   , decodeLoaderWire
   , RedirectTarget(..)
+  , RedirectOptions
+  , ExternalRedirectOptions
   , redirectTo
-  , redirectToWithSearch
+  , redirectWith
   , redirectExternal
+  , redirectExternalWith
   , redirectToLocale
   , rawRedirect
   , RouteOutcome(..)
-  , HeadMeta
-  , HeadScript
-  , externalScript
-  , inlineScript
-  , JsonLd
-  , jsonLd
-  , emptyHeadMeta
+  , notFoundAt
+  , notFoundAtRoot
+  , module HeadReexport
   , ErrorComponentProps
+  , errorMessage
   , BeforeLoadContext
   , LoaderContext
   , HeadContext
@@ -83,6 +96,8 @@ module TanStack.Router.Route
   , LayoutRouteConfig
   , defaultLayoutRoute
   , defineLayoutRoute
+  , ParentRouteConfig
+  , defineParentRoute
   , RootRouteConfig
   , defaultRootRoute
   , defineRootRoute
@@ -110,12 +125,17 @@ import Foreign (Foreign)
 import Foreign.Object (Object)
 import Foreign.Object as Object
 import Prim.Row (class Nub, class Union)
-import React.Basic (ReactComponent)
-import React.Basic.DOM (TrustedHtml)
+import Prim.RowList (Cons, Nil, RowList)
+import Prim.TypeError (class Fail, Text)
+import React.Basic (JSX, ReactComponent)
 import Record as Record
+import Record.Unsafe.Union (unsafeUnion)
 import TanStack.Router.ClientM (ClientM)
+import TanStack.Router.Head (HeadMeta, formatHeadMeta)
+import TanStack.Router.Head (ExternalScriptProps, HeadMeta, HeadScript, HeadStyle, HeadStyleProps, InlineScriptProps, JsonLd, LinkOptionalProps, LinkTag, MetaProps, MetaTag, PreloadLinkProps, canonicalLink, emptyHeadMeta, externalScript, iconLink, inlineScript, inlineStyle, jsonLd, linkTag, meta, metaCharSet, metaHttpEquiv, metaName, metaProperty, preconnectLink, preloadLink, stylesheetLink) as HeadReexport
 import TanStack.Router.Locale (InstallLocales, LocaleRouting, Locales, Localization, RawLocalization, installLocales, localizationFromRaw, localizedHref)
-import TanStack.Router.Serializable (class PlainJson, class Wire, WireValue, fromWire, toPlainJson, toWire)
+import TanStack.Router.Serializable (class Wire, WireValue, fromWire, toWire)
+import Type.Proxy (Proxy(..))
 import Unsafe.Coerce (unsafeCoerce)
 
 type Location =
@@ -124,6 +144,20 @@ type Location =
   , searchStr :: String
   , hash :: String
   }
+
+-- | Why a route's `beforeLoad` or `loader` is running.
+data LoaderCause
+  = CausePreload
+  | CauseEnter
+  | CauseStay
+
+derive instance Eq LoaderCause
+
+parseLoaderCause :: String -> LoaderCause
+parseLoaderCause = case _ of
+  "preload" -> CausePreload
+  "stay" -> CauseStay
+  _ -> CauseEnter
 
 -- | Web `AbortSignal` passed into route `beforeLoad`, `loader`, and server requests.
 foreign import data AbortSignal :: Type
@@ -221,16 +255,48 @@ preloadStrategyToRaw = case _ of
   PreloadRender -> unsafeCoerce "render"
   PreloadFalse -> unsafeCoerce false
 
+-- | Exhaustive trailing-slash policy ADT.
+data TrailingSlash
+  = TrailingSlashNever
+  | TrailingSlashAlways
+  | TrailingSlashPreserve
+
+derive instance Eq TrailingSlash
+
+trailingSlashToRaw :: TrailingSlash -> String
+trailingSlashToRaw = case _ of
+  TrailingSlashNever -> "never"
+  TrailingSlashAlways -> "always"
+  TrailingSlashPreserve -> "preserve"
+
 -- | PureScript-native TanStack Router configuration (exported from optional `src/Router.purs`).
 type RouterOptions =
   { defaultPreload :: PreloadStrategy
-  , scrollRestoration :: Boolean
+  , defaultPreloadDelay :: Maybe Int
   , defaultPreloadStaleTime :: Maybe Int
+  , defaultPreloadGcTime :: Maybe Int
+  , scrollRestoration :: Boolean
+  , defaultViewTransition :: Boolean
+  , defaultHashScrollIntoView :: Boolean
   , notFoundMode :: NotFoundMode
+  , basepath :: Maybe String
+  , trailingSlash :: TrailingSlash
+  , caseSensitive :: Boolean
   , defaultStaleTime :: Maybe Int
   , defaultGcTime :: Maybe Int
   , defaultPendingMs :: Maybe Int
   , defaultPendingMinMs :: Maybe Int
+  , defaultComponent :: Maybe (Effect (ReactComponent {}))
+  , defaultPendingComponent :: Maybe (Effect (ReactComponent {}))
+  , defaultNotFoundComponent :: Maybe (Effect (ReactComponent {}))
+  , defaultErrorComponent :: Maybe (Effect (ReactComponent ErrorComponentProps))
+  , defaultOnCatch :: Maybe (Foreign -> Effect Unit)
+  , wrap :: Maybe (Effect (ReactComponent { children :: JSX }))
+  , innerWrap :: Maybe (Effect (ReactComponent { children :: JSX }))
+  , dehydrate :: Maybe (Aff Foreign)
+  , hydrate :: Maybe (Foreign -> Aff Unit)
+  -- | Per-request CSP nonce generator evaluated inside each `getRouter()` call.
+  , ssrNonce :: Maybe (Effect String)
   -- | Languages served from the same route files (see `TanStack.Router.Locale`).
   , locales :: Maybe LocaleRouting
   }
@@ -238,36 +304,95 @@ type RouterOptions =
 defaultRouterOptions :: RouterOptions
 defaultRouterOptions =
   { defaultPreload: PreloadIntent
-  , scrollRestoration: true
+  , defaultPreloadDelay: Nothing
   , defaultPreloadStaleTime: Nothing
+  , defaultPreloadGcTime: Nothing
+  , scrollRestoration: true
+  , defaultViewTransition: false
+  , defaultHashScrollIntoView: true
   , notFoundMode: NotFoundFuzzy
+  , basepath: Nothing
+  , trailingSlash: TrailingSlashNever
+  , caseSensitive: false
   , defaultStaleTime: Nothing
   , defaultGcTime: Nothing
   , defaultPendingMs: Nothing
   , defaultPendingMinMs: Nothing
+  , defaultComponent: Nothing
+  , defaultPendingComponent: Nothing
+  , defaultNotFoundComponent: Nothing
+  , defaultErrorComponent: Nothing
+  , defaultOnCatch: Nothing
+  , wrap: Nothing
+  , innerWrap: Nothing
+  , dehydrate: Nothing
+  , hydrate: Nothing
+  , ssrNonce: Nothing
   , locales: Nothing
   }
 
 foreign import data CompiledRouterOptions :: Type
 
+-- | Compile static `RouterOptions` (for stateless router configuration).
+-- | When using stateful providers or hydration (`wrap`/`innerWrap` + `dehydrate`/`hydrate`,
+-- | e.g. a per-request TanStack Query client), use `defineRouterOptionsPerRequest` so each
+-- | SSR request receives its own isolated instance.
 defineRouterOptions :: RouterOptions -> CompiledRouterOptions
 defineRouterOptions opts =
   unsafeCoerce
     { defaultPreload: preloadStrategyToRaw opts.defaultPreload :: Foreign
-    , scrollRestoration: opts.scrollRestoration
+    , defaultPreloadDelay: toNullable opts.defaultPreloadDelay
     , defaultPreloadStaleTime: toNullable opts.defaultPreloadStaleTime
+    , defaultPreloadGcTime: toNullable opts.defaultPreloadGcTime
+    , scrollRestoration: opts.scrollRestoration
+    , defaultViewTransition: opts.defaultViewTransition
+    , defaultHashScrollIntoView: opts.defaultHashScrollIntoView
     , notFoundMode: notFoundModeToRaw opts.notFoundMode
+    , basepath: toNullable opts.basepath
+    , trailingSlash: trailingSlashToRaw opts.trailingSlash
+    , caseSensitive: opts.caseSensitive
     , defaultStaleTime: toNullable opts.defaultStaleTime
     , defaultGcTime: toNullable opts.defaultGcTime
     , defaultPendingMs: toNullable opts.defaultPendingMs
     , defaultPendingMinMs: toNullable opts.defaultPendingMinMs
+    , defaultComponent: toNullable (map once_ opts.defaultComponent)
+    , defaultPendingComponent: toNullable (map once_ opts.defaultPendingComponent)
+    , defaultNotFoundComponent: toNullable (map once_ opts.defaultNotFoundComponent)
+    , defaultErrorComponent: toNullable (map (wrapErrorComponent_ Nothing Just) opts.defaultErrorComponent)
+    , defaultOnCatch: toNullable opts.defaultOnCatch
+    , wrap: toNullable (map once_ opts.wrap)
+    , innerWrap: toNullable (map once_ opts.innerWrap)
+    , dehydrate: toNullable (map fromAff opts.dehydrate)
+    , hydrate: toNullable (map (\fn raw -> fromAff (fn raw)) opts.hydrate)
+    , ssrNonce: toNullable opts.ssrNonce
     , installLocales: toNullable (map installLocales opts.locales) :: Nullable InstallLocales
     }
 
+-- | Create fresh `RouterOptions` on every `getRouter()` call (once per SSR request on the
+-- | server, once on browser startup). Use this whenever `wrap`/`innerWrap` shares state with
+-- | `dehydrate`/`hydrate` (such as a per-request query cache) so concurrent requests stay isolated.
+defineRouterOptionsPerRequest :: Effect RouterOptions -> CompiledRouterOptions
+defineRouterOptionsPerRequest mkOpts = unsafeCoerce (map defineRouterOptions mkOpts)
+
+-- | Compile-time guard preventing passing both `search` and `updateSearch` in the same options record.
+class ExclusiveSearchOption :: RowList Type -> Constraint
+class ExclusiveSearchOption rl
+
+class HasNoUpdateSearch :: RowList Type -> Constraint
+class HasNoUpdateSearch rl
+
+instance HasNoUpdateSearch Nil
+else instance Fail (Text "Pass either `search` or `updateSearch`, not both.") => HasNoUpdateSearch (Cons "updateSearch" a tail)
+else instance HasNoUpdateSearch tail => HasNoUpdateSearch (Cons k a tail)
+
+instance ExclusiveSearchOption Nil
+else instance HasNoUpdateSearch tail => ExclusiveSearchOption (Cons "search" a tail)
+else instance ExclusiveSearchOption tail => ExclusiveSearchOption (Cons k a tail)
+
 -- | Phantom-typed route handle carrying URL path, TanStack route ID (differs from path
 -- | under pathless layouts), required path params, URL search codec, inherited parent
--- | layout context row, and inherited Selective SSR mode.
-newtype RouteHandle (path :: Symbol) (params :: Row Type) (search :: Type) (parentCtx :: Row Type) (parentSSR :: Type) =
+-- | context row, own provided context row (for path-bearing parent routes), and inherited Selective SSR mode.
+newtype RouteHandle (path :: Symbol) (params :: Row Type) (search :: Type) (parentCtx :: Row Type) (ownCtx :: Row Type) (parentSSR :: Type) =
   RouteHandle
     { path :: String
     , routeId :: String
@@ -276,61 +401,90 @@ newtype RouteHandle (path :: Symbol) (params :: Row Type) (search :: Type) (pare
     , ssrOverride :: Maybe Foreign
     }
 
-type role RouteHandle nominal nominal nominal nominal nominal
+type role RouteHandle nominal nominal nominal nominal nominal nominal
 
 -- | Phantom-typed handle for a pathless layout route (`Routes/Layout<Name>.purs`).
 -- | `ownCtx` is statically tied to the layout's paired `*Context.purs` row.
-newtype LayoutHandle (id :: Symbol) (params :: Row Type) (parentCtx :: Row Type) (ownCtx :: Row Type) (parentSSR :: Type) =
+newtype LayoutHandle (id :: Symbol) (params :: Row Type) (search :: Type) (parentCtx :: Row Type) (ownCtx :: Row Type) (parentSSR :: Type) =
   LayoutHandle
     { routeId :: String
+    , search :: Maybe (SearchCodec search)
+    , parseSearch :: Foreign -> search
     , ssrOverride :: Maybe Foreign
     }
 
-type role LayoutHandle nominal nominal nominal nominal nominal
+type role LayoutHandle nominal nominal nominal nominal nominal nominal
 
-routePath :: forall path params search ctx ssr. RouteHandle path params search ctx ssr -> String
+-- | Phantom-typed handle for the root route (`Routes/Root.purs`).
+newtype RootHandle (search :: Type) (ownCtx :: Row Type) (parentSSR :: Type) =
+  RootHandle
+    { search :: Maybe (SearchCodec search)
+    , parseSearch :: Foreign -> search
+    , ssrOverride :: Maybe Foreign
+    }
+
+type role RootHandle nominal nominal nominal
+
+routePath :: forall path params search ctx ownCtx ssr. RouteHandle path params search ctx ownCtx ssr -> String
 routePath (RouteHandle r) = r.path
 
-routeId :: forall path params search ctx ssr. RouteHandle path params search ctx ssr -> String
+routeId :: forall path params search ctx ownCtx ssr. RouteHandle path params search ctx ownCtx ssr -> String
 routeId (RouteHandle r) = r.routeId
 
-routeParseSearch :: forall path params search ctx ssr. RouteHandle path params search ctx ssr -> Foreign -> search
+routeParseSearch :: forall path params search ctx ownCtx ssr. RouteHandle path params search ctx ownCtx ssr -> Foreign -> search
 routeParseSearch (RouteHandle r) = r.parseSearch
 
-routeSerializeSearch :: forall path params search ctx ssr. RouteHandle path params search ctx ssr -> search -> Foreign
+routeSerializeSearch :: forall path params search ctx ownCtx ssr. RouteHandle path params search ctx ownCtx ssr -> search -> Foreign
 routeSerializeSearch (RouteHandle r) = maybe (const emptySearch) _.serialize r.search
 
-routeSsrOverride :: forall path params search ctx ssr. RouteHandle path params search ctx ssr -> Maybe Foreign
+routeSsrOverride :: forall path params search ctx ownCtx ssr. RouteHandle path params search ctx ownCtx ssr -> Maybe Foreign
 routeSsrOverride (RouteHandle r) = r.ssrOverride
 
-layoutId :: forall id params parentCtx ownCtx ssr. LayoutHandle id params parentCtx ownCtx ssr -> String
+layoutId :: forall id params search parentCtx ownCtx ssr. LayoutHandle id params search parentCtx ownCtx ssr -> String
 layoutId (LayoutHandle r) = r.routeId
+
+layoutParseSearch :: forall id params search parentCtx ownCtx ssr. LayoutHandle id params search parentCtx ownCtx ssr -> Foreign -> search
+layoutParseSearch (LayoutHandle r) = r.parseSearch
+
+rootParseSearch :: forall search ownCtx ssr. RootHandle search ownCtx ssr -> Foreign -> search
+rootParseSearch (RootHandle r) = r.parseSearch
 
 -- | Statically narrow a route's Selective SSR mode (`SSRFull -> SSRDataOnly -> SSRClientOnly`).
 -- | Attempting to widen a parent layout's SSR mode is a compile-time error.
 restrictSSR
-  :: forall path params search ctx parentSSR childSSR
+  :: forall path params search ctx ownCtx parentSSR childSSR
    . CanRestrictSSR parentSSR childSSR
   => IsSSRMode childSSR
   => childSSR
-  -> RouteHandle path params search ctx parentSSR
-  -> RouteHandle path params search ctx childSSR
+  -> RouteHandle path params search ctx ownCtx parentSSR
+  -> RouteHandle path params search ctx ownCtx childSSR
 restrictSSR mode (RouteHandle r) =
   RouteHandle (r { ssrOverride = Just (staticSsrToRaw mode) })
 
 -- | Statically narrow a pathless layout route's Selective SSR mode.
 restrictLayoutSSR
-  :: forall id params parentCtx ownCtx parentSSR childSSR
+  :: forall id params search parentCtx ownCtx parentSSR childSSR
    . CanRestrictSSR parentSSR childSSR
   => IsSSRMode childSSR
   => childSSR
-  -> LayoutHandle id params parentCtx ownCtx parentSSR
-  -> LayoutHandle id params parentCtx ownCtx childSSR
+  -> LayoutHandle id params search parentCtx ownCtx parentSSR
+  -> LayoutHandle id params search parentCtx ownCtx childSSR
 restrictLayoutSSR mode (LayoutHandle r) =
   LayoutHandle (r { ssrOverride = Just (staticSsrToRaw mode) })
 
+-- | Statically narrow the root route's Selective SSR mode.
+restrictRootSSR
+  :: forall search ownCtx parentSSR childSSR
+   . CanRestrictSSR parentSSR childSSR
+  => IsSSRMode childSSR
+  => childSSR
+  -> RootHandle search ownCtx parentSSR
+  -> RootHandle search ownCtx childSSR
+restrictRootSSR mode (RootHandle r) =
+  RootHandle (r { ssrOverride = Just (staticSsrToRaw mode) })
+
 -- | Internal constructor used by generated `Generated.Routes` manifests (no search params).
-unsafeRouteHandle :: forall path params ctx ssr. String -> String -> RouteHandle path params Unit ctx ssr
+unsafeRouteHandle :: forall path params ctx ownCtx ssr. String -> String -> RouteHandle path params Unit ctx ownCtx ssr
 unsafeRouteHandle id p = RouteHandle
   { path: p
   , routeId: id
@@ -341,11 +495,11 @@ unsafeRouteHandle id p = RouteHandle
 
 -- | Internal constructor used by generated `Generated.Routes` manifests (with `*Search.purs`).
 unsafeRouteHandleWithSearch
-  :: forall path params search ctx ssr
+  :: forall path params search ctx ownCtx ssr
    . String
   -> String
   -> SearchCodec search
-  -> RouteHandle path params search ctx ssr
+  -> RouteHandle path params search ctx ownCtx ssr
 unsafeRouteHandleWithSearch id p codec = RouteHandle
   { path: p
   , routeId: id
@@ -355,9 +509,40 @@ unsafeRouteHandleWithSearch id p codec = RouteHandle
   }
 
 -- | Internal constructor used by generated `Generated.Routes` manifests for pathless layouts.
-unsafeLayoutHandle :: forall id params parentCtx ownCtx ssr. String -> LayoutHandle id params parentCtx ownCtx ssr
+unsafeLayoutHandle :: forall id params parentCtx ownCtx ssr. String -> LayoutHandle id params Unit parentCtx ownCtx ssr
 unsafeLayoutHandle id = LayoutHandle
   { routeId: id
+  , search: Nothing
+  , parseSearch: \_ -> unit
+  , ssrOverride: Nothing
+  }
+
+-- | Internal constructor used by generated `Generated.Routes` manifests for pathless layouts with `*Search.purs`.
+unsafeLayoutHandleWithSearch
+  :: forall id params search parentCtx ownCtx ssr
+   . String
+  -> SearchCodec search
+  -> LayoutHandle id params search parentCtx ownCtx ssr
+unsafeLayoutHandleWithSearch id codec = LayoutHandle
+  { routeId: id
+  , search: Just codec
+  , parseSearch: codec.parse
+  , ssrOverride: Nothing
+  }
+
+-- | Internal constructor used by generated `Generated.Routes` manifests for the root route.
+unsafeRootHandle :: forall ownCtx ssr. RootHandle Unit ownCtx ssr
+unsafeRootHandle = RootHandle
+  { search: Nothing
+  , parseSearch: \_ -> unit
+  , ssrOverride: Nothing
+  }
+
+-- | Internal constructor used by generated `Generated.Routes` manifests for the root route with `RootSearch.purs`.
+unsafeRootHandleWithSearch :: forall search ownCtx ssr. SearchCodec search -> RootHandle search ownCtx ssr
+unsafeRootHandleWithSearch codec = RootHandle
+  { search: Just codec
+  , parseSearch: codec.parse
   , ssrOverride: Nothing
   }
 
@@ -383,53 +568,57 @@ decodeLoaderWire (RouteApi r) = r.decode
 
 -- | A validated redirect target (internal type-safe route, external URL, or forwarded server redirect).
 data RedirectTarget
-  = InternalRedirect
-      { to :: String
-      , params :: Foreign
-      , search :: Foreign
-      , replace :: Boolean
-      , statusCode :: Maybe Int
-      }
-  | ExternalRedirect
-      { href :: String
-      , statusCode :: Maybe Int
-      }
+  = InternalRedirect Foreign
+  | ExternalRedirect Foreign
   | RawRedirect Foreign
+
+-- | Optional fields for `redirectWith`.
+type RedirectOptions search =
+  ( search :: search
+  , hash :: String
+  , replace :: Boolean
+  , statusCode :: Int
+  , headers :: Object String
+  , reloadDocument :: Boolean
+  )
+
+-- | Optional fields for `redirectExternalWith`.
+type ExternalRedirectOptions =
+  ( statusCode :: Int
+  , headers :: Object String
+  )
 
 -- | Create a type-safe internal redirect to a known route with its exact params.
 redirectTo
-  :: forall path params search ctx ssr
-   . RouteHandle path params search ctx ssr
+  :: forall path params search ctx ownCtx ssr
+   . RouteHandle path params search ctx ownCtx ssr
   -> Record params
   -> RedirectTarget
-redirectTo handle params =
-  InternalRedirect
-    { to: routePath handle
-    , params: unsafeCoerce params
-    , search: unsafeCoerce {}
-    , replace: false
-    , statusCode: Nothing
-    }
+redirectTo handle params = redirectWith handle params {}
 
--- | Create a type-safe internal redirect with both params and encoded URL search state.
-redirectToWithSearch
-  :: forall path params search ctx ssr
-   . RouteHandle path params search ctx ssr
+-- | Create a type-safe internal redirect with any subset of `RedirectOptions` (`search`, `statusCode`, `replace`, `hash`, `headers`, `reloadDocument`).
+redirectWith
+  :: forall path params search ctx ownCtx ssr opts opts_
+   . Union opts opts_ (RedirectOptions search)
+  => RouteHandle path params search ctx ownCtx ssr
   -> Record params
-  -> search
+  -> Record opts
   -> RedirectTarget
-redirectToWithSearch handle params search =
-  InternalRedirect
-    { to: routePath handle
-    , params: unsafeCoerce params
-    , search: routeSerializeSearch handle search
-    , replace: false
-    , statusCode: Nothing
-    }
+redirectWith handle params opts =
+  InternalRedirect (encodeRedirectOpts_ (routeSerializeSearch handle) (unsafeUnion { to: routePath handle, params } opts))
 
 -- | Create an external URL redirect.
 redirectExternal :: String -> RedirectTarget
-redirectExternal href = ExternalRedirect { href, statusCode: Nothing }
+redirectExternal href = redirectExternalWith href {}
+
+-- | Create an external URL redirect with optional `statusCode` and `headers`.
+redirectExternalWith
+  :: forall opts opts_
+   . Union opts opts_ ExternalRedirectOptions
+  => String
+  -> Record opts
+  -> RedirectTarget
+redirectExternalWith href opts = ExternalRedirect (unsafeCoerce (unsafeUnion { href } opts))
 
 -- | Redirect to the current page in another language. This loads a new document.
 -- | `redirectTo` keeps the current language.
@@ -438,6 +627,7 @@ redirectToLocale locales locale localization =
   RawRedirect (documentRedirect_ (localizedHref locales locale localization))
 
 foreign import documentRedirect_ :: String -> Foreign
+foreign import encodeRedirectOpts_ :: forall search opts. (search -> Foreign) -> opts -> Foreign
 
 -- | Wrap a raw TanStack redirect object (e.g. forwarded from `ServerFnError.RedirectError`).
 rawRedirect :: Foreign -> RedirectTarget
@@ -448,49 +638,27 @@ data RouteOutcome a
   = Ok a
   | Redirect RedirectTarget
   | NotFound
+  | NotFoundWith { routeId :: Maybe String, headers :: Object String }
 
 derive instance Functor RouteOutcome
 
-type HeadMeta =
-  { title :: Maybe String
-  , meta :: Array (Object String)
-  , links :: Array (Object String)
-  , scripts :: Array HeadScript
-  , jsonLd :: Array JsonLd
-  }
+-- | Trigger the `notFoundComponent` of a specific ancestor/target route handle.
+notFoundAt :: forall path params search ctx ownCtx ssr a. RouteHandle path params search ctx ownCtx ssr -> RouteOutcome a
+notFoundAt handle = NotFoundWith { routeId: Just (routeId handle), headers: Object.empty }
 
--- | A `<script>` in the document head.
-foreign import data HeadScript :: Type
-
--- | Load a script from a URL, with extra attributes such as `async`.
-externalScript :: String -> Object String -> HeadScript
-externalScript src attributes = unsafeCoerce (Object.insert "src" src (Object.delete "children" attributes))
-
--- | Run a script written in the page. A `</script>` in it would end the tag, so it takes
--- | `TrustedHtml`. For structured data, use `jsonLd`.
-inlineScript :: TrustedHtml -> Object String -> HeadScript
-inlineScript code attributes = unsafeCoerce (Object.insert "children" (unsafeCoerce code) attributes)
-
--- | Structured data for search engines. TanStack Router escapes the text in it.
-foreign import data JsonLd :: Type
-
-jsonLd :: forall a. PlainJson a => a -> JsonLd
-jsonLd value = unsafeCoerce (Object.singleton "script:ld+json" (toPlainJson value))
-
-emptyHeadMeta :: HeadMeta
-emptyHeadMeta =
-  { title: Nothing
-  , meta: []
-  , links: []
-  , scripts: []
-  , jsonLd: []
-  }
+-- | Trigger the root route's `notFoundComponent` regardless of `notFoundMode`.
+notFoundAtRoot :: forall a. RouteOutcome a
+notFoundAtRoot = NotFoundWith { routeId: Just "__root__", headers: Object.empty }
 
 -- | Props passed to a route `errorComponent`, including TanStack Router's `reset` callback.
 type ErrorComponentProps =
   { error :: Foreign
+  , componentStack :: Maybe String
   , reset :: Effect Unit
   }
+
+-- | Safely extract a human-readable message from an unknown JS `error :: Foreign`.
+foreign import errorMessage :: Foreign -> String
 
 -- | Full context passed into a route's `beforeLoad` hook.
 type BeforeLoadContext (params :: Row Type) (search :: Type) (ctx :: Row Type) =
@@ -501,6 +669,7 @@ type BeforeLoadContext (params :: Row Type) (search :: Type) (ctx :: Row Type) =
   , localization :: Localization
   , signal :: AbortSignal
   , preload :: Boolean
+  , cause :: LoaderCause
   }
 
 -- | Full context passed into a route's `loader` hook.
@@ -508,9 +677,11 @@ type LoaderContext (params :: Row Type) (deps :: Type) (ctx :: Row Type) =
   { params :: Record params
   , deps :: deps
   , context :: Record ctx
+  , location :: Location
   , localization :: Localization
   , signal :: AbortSignal
   , preload :: Boolean
+  , cause :: LoaderCause
   }
 
 -- | Context passed to `head` and `headers`. `loaderData` is `Nothing` when the loader failed
@@ -531,12 +702,14 @@ foreign import data CompiledRouteView :: Type
 -- Run a component factory at most once, on first render. Running it at import would let
 -- one route that reads `window` break every page of the app.
 foreign import once_ :: forall p. Effect (ReactComponent p) -> Effect (ReactComponent p)
+foreign import wrapErrorComponent_ :: Maybe String -> (String -> Maybe String) -> Effect (ReactComponent ErrorComponentProps) -> Effect (ReactComponent ErrorComponentProps)
 foreign import onClient_ :: ClientM (ReactComponent {}) -> Effect (ReactComponent {})
 foreign import isAborted_ :: EffectFn1 AbortSignal Boolean
 foreign import onAbort_ :: EffectFn2 AbortSignal (Effect Unit) (Effect Unit)
-foreign import throwRedirect :: forall r a. Record r -> Effect a
+foreign import throwRedirect :: forall a. Foreign -> Effect a
 foreign import throwRawRedirect :: forall a. Foreign -> Effect a
 foreign import throwNotFound :: forall a. Effect a
+foreign import throwNotFoundWith_ :: forall a. { routeId :: Nullable String, headers :: Object String } -> Effect a
 foreign import makeRouteOptions_ :: forall r. Record r -> CompiledRouteSpec
 foreign import makeRouteView_ :: forall r. Record r -> CompiledRouteView
 
@@ -544,30 +717,11 @@ runRouteOutcome :: forall a. RouteOutcome a -> Aff a
 runRouteOutcome = case _ of
   Ok a -> pure a
   NotFound -> liftEffect throwNotFound
+  NotFoundWith opts -> liftEffect (throwNotFoundWith_ { routeId: toNullable opts.routeId, headers: opts.headers })
   Redirect target -> liftEffect case target of
     RawRedirect raw -> throwRawRedirect raw
-    ExternalRedirect { href, statusCode } ->
-      case statusCode of
-        Just code -> throwRedirect { href, statusCode: code }
-        Nothing -> throwRedirect { href }
-    InternalRedirect { to, params, search, replace, statusCode } ->
-      case statusCode of
-        Just code -> throwRedirect { to, params, search, replace, statusCode: code }
-        Nothing -> throwRedirect { to, params, search, replace }
-
-type RawHead = { meta :: Array Foreign, links :: Array (Object String), scripts :: Array HeadScript }
-
-formatHeadMeta :: HeadMeta -> RawHead
-formatHeadMeta h =
-  let
-    titleMeta = case h.title of
-      Nothing -> []
-      Just t -> [ unsafeCoerce { title: t } ]
-  in
-    { meta: titleMeta <> unsafeCoerce h.meta <> unsafeCoerce h.jsonLd
-    , links: h.links
-    , scripts: h.scripts
-    }
+    ExternalRedirect opts -> throwRedirect opts
+    InternalRedirect opts -> throwRedirect opts
 
 type RawHeadContext params =
   { params :: Record params, loaderData :: Nullable WireValue, context :: WireValue, raw :: RawLocalization }
@@ -645,7 +799,7 @@ defineRoute
    . Wire (Record ctx)
   => Wire deps
   => Wire loaderData
-  => RouteHandle path params search ctx ssr
+  => RouteHandle path params search ctx () ssr
   -> RouteConfig path params search ctx deps loaderData
   -> CompiledRouteSpec
 defineRoute handle cfg =
@@ -676,7 +830,7 @@ defineSplitRoute
    . Wire (Record ctx)
   => Wire deps
   => Wire loaderData
-  => RouteHandle path params search ctx ssr
+  => RouteHandle path params search ctx () ssr
   -> SplitRouteConfig params search ctx deps loaderData
   -> { route :: CompiledRouteSpec, api :: RouteApi path params search ctx loaderData }
 defineSplitRoute handle cfg = { route: compileRoute handle cfg.beforeLoad cfg, api: routeApi handle }
@@ -693,26 +847,26 @@ defineClientOnlyRoute
    . Wire (Record ctx)
   => Wire deps
   => Wire loaderData
-  => RouteHandle path params search ctx SSRClientOnly
+  => RouteHandle path params search ctx () SSRClientOnly
   -> ClientOnlyRouteConfig path params search ctx deps loaderData
   -> CompiledRouteSpec
 defineClientOnlyRoute handle cfg =
   withView_ (compileRoute handle cfg.beforeLoad cfg) (defineRouteView (viewConfig (onClient_ (cfg.component (routeApi handle))) cfg))
 
-type LayoutRouteConfig id params parentCtx ownCtx ctx deps loaderData =
-  { | RouteFields (BeforeLoadContext params Unit parentCtx -> Aff (RouteOutcome (Record ownCtx))) params Unit ctx deps loaderData
-      (ViewFields (RouteApi id params Unit ctx loaderData -> Effect (ReactComponent {})) ())
+type LayoutRouteConfig id params search parentCtx ownCtx ctx deps loaderData =
+  { | RouteFields (BeforeLoadContext params search parentCtx -> Aff (RouteOutcome (Record ownCtx))) params search ctx deps loaderData
+      (ViewFields (RouteApi id params search ctx loaderData -> Effect (ReactComponent {})) ())
   }
 
--- | The defaults for `defineLayoutRoute`. Set at least `component`, and `beforeLoad` if the
--- | layout has a `*Context.purs` module.
+-- | The defaults for `defineLayoutRoute` and `defineParentRoute`. Set at least `component`,
+-- | and `beforeLoad` if the route has a `*Context.purs` module.
 defaultLayoutRoute :: forall ctx search loader head headers. { | DefaultFields (ctx -> Aff (RouteOutcome {})) search loader head headers (ViewFields Unit ()) }
 defaultLayoutRoute = defaultRoute { beforeLoad = \_ -> pure (Ok {}) }
 
--- | Define a layout around other pages (`Routes/Layout<Name>.purs`). `beforeLoad` must
--- | return the record in the layout's `*Context.purs` module.
+-- | Define a pathless layout around other pages (`Routes/Layout<Name>.purs`). `beforeLoad`
+-- | must return the record in the layout's `*Context.purs` module.
 defineLayoutRoute
-  :: forall id params parentCtx ownCtx ctx ssr deps loaderData
+  :: forall id params search parentCtx ownCtx ctx ssr deps loaderData
    . Union parentCtx ownCtx ctx
   => Nub ctx ctx
   => Wire (Record parentCtx)
@@ -720,48 +874,81 @@ defineLayoutRoute
   => Wire (Record ctx)
   => Wire deps
   => Wire loaderData
-  => LayoutHandle id params parentCtx ownCtx ssr
-  -> LayoutRouteConfig id params parentCtx ownCtx ctx deps loaderData
+  => LayoutHandle id params search parentCtx ownCtx ssr
+  -> LayoutRouteConfig id params search parentCtx ownCtx ctx deps loaderData
   -> CompiledRouteSpec
 defineLayoutRoute (LayoutHandle r) cfg =
   withView_ (compileRoute handle (Just cfg.beforeLoad) cfg) (defineRouteView (viewConfig (cfg.component (routeApi handle)) cfg))
   where
-  handle :: RouteHandle id params Unit parentCtx ssr
-  handle = RouteHandle { path: r.routeId, routeId: r.routeId, search: Nothing, parseSearch: \_ -> unit, ssrOverride: r.ssrOverride }
+  handle :: RouteHandle id params search parentCtx ownCtx ssr
+  handle = RouteHandle { path: r.routeId, routeId: r.routeId, search: r.search, parseSearch: r.parseSearch, ssrOverride: r.ssrOverride }
 
-type RootRouteConfig =
-  { | ViewFields (Effect (ReactComponent {}))
-      ( head :: Maybe (Localization -> Effect HeadMeta)
-      , headers :: Maybe (Effect (Object String))
+type ParentRouteConfig path params search parentCtx ownCtx ctx deps loaderData =
+  LayoutRouteConfig path params search parentCtx ownCtx ctx deps loaderData
+
+-- | Define a path-bearing parent route that provides context via a paired `*Context.purs`
+-- | module (e.g. `Routes/Org/ParamOrgId.purs` + `Routes/Org/ParamOrgIdContext.purs`).
+defineParentRoute
+  :: forall path params search parentCtx ownCtx ctx ssr deps loaderData
+   . Union parentCtx ownCtx ctx
+  => Nub ctx ctx
+  => Wire (Record parentCtx)
+  => Wire (Record ownCtx)
+  => Wire (Record ctx)
+  => Wire deps
+  => Wire loaderData
+  => RouteHandle path params search parentCtx ownCtx ssr
+  -> ParentRouteConfig path params search parentCtx ownCtx ctx deps loaderData
+  -> CompiledRouteSpec
+defineParentRoute handle cfg =
+  withView_ (compileRoute handle (Just cfg.beforeLoad) cfg) (defineRouteView (viewConfig (cfg.component (routeApi handle)) cfg))
+
+type RootRouteConfig search ownCtx deps loaderData =
+  { | RouteFields (BeforeLoadContext () search () -> Aff (RouteOutcome (Record ownCtx))) () search ownCtx deps loaderData
+      ( ViewFields (RouteApi "__root__" () search ownCtx loaderData -> Effect (ReactComponent {}))
+          ( shellComponent :: Maybe (Effect (ReactComponent { children :: JSX }))
+          )
       )
   }
 
--- | The defaults for `defineRootRoute`. Set at least `component`.
-defaultRootRoute :: { | ViewFields Unit (head :: Maybe (Localization -> Effect HeadMeta), headers :: Maybe (Effect (Object String))) }
-defaultRootRoute =
-  { component: unit
-  , pendingComponent: Nothing
-  , notFoundComponent: Nothing
-  , errorComponent: Nothing
-  , head: Nothing
-  , headers: Nothing
-  }
+-- | The defaults for `defineRootRoute`. Set at least `component` (and optionally `shellComponent`).
+defaultRootRoute
+  :: forall ctx search loader head headers
+   . { | DefaultFields (ctx -> Aff (RouteOutcome {})) search loader head headers
+         ( ViewFields Unit
+             ( shellComponent :: Maybe (Effect (ReactComponent { children :: JSX }))
+             )
+         )
+     }
+defaultRootRoute = Record.insert (Proxy :: Proxy "shellComponent") Nothing defaultLayoutRoute
 
 -- | Define the document around every page (`Routes/Root.purs`).
-defineRootRoute :: RootRouteConfig -> CompiledRouteSpec
-defineRootRoute cfg = withView_
-  ( makeRouteOptions_
-      { head: toNullable $ cfg.head <#> \fn { raw } -> formatHeadMeta <$> fn (localizationFromRaw raw)
-      , headers: toNullable cfg.headers
-      }
-  )
-  (defineRouteView (viewConfig cfg.component cfg))
+-- | Supports `shellComponent`, `beforeLoad`, `loader`, `loaderDeps`, `head`, `headers`, and `RootContext.purs`.
+defineRootRoute
+  :: forall search ownCtx ssr deps loaderData
+   . Wire (Record ownCtx)
+  => Wire deps
+  => Wire loaderData
+  => RootHandle search ownCtx ssr
+  -> RootRouteConfig search ownCtx deps loaderData
+  -> CompiledRouteSpec
+defineRootRoute (RootHandle r) cfg =
+  withShell_ (toNullable (map once_ cfg.shellComponent))
+    (withView_ (compileRoute handle (Just cfg.beforeLoad) cfg) (defineRouteView (viewConfig (cfg.component (routeApi handle)) cfg)))
+  where
+  handle :: RouteHandle "__root__" () search () ownCtx ssr
+  handle = RouteHandle { path: "__root__", routeId: "__root__", search: r.search, parseSearch: r.parseSearch, ssrOverride: r.ssrOverride }
 
 type RouteViewConfig = { | ViewFields (Effect (ReactComponent {})) () }
 
 -- | The defaults for `defineRouteView`. Set at least `component`.
 defaultRouteView :: { | ViewFields Unit () }
-defaultRouteView = viewConfig unit defaultRootRoute
+defaultRouteView =
+  { component: unit
+  , pendingComponent: Nothing
+  , notFoundComponent: Nothing
+  , errorComponent: Nothing
+  }
 
 -- | Define the components of a page made with `defineSplitRoute`, in its `*View.purs` module.
 defineRouteView :: RouteViewConfig -> CompiledRouteView
@@ -769,7 +956,7 @@ defineRouteView cfg = makeRouteView_
   { component: once_ cfg.component
   , pendingComponent: toNullable (map once_ cfg.pendingComponent)
   , notFoundComponent: toNullable (map once_ cfg.notFoundComponent)
-  , errorComponent: toNullable (map once_ cfg.errorComponent)
+  , errorComponent: toNullable (map (wrapErrorComponent_ Nothing Just) cfg.errorComponent)
   }
 
 viewConfig :: forall component other r. component -> { | ViewFields other r } -> { | ViewFields component () }
@@ -781,25 +968,26 @@ viewConfig component cfg =
   }
 
 foreign import withView_ :: CompiledRouteSpec -> CompiledRouteView -> CompiledRouteSpec
+foreign import withShell_ :: Nullable (Effect (ReactComponent { children :: JSX })) -> CompiledRouteSpec -> CompiledRouteSpec
 
 -- The loader decides the type of the loader data. A view can't choose it, so this isn't exported.
 routeApi
-  :: forall path params search parentCtx ctx ssr loaderData
+  :: forall path params search parentCtx ownCtx ctx ssr loaderData
    . Wire loaderData
-  => RouteHandle path params search parentCtx ssr
+  => RouteHandle path params search parentCtx ownCtx ssr
   -> RouteApi path params search ctx loaderData
 routeApi (RouteHandle r) = RouteApi { routeId: r.routeId, parseSearch: r.parseSearch, decode: fromWire }
 
 -- Router merges the records of `beforeLoad` and sends them to the browser, so each one is
 -- encoded first, and the merged record is decoded wherever it is used.
 compileRoute
-  :: forall path params search parentCtx added ctx ssr deps loaderData beforeLoad r
+  :: forall path params search parentCtx ownCtx added ctx ssr deps loaderData beforeLoad r
    . Wire (Record parentCtx)
   => Wire added
   => Wire (Record ctx)
   => Wire deps
   => Wire loaderData
-  => RouteHandle path params search parentCtx ssr
+  => RouteHandle path params search parentCtx ownCtx ssr
   -> Maybe (BeforeLoadContext params search parentCtx -> Aff (RouteOutcome added))
   -> { | RouteFields beforeLoad params search ctx deps loaderData r }
   -> CompiledRouteSpec
@@ -826,6 +1014,7 @@ type RawBeforeLoad params =
   , location :: Location
   , signal :: AbortSignal
   , preload :: Boolean
+  , cause :: String
   , raw :: RawLocalization
   }
 
@@ -833,8 +1022,10 @@ type RawLoader params =
   { params :: Record params
   , deps :: WireValue
   , context :: WireValue
+  , location :: Location
   , signal :: AbortSignal
   , preload :: Boolean
+  , cause :: String
   , raw :: RawLocalization
   }
 
@@ -848,9 +1039,11 @@ loaderContext ctx =
   { params: ctx.params
   , deps: fromWire ctx.deps
   , context: fromWire ctx.context
+  , location: ctx.location
   , localization: localizationFromRaw ctx.raw
   , signal: ctx.signal
   , preload: ctx.preload
+  , cause: parseLoaderCause ctx.cause
   }
 
 beforeLoadContext
@@ -867,4 +1060,5 @@ beforeLoadContext parseSearch ctx =
   , localization: localizationFromRaw ctx.raw
   , signal: ctx.signal
   , preload: ctx.preload
+  , cause: parseLoaderCause ctx.cause
   }

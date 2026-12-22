@@ -3,8 +3,15 @@ module TanStack.Router.Components
   ( outlet
   , headContent
   , scripts
+  , scriptOnce
   , clientOnly
   , await
+  , ActiveOptions
+  , ActiveOptionsProps
+  , activeOptions
+  , ActiveLinkProps
+  , ActiveLinkPropsRow
+  , activeLinkProps
   , LinkProps
   , link
   , linkWith
@@ -13,17 +20,29 @@ module TanStack.Router.Components
 import Prelude
 
 import Data.Function.Uncurried (Fn2, runFn2)
+import Foreign (Foreign)
+import Foreign.Object (Object)
 import Prim.Row (class Union)
+import Prim.RowList (class RowToList)
 import React.Basic (JSX, ReactComponent, element)
+import React.Basic.DOM (TrustedHtml)
 import React.Basic.DOM.Internal (CSS)
+import React.Basic.Events (EventHandler)
 import Record.Unsafe.Union (unsafeUnion)
 import TanStack.Router.ClientM (ClientM)
-import TanStack.Router.Route (PreloadStrategy, RouteHandle, preloadStrategyToRaw, routePath, routeSerializeSearch)
+import TanStack.Router.Route (class ExclusiveSearchOption, PreloadStrategy, RouteHandle, preloadStrategyToRaw, routeParseSearch, routePath, routeSerializeSearch)
 import TanStack.Router.Serializable (class Wire, Deferred, WireValue, fromWire)
+import Unsafe.Coerce (unsafeCoerce)
 
 foreign import outlet :: JSX
 foreign import headContent :: JSX
 foreign import scripts :: JSX
+foreign import scriptOnce_ :: TrustedHtml -> JSX
+
+-- | Emit an inline `<script>` once during SSR that removes itself immediately after running
+-- | (e.g. for no-flash theme initialization). Takes `TrustedHtml` to prevent `</script>` injection.
+scriptOnce :: TrustedHtml -> JSX
+scriptOnce = scriptOnce_
 
 foreign import clientOnly_ :: { fallback :: JSX, render :: ClientM JSX } -> JSX
 foreign import await_ :: forall a. { promise :: Deferred a, fallback :: JSX, decode :: WireValue -> a, children :: a -> JSX } -> JSX
@@ -49,42 +68,107 @@ await cfg = await_
   , children: cfg.children
   }
 
+-- | Options controlling when a `Link` is considered active (`exact`, `includeSearch`, `includeHash`, `explicitUndefined`).
+foreign import data ActiveOptions :: Type
+
+type ActiveOptionsProps =
+  ( exact :: Boolean
+  , includeSearch :: Boolean
+  , includeHash :: Boolean
+  , explicitUndefined :: Boolean
+  )
+
+activeOptions
+  :: forall r r_
+   . Union r r_ ActiveOptionsProps
+  => Record r
+  -> ActiveOptions
+activeOptions = unsafeCoerce
+
+-- | Props applied when a `Link` is active (`activeProps`) or inactive (`inactiveProps`).
+foreign import data ActiveLinkProps :: Type
+
+type ActiveLinkPropsRow =
+  ( className :: String
+  , style :: CSS
+  , id :: String
+  , title :: String
+  , _aria :: Object String
+  , _data :: Object String
+  )
+
+activeLinkProps
+  :: forall r r_
+   . Union r r_ ActiveLinkPropsRow
+  => Record r
+  -> ActiveLinkProps
+activeLinkProps = unsafeCoerce
+
 foreign import linkComponent :: forall props. ReactComponent props
 
 type LinkProps search =
   ( search :: search
+  , updateSearch :: search -> search
   , className :: String
   , style :: CSS
-  , activeProps :: { className :: String }
-  , inactiveProps :: { className :: String }
+  , activeProps :: ActiveLinkProps
+  , inactiveProps :: ActiveLinkProps
+  , activeOptions :: ActiveOptions
   , preload :: PreloadStrategy
+  , preloadDelay :: Int
+  , disabled :: Boolean
   , replace :: Boolean
   , resetScroll :: Boolean
   , hash :: String
+  , hashScrollIntoView :: Boolean
+  , viewTransition :: Boolean
+  , reloadDocument :: Boolean
+  , ignoreBlocker :: Boolean
   , target :: String
   , rel :: String
+  , download :: String
+  , id :: String
+  , title :: String
+  , role :: String
+  , tabIndex :: Int
+  , onClick :: EventHandler
+  , _aria :: Object String
+  , _data :: Object String
   )
 
 -- | A link to a page.
 link
-  :: forall path params search ctx ssr
-   . RouteHandle path params search ctx ssr
+  :: forall path params search ctx ownCtx ssr
+   . RouteHandle path params search ctx ownCtx ssr
   -> Record params
   -> Array JSX
   -> JSX
 link handle params = linkWith handle params {}
 
--- | A link with any of `LinkProps`, such as `search` and `className`.
+-- | A link with any of `LinkProps`, such as `search`, `activeOptions`, `className`, or `_aria`.
 linkWith
-  :: forall path params search ctx ssr props props_
+  :: forall path params search ctx ownCtx ssr props props_ propsList
    . Union props props_ (LinkProps search)
-  => RouteHandle path params search ctx ssr
+  => RowToList props propsList
+  => ExclusiveSearchOption propsList
+  => RouteHandle path params search ctx ownCtx ssr
   -> Record params
   -> Record props
   -> Array JSX
   -> JSX
 linkWith handle params props children = element linkComponent $ runFn2 linkProps_
-  { search: routeSerializeSearch handle, preload: preloadStrategyToRaw }
+  { parseSearch: routeParseSearch handle
+  , serializeSearch: routeSerializeSearch handle
+  , preload: preloadStrategyToRaw
+  }
   (unsafeUnion { to: routePath handle, params, children } props)
 
-foreign import linkProps_ :: forall encoders props. Fn2 encoders props props
+foreign import linkProps_
+  :: forall search props
+   . Fn2
+       { parseSearch :: Foreign -> search
+       , serializeSearch :: search -> Foreign
+       , preload :: PreloadStrategy -> Foreign
+       }
+       props
+       props

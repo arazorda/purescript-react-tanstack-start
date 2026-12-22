@@ -82,6 +82,14 @@ form = createFormServerFn { formValidator: \\_ -> Right unit, handler: \\_ -> pu
 formWithMiddleware :: ServerFn POST FormData String
 formWithMiddleware = createFormServerFn
   { middleware: singleMiddleware tagged, formValidator: \\_ -> Right unit, handler: \\_ -> pure "form" }
+rawCsv :: RawServerFn GET Unit
+rawCsv = createRawServerFn GET { handler: \\_ -> pure (textResponse StatusOK "a,b\\n1,2\\n") }
+rawValidated :: RawServerFn POST { id :: Int }
+rawValidated = createRawServerFn POST
+  { middleware: singleMiddleware tagged
+  , inputValidator: safeFromWire
+  , handler: \\{ data: input, context } -> pure (textResponse StatusOK (context.tag <> show input.id))
+  }
 serverOnly = createServerOnlyFn \\(name :: String) -> pure name
 clientOnlyFn = createClientOnlyFn \\(line :: String) -> liftEffect (log line)
 isomorphic :: Unit -> Aff (Maybe String)
@@ -89,13 +97,18 @@ isomorphic = createIsomorphicFn { server: \\_ -> getCookie "theme", client: \\_ 
   const esOut = path.join(tmp, "output-es");
   execFileSync("purs-backend-es", ["build", "--corefn-dir", out, "--output-dir", esOut], { stdio: "ignore" });
   for (const dir of [out, esOut]) {
+    const hoistedFile = path.join(dir, "Hoisted/index.js");
+    const hoistedTransformed = transformPureScriptStart(fs.readFileSync(hoistedFile, "utf8"), hoistedFile);
+    assert.equal(hoistedTransformed.code.match(/createServerFn\(\{ method: "GET" \}\)/g)?.length, 4);
+
     const file = path.join(dir, "Primitives/index.js");
     const { code } = transformPureScriptStart(fs.readFileSync(file, "utf8"), file);
     const count = (re) => code.match(re)?.length ?? 0;
-    assert.equal(count(/createServerFn\(\{ method: "GET" \}\)/g), 3);
-    assert.equal(count(/createServerFn\(\{ method: "POST" \}\)/g), 3);
-    assert.equal(count(/\.validator\(/g), 4);
-    assert.equal(count(/\.middleware\(/g), 3);
+    assert.equal(count(/createServerFn\(\{ method: "GET" \}\)/g), 4);
+    assert.equal(count(/createServerFn\(\{ method: "POST" \}\)/g), 4);
+    assert.equal(count(/runServerMToWebResponse/g), 2);
+    assert.equal(count(/\.validator\(/g), 5);
+    assert.equal(count(/\.middleware\(/g), 4);
     assert.equal(count(/createMiddleware\(\{ type: "(function|request)" \}\)/g), 2);
     assert.equal(count(/createServerOnlyFn\(\(a\)/g), 1);
     assert.equal(count(/createClientOnlyFn\(\(a\)/g), 1);
@@ -125,8 +138,16 @@ mkMode = component "Mode" \\initial -> React.do
 
   compile("OwnTypes", `
 import Control.Lazy as Lazy
+import Data.Array.NonEmpty (NonEmptyArray)
+import Data.DateTime (DateTime)
+import Data.DateTime.Instant (Instant)
 import Data.Either (Either(..))
-import TanStack.Router (class Wire, wireVia)
+import Data.JSDate (JSDate)
+import Data.List (List)
+import Data.Map (Map)
+import Data.Set (Set)
+import Data.ArrayBuffer.Types (Uint8Array)
+import TanStack.Router (class PlainJson, class Wire, wireVia)
 data Theme = Light | Dark
 instance Wire Theme where
   wire = wireVia (case _ of
@@ -139,7 +160,26 @@ newtype UserId = UserId Int
 derive newtype instance Wire UserId
 data Tree = Tree UserId (Array Tree)
 instance Wire Tree where
-  wire = Lazy.defer \\_ -> wireVia (\\(Tree id children) -> { id, children }) \\r -> Right (Tree r.id r.children)`);
+  wire = Lazy.defer \\_ -> wireVia (\\(Tree id children) -> { id, children }) \\r -> Right (Tree r.id r.children)
+type StandardTypes =
+  { ch :: Char
+  , nea :: NonEmptyArray Int
+  , list :: List String
+  , set :: Set Int
+  , map :: Map String Int
+  , jsDate :: JSDate
+  , instant :: Instant
+  , dt :: DateTime
+  , bytes :: Uint8Array
+  }
+checkWire :: forall a. Wire a => a -> a
+checkWire x = x
+checkJson :: forall a. PlainJson a => a -> a
+checkJson x = x
+stdWire :: StandardTypes -> StandardTypes
+stdWire = checkWire
+stdJson :: StandardTypes -> StandardTypes
+stdJson = checkJson`);
   const { wireTheme, wireTree, wireUserId, Tree, Dark } = await import(path.join(out, "OwnTypes/index.js"));
   const { toWire, fromWire, safeFromWire } = await import(path.join(out, "TanStack.Router.Serializable/index.js"));
   const sent = JSON.parse(JSON.stringify(toWire(wireTree)(new Tree(1, [new Tree(2, [])]))));
@@ -156,12 +196,113 @@ bad = fromWire <<< toWire :: Int -> String`, /fromWire/);
 import Generated.Routes as Routes
 import Safe.Coerce (coerce)
 import TanStack.Router (RouteHandle, SSRFull)
-bad = coerce Routes.layoutPrivateHome :: RouteHandle "/home" (id :: String) Unit () SSRFull`, /Could not match|Coercible/);
+bad = coerce Routes.layoutPrivateHome :: RouteHandle "/home" (id :: String) Unit () () SSRFull`, /Could not match|Coercible/);
   compile("CoercedMiddleware", `
 import Safe.Coerce (coerce)
 import TanStack.Start (MiddlewareChain)
 bad :: MiddlewareChain () -> MiddlewareChain (user :: String)
 bad = coerce`, /Could not match|Coercible/);
+  compile("CoercedStartContext", `
+import Safe.Coerce (coerce)
+import TanStack.Start (StartContext)
+bad :: StartContext () () -> StartContext (user :: String) ()
+bad = coerce`, /Could not match|Coercible/);
+  compile("Vertical4StartApis", `
+import Data.Either (Either)
+import Data.Maybe (Maybe(..))
+import Effect.Aff (Aff)
+import Foreign.Object as Object
+import TanStack.Router (CompiledRouteSpec, CompiledRouterOptions, defaultRouterOptions, defineRouterOptionsPerRequest)
+import TanStack.Start (ApiRequest, FunctionMiddleware, GET(..), HandlerType(..), RequestMiddleware, ServerFn, ServerFnError, StartContext, appendNextResultHeader, callServerFnWith, composeMiddleware, continue, createFunctionMiddleware, createRequestMiddleware, createServerFn, defaultStartOptions, defineStart, defineStartWith, devCookieOptions, getGlobalRequestContext, getRequestHost, getRequestIP, getRequestProtocol, getResponseHeader, getResponseStatus, globalFunctionMiddleware, liftRequestMiddleware, nextResultHeader, nextResultStatus, readApiRequestJsonAs, removeResponseHeader, serverFnUrl, setNextResultHeader, singleRequestMiddleware, withServerMiddleware)
+reqMw :: RequestMiddleware () ( reqId :: String )
+reqMw = createRequestMiddleware
+  { server: \\{ pathname, handlerType, next } -> do
+      let _ = pathname <> case handlerType of
+            ServerFnHandler -> "fn"
+            RouterHandler -> "router"
+      res <- next { reqId: "r-1" }
+      let _ = nextResultStatus res
+      let _ = nextResultHeader "x-test" res
+      setNextResultHeader "x-after" "1" res
+      appendNextResultHeader "vary" "Accept" res
+      continue (pure res)
+  }
+started :: { options :: _, context :: StartContext ( reqId :: String ) ( reqId :: String ) }
+started = defineStart (defaultStartOptions { requestMiddleware = singleRequestMiddleware reqMw })
+fnMw :: FunctionMiddleware ( reqId :: String ) ( m :: String )
+fnMw = createFunctionMiddleware { server: \\{ method, context, next } -> continue (next { m: method <> context.reqId }) }
+startedWith :: { options :: _, context :: StartContext ( reqId :: String ) ( reqId :: String, m :: String ) }
+startedWith = defineStartWith
+  (defaultStartOptions { requestMiddleware = singleRequestMiddleware reqMw })
+  (\\reqOnly -> composeMiddleware (globalFunctionMiddleware reqOnly) fnMw)
+fnWithGlobal :: ServerFn GET Unit String
+fnWithGlobal = createServerFn GET
+  { middleware: composeMiddleware (globalFunctionMiddleware started.context) fnMw
+  , handler: \\{ context } -> do
+      g <- getGlobalRequestContext started.context
+      _ <- getRequestIP { xForwardedFor: false }
+      _ <- getRequestHost { xForwardedHost: false }
+      _ <- getRequestProtocol { xForwardedProto: false }
+      _ <- getResponseHeader "x-test"
+      _ <- getResponseStatus
+      removeResponseHeader "x-unused"
+      pure (context.m <> g.reqId)
+  }
+fnWithGlobalChained :: ServerFn GET Unit String
+fnWithGlobalChained = createServerFn GET
+  { middleware: globalFunctionMiddleware startedWith.context
+  , handler: \\{ context } -> pure (context.reqId <> context.m)
+  }
+perRequestRouter :: CompiledRouterOptions
+perRequestRouter = defineRouterOptionsPerRequest (pure (defaultRouterOptions { ssrNonce = Just (pure "req-nonce") }))
+callWithHeaders :: Aff (Either ServerFnError String)
+callWithHeaders = callServerFnWith { headers: Object.singleton "x-custom" "1" } fnWithGlobal unit
+fnEndpoint :: String
+fnEndpoint = serverFnUrl fnWithGlobal
+lifted = liftRequestMiddleware reqMw
+routeWithMw :: CompiledRouteSpec -> CompiledRouteSpec
+routeWithMw = withServerMiddleware (singleRequestMiddleware reqMw)
+jsonBody :: ApiRequest -> _
+jsonBody = readApiRequestJsonAs :: ApiRequest -> _ (Either String { ok :: Boolean })
+devCookies = devCookieOptions`);
+
+  compile("StartContextCollision", `
+import TanStack.Start (FunctionMiddleware, RequestMiddleware, continue, createFunctionMiddleware, createRequestMiddleware, defaultStartOptions, defineStart, singleMiddleware, singleRequestMiddleware)
+reqMw :: RequestMiddleware () ( tag :: String )
+reqMw = createRequestMiddleware { server: \\{ next } -> continue (next { tag: "a" }) }
+fnMw :: FunctionMiddleware () ( tag :: Int )
+fnMw = createFunctionMiddleware { server: \\{ next } -> continue (next { tag: 1 }) }
+bad = defineStart (defaultStartOptions { requestMiddleware = singleRequestMiddleware reqMw, functionMiddleware = singleMiddleware fnMw })`, /tag|Nub/);
+
+  compile("BothSearchAndUpdateSearchLink", `
+import Generated.Routes as Routes
+import TanStack.Router (linkWith)
+bad = linkWith Routes.layoutPrivateHome {} { search: unit, updateSearch: identity } []`, /Pass either/);
+
+  compile("BothSearchAndUpdateSearchNav", `
+import Generated.Routes as Routes
+import TanStack.Router (Navigate, navigateWith)
+bad :: Navigate -> _
+bad nav = navigateWith nav Routes.layoutPrivateHome {} { search: unit, updateSearch: identity }`, /Pass either/);
+
+  compile("OptionalHooksParentLayoutRoot", `
+import Data.Maybe (Maybe)
+import React.Basic.Hooks (Hook)
+import TanStack.Router (LayoutHandle, MatchRoute, RootHandle, RouteHandle, SSRFull, UseOptionalRouteContext, UseOptionalSearch, matchRouteAny, matchRouteFuzzyAny, useOptionalRouteContextFrom, useOptionalRouteContextFromLayout, useOptionalRouteContextFromRoot, useOptionalSearchFromLayout, useOptionalSearchFromRoot)
+checkParentCtx :: RouteHandle "/org/$orgId" ( orgId :: String ) Unit ( theme :: String ) ( org :: String ) SSRFull -> Hook UseOptionalRouteContext (Maybe { theme :: String, org :: String })
+checkParentCtx = useOptionalRouteContextFrom
+checkLayoutSearch :: LayoutHandle "/_app" () { tab :: String } () () SSRFull -> Hook UseOptionalSearch (Maybe { tab :: String })
+checkLayoutSearch = useOptionalSearchFromLayout
+checkLayoutCtx :: LayoutHandle "/_app" () Unit ( theme :: String ) ( user :: String ) SSRFull -> Hook UseOptionalRouteContext (Maybe { theme :: String, user :: String })
+checkLayoutCtx = useOptionalRouteContextFromLayout
+checkRootSearch :: RootHandle { q :: String } () SSRFull -> Hook UseOptionalSearch (Maybe { q :: String })
+checkRootSearch = useOptionalSearchFromRoot
+checkRootCtx :: RootHandle Unit ( theme :: String ) SSRFull -> Hook UseOptionalRouteContext (Maybe { theme :: String })
+checkRootCtx = useOptionalRouteContextFromRoot
+checkMatchAny :: MatchRoute -> RouteHandle "/org/$orgId" ( orgId :: String ) Unit () () SSRFull -> Maybe { orgId :: String }
+checkMatchAny = matchRouteAny
+checkMatchFuzzyAny :: MatchRoute -> RouteHandle "/org/$orgId" ( orgId :: String ) Unit () () SSRFull -> Maybe { orgId :: String }
+checkMatchFuzzyAny = matchRouteFuzzyAny`);
 
   compile("WidenParent", `
 import Generated.Routes as Routes
@@ -191,11 +332,104 @@ import React.Basic (JSX)
 import React.Basic.DOM as R
 bad :: String -> JSX
 bad text = R.div { dangerouslySetInnerHTML: { __html: text } }`, /TrustedHtml/);
+  compile("StringAsHtmlResponse", `
+import TanStack.Start (ApiResponse, HttpStatus(..), htmlResponse)
+bad :: String -> ApiResponse
+bad s = htmlResponse StatusOK s`, /TrustedHtml/);
   compile("StringAsScript", `
-import Foreign.Object as Object
 import TanStack.Router (HeadScript, inlineScript)
 bad :: String -> HeadScript
-bad text = inlineScript text Object.empty`, /TrustedHtml/);
+bad text = inlineScript text {}`, /TrustedHtml/);
+  compile("StringAsStyle", `
+import TanStack.Router (HeadStyle, inlineStyle)
+bad :: String -> HeadStyle
+bad text = inlineStyle text {}`, /TrustedHtml/);
+  compile("StringAsScriptOnce", `
+import React.Basic (JSX)
+import TanStack.Router (scriptOnce)
+bad :: String -> JSX
+bad text = scriptOnce text`, /TrustedHtml/);
+  compile("BadScriptAttr", `
+import TanStack.Router (HeadScript, externalScript)
+bad :: HeadScript
+bad = externalScript "/app.js" { defer: "true" }`, /Boolean|String/);
+  compile("BadMetaAttr", `
+import TanStack.Router (MetaTag, meta)
+bad :: MetaTag
+bad = meta { charset: "utf-8" }`, /charset|Union/);
+  compile("BadLinkAttr", `
+import TanStack.Router (LinkTag, linkTag)
+bad :: LinkTag
+bad = linkTag { rel: "alternate", href: "/", hreflang: "en" }`, /hreflang|Union/);
+  compile("ValidHeadTags", `
+import Data.Maybe (Maybe(..))
+import React.Basic (JSX)
+import React.Basic.DOM (unsafeTrustedHtml)
+import TanStack.Router (HeadMeta, canonicalLink, emptyHeadMeta, externalScript, iconLink, inlineScript, inlineStyle, meta, metaCharSet, metaHttpEquiv, metaName, metaProperty, preconnectLink, preloadLink, scriptOnce, stylesheetLink)
+okHead :: HeadMeta
+okHead = emptyHeadMeta
+  { title = Just "Title"
+  , meta =
+      [ metaCharSet "utf-8"
+      , metaName "description" "Desc"
+      , metaProperty "og:image" "https://example.com/og.png"
+      , metaHttpEquiv "x-ua-compatible" "IE=edge"
+      , meta { name: "theme-color", content: "#000", media: "(prefers-color-scheme: dark)" }
+      ]
+  , links =
+      [ canonicalLink "https://example.com"
+      , iconLink "/favicon.ico"
+      , stylesheetLink "/print.css"
+      , preconnectLink "https://fonts.gstatic.com"
+      , preloadLink { href: "/font.woff2", as: "font", type: "font/woff2", crossOrigin: "anonymous" }
+      ]
+  , styles = [ inlineStyle (unsafeTrustedHtml "body { color: #111; }") { media: "screen" } ]
+  , scripts =
+      [ externalScript "/a.js" { defer: true, async: false, crossOrigin: "anonymous" }
+      , inlineScript (unsafeTrustedHtml "window.__x = 1;") { type: "module" }
+      ]
+  }
+okOnce :: JSX
+okOnce = scriptOnce (unsafeTrustedHtml "document.documentElement.dataset.theme = 'dark'")`);
+  compile("Vertical2RouterApis", `
+import Data.Maybe (Maybe(..))
+import Effect.Aff (Aff)
+import Foreign.Object as Object
+import Generated.Routes as Routes
+import React.Basic (JSX)
+import TanStack.Router (BlockerState(..), RedirectTarget, RouteOutcome, RouterStatus(..), SearchCodec, activeLinkProps, activeOptions, booleanParam, clearCache, defaultedParam, errorMessage, historyBack, historyForward, historyGo, intParam, invalidateRouterWith, linkWith, matchRoute, matchRouteFuzzy, navigateWith, notFoundAt, notFoundAtRoot, optionalParam, preloadRoute, redirectExternalWith, redirectWith, recordSearchCodec, stringArrayParam, trimmedStringParam, useBlocker, useMatchRoute, useNavigate, useRouter, useRouterState, viaParam)
+type FilterSearch = { q :: Maybe String, page :: Int, archived :: Boolean, tags :: Array String }
+filterCodec :: SearchCodec FilterSearch
+filterCodec = recordSearchCodec
+  { q: optionalParam trimmedStringParam
+  , page: defaultedParam 1 intParam
+  , archived: defaultedParam false booleanParam
+  , tags: defaultedParam [] stringArrayParam
+  }
+okLink :: JSX
+okLink = linkWith Routes.layoutPrivateHome {}
+  { className: "nav"
+  , activeOptions: activeOptions { exact: true, includeSearch: false }
+  , activeProps: activeLinkProps { className: "active", _aria: Object.singleton "current" "page" }
+  , _aria: Object.singleton "label" "Home"
+  , _data: Object.singleton "testid" "home-link"
+  , disabled: false
+  , viewTransition: true
+  } []
+okRedirect :: RedirectTarget
+okRedirect = redirectWith Routes.layoutPrivateHome {} { statusCode: 301, replace: true, hash: "top" }
+okExtRedirect :: RedirectTarget
+okExtRedirect = redirectExternalWith "https://example.com" { statusCode: 302 }
+okNotFound :: RouteOutcome Unit
+okNotFound = notFoundAt Routes.layoutPrivateHome
+okRootNotFound :: RouteOutcome Unit
+okRootNotFound = notFoundAtRoot
+okErrMsg :: _ -> String
+okErrMsg = errorMessage`);
+  compile("BadLinkActiveOption", `
+import Generated.Routes as Routes
+import TanStack.Router (activeOptions, linkWith)
+bad = linkWith Routes.layoutPrivateHome {} { activeOptions: activeOptions { exact: "yes" } } []`, /Boolean|String/);
   compile("NoComponent", `
 import Generated.Routes as Routes
 import TanStack.Router (CompiledRouteSpec, defaultRoute, defineRoute)
@@ -205,9 +439,24 @@ bad = defineRoute Routes.layoutPrivateHome defaultRoute`, /Unit/);
 import Data.Maybe (Maybe(..))
 import React.Basic.Hooks (reactComponent)
 import TanStack.Router (CompiledRouteSpec, LayoutHandle, RouteOutcome(..), SSRFull, defaultLayoutRoute, defineLayoutRoute)
-bad :: LayoutHandle "/private" () () ( user :: String ) SSRFull -> CompiledRouteSpec
+bad :: LayoutHandle "/private" () Unit () ( user :: String ) SSRFull -> CompiledRouteSpec
 bad handle = defineLayoutRoute handle defaultLayoutRoute
   { component = \\_ -> reactComponent "Private" \\_ -> pure mempty }`, /user/);
+  compile("RootContextMissing", `
+import React.Basic.Hooks (reactComponent)
+import TanStack.Router (CompiledRouteSpec, RootHandle, SSRFull, defaultRootRoute, defineRootRoute)
+bad :: RootHandle Unit ( theme :: String ) SSRFull -> CompiledRouteSpec
+bad handle = defineRootRoute handle defaultRootRoute
+  { component = \\_ -> reactComponent "Root" \\_ -> pure mempty }`, /theme/);
+  compile("ParentRouteWithContext", `
+import Data.Maybe (Maybe(..))
+import React.Basic.Hooks (reactComponent)
+import TanStack.Router (CompiledRouteSpec, RouteHandle, RouteOutcome(..), SSRFull, defaultLayoutRoute, defineParentRoute, link)
+ok :: RouteHandle "/org/$orgId" ( orgId :: String ) Unit () ( org :: String ) SSRFull -> CompiledRouteSpec
+ok handle = defineParentRoute handle defaultLayoutRoute
+  { beforeLoad = \\{ params } -> pure (Ok { org: params.orgId })
+  , component = \\_ -> reactComponent "Org" \\_ -> pure (link handle { orgId: "acme" } [])
+  }`);
   compile("UnknownOption", `
 import Data.Either (Either(..))
 import TanStack.Start (GET(..), createServerFn)
@@ -231,7 +480,7 @@ bad = createServerFn POST { handler: \\_ -> pure "ok" }`, /Unit/);
   compile("EffectInContext", `
 import TanStack.Router (LayoutHandle, SSRFull, defineLayoutRoute)
 import Effect (Effect)
-bad :: LayoutHandle "/private" () () ( action :: Effect Unit ) SSRFull -> _
+bad :: LayoutHandle "/private" () Unit () ( action :: Effect Unit ) SSRFull -> _
 bad handle = defineLayoutRoute handle`, /Wire/);
 
   for (const kind of ["Function", "Request"]) {

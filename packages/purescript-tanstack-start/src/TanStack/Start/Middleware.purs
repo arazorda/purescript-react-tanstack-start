@@ -7,21 +7,32 @@
 -- @inline export createFunctionMiddleware never
 -- @inline export createRequestMiddleware never
 module TanStack.Start.Middleware
-  ( FunctionMiddleware
+  ( HandlerType(..)
+  , parseHandlerType
+  , FunctionMiddleware
   , RequestMiddleware
   , MiddlewareChain
   , RequestMiddlewareChain
   , RawMiddleware
   , NextResult
+  , nextResultStatus
+  , nextResultHeader
+  , setNextResultHeader
+  , appendNextResultHeader
   , MiddlewareOutcome(..)
   , continue
   , createFunctionMiddleware
   , createRequestMiddleware
+  , liftRequestMiddleware
+  , noFunctionMiddleware
   , singleMiddleware
   , composeMiddleware
+  , noRequestMiddleware
   , singleRequestMiddleware
   , composeRequestMiddleware
-  , noRequestMiddleware
+  , withServerMiddleware
+  , unsafeSeedMiddlewareChain
+  , unsafeSeedRequestMiddlewareChain
   , toRawMiddlewareArray
   , toRawRequestMiddlewareArray
   , runMiddlewareOutcome
@@ -33,18 +44,50 @@ module TanStack.Start.Middleware
 import Prelude
 
 import Control.Promise (Promise, fromAff, toAff')
+import Data.Function.Uncurried (Fn2, runFn2)
+import Data.Maybe (Maybe)
+import Data.Nullable (Nullable, toMaybe)
 import Effect (Effect)
 import Effect.Class (liftEffect)
 import Effect.Exception (Error)
+import Effect.Uncurried (EffectFn3, runEffectFn3)
 import Foreign (Foreign)
 import Prim.Row (class Nub, class Union)
-import TanStack.Router.Route (RedirectTarget)
-import TanStack.Start.Http (ApiResponse, WebResponse, toWebResponse)
+import TanStack.Router.Route (AbortSignal, CompiledRouteSpec, RedirectTarget)
+import TanStack.Start.Http (ApiRequest, ApiResponse, WebResponse, toWebResponse)
 import TanStack.Start.ServerM (ServerM, hideErrors, throwServerNotFound, throwServerRedirect, unsafeMkServerM, unsafeRunServerM)
 import Unsafe.Coerce (unsafeCoerce)
 
+-- | Whether a request middleware is handling a server function RPC or a router page/API request.
+data HandlerType
+  = ServerFnHandler
+  | RouterHandler
+
+derive instance Eq HandlerType
+
+parseHandlerType :: String -> HandlerType
+parseHandlerType = case _ of
+  "serverFn" -> ServerFnHandler
+  _ -> RouterHandler
+
 -- | Opaque continuation result returned exclusively by calling `next`.
 foreign import data NextResult :: Type
+
+-- | Read the HTTP status code of the downstream response (0 when called inside function middleware).
+nextResultStatus :: NextResult -> Int
+nextResultStatus = nextResultStatus_
+
+-- | Read a header from the downstream response after calling `next` in request middleware.
+nextResultHeader :: String -> NextResult -> Maybe String
+nextResultHeader name res = toMaybe (runFn2 nextResultHeader_ name res)
+
+-- | Set a header on the downstream response after calling `next` in request middleware.
+setNextResultHeader :: String -> String -> NextResult -> ServerM Unit
+setNextResultHeader name value res = liftEffect (runEffectFn3 setNextResultHeader_ name value res)
+
+-- | Append a header on the downstream response after calling `next` in request middleware.
+appendNextResultHeader :: String -> String -> NextResult -> ServerM Unit
+appendNextResultHeader name value res = liftEffect (runEffectFn3 appendNextResultHeader_ name value res)
 
 -- | Exhaustive outcome of a server middleware step.
 -- | Forces every code path to either continue via `next` or explicitly short-circuit.
@@ -99,14 +142,19 @@ foreign import notRewritten :: forall a. String -> a
 
 foreign import nextError_ :: Foreign -> Error
 foreign import restoreNextError_ :: Promise NextResult -> Promise NextResult
-
 foreign import responseAsNextResult_ :: WebResponse -> NextResult
+foreign import nextResultStatus_ :: NextResult -> Int
+foreign import nextResultHeader_ :: Fn2 String NextResult (Nullable String)
+foreign import setNextResultHeader_ :: EffectFn3 String String NextResult Unit
+foreign import appendNextResultHeader_ :: EffectFn3 String String NextResult Unit
 
 -- | Define a server-function middleware that runs on the server and injects `addedCtx`.
 createFunctionMiddleware
   :: forall reqCtx addedCtx
    . { server ::
-         { context :: Record reqCtx
+         { method :: String
+         , signal :: AbortSignal
+         , context :: Record reqCtx
          , next :: Record addedCtx -> ServerM NextResult
          }
          -> ServerM MiddlewareOutcome
@@ -114,18 +162,34 @@ createFunctionMiddleware
   -> FunctionMiddleware reqCtx addedCtx
 createFunctionMiddleware _ = notRewritten "createFunctionMiddleware"
 
--- | Define a request middleware that runs for HTTP requests (global `Start.purs` or
--- | per-route API middleware) and injects `addedCtx`.
+-- | Define a request middleware that runs for HTTP requests (global `Start.purs`, page
+-- | `withServerMiddleware`, or per-route API middleware) and injects `addedCtx`.
 createRequestMiddleware
   :: forall reqCtx addedCtx
    . { server ::
-         { context :: Record reqCtx
+         { request :: ApiRequest
+         , pathname :: String
+         , handlerType :: HandlerType
+         , context :: Record reqCtx
          , next :: Record addedCtx -> ServerM NextResult
          }
          -> ServerM MiddlewareOutcome
      }
   -> RequestMiddleware reqCtx addedCtx
 createRequestMiddleware _ = notRewritten "createRequestMiddleware"
+
+-- | Use a `RequestMiddleware` inside a `FunctionMiddleware` / `ServerFn` chain.
+-- |
+-- | Note: inside a server function pipeline, `NextResult` wraps the function result rather than
+-- | an HTTP `Response`, so `setNextResultHeader`/`appendNextResultHeader` are no-ops; use
+-- | `setResponseHeader`/`appendResponseHeader` from `TanStack.Start` to modify response headers
+-- | across both request and server-function pipelines.
+liftRequestMiddleware :: forall reqCtx addedCtx. RequestMiddleware reqCtx addedCtx -> FunctionMiddleware reqCtx addedCtx
+liftRequestMiddleware = unsafeCoerce
+
+-- | An empty function middleware chain.
+noFunctionMiddleware :: MiddlewareChain ()
+noFunctionMiddleware = MiddlewareChain []
 
 -- | Lift a single root function middleware (requiring `()`) into a `MiddlewareChain`.
 singleMiddleware :: forall addedCtx. FunctionMiddleware () addedCtx -> MiddlewareChain addedCtx
@@ -143,6 +207,10 @@ composeMiddleware
 composeMiddleware (MiddlewareChain mws) mw =
   MiddlewareChain (mws <> [ unsafeCoerce mw ])
 
+-- | An empty request middleware chain.
+noRequestMiddleware :: RequestMiddlewareChain ()
+noRequestMiddleware = RequestMiddlewareChain []
+
 -- | Lift a single root request middleware (requiring `()`) into a `RequestMiddlewareChain`.
 singleRequestMiddleware :: forall addedCtx. RequestMiddleware () addedCtx -> RequestMiddlewareChain addedCtx
 singleRequestMiddleware mw = RequestMiddlewareChain [ unsafeCoerce mw ]
@@ -159,8 +227,20 @@ composeRequestMiddleware
 composeRequestMiddleware (RequestMiddlewareChain mws) mw =
   RequestMiddlewareChain (mws <> [ unsafeCoerce mw ])
 
-noRequestMiddleware :: RequestMiddlewareChain ()
-noRequestMiddleware = RequestMiddlewareChain []
+-- | Attach per-route server `RequestMiddleware` (`server.middleware`) to a page, layout, or
+-- | root route. Safe to call in isomorphic route modules without importing `TanStack.Start.Server`.
+withServerMiddleware :: forall ctx. RequestMiddlewareChain ctx -> CompiledRouteSpec -> CompiledRouteSpec
+withServerMiddleware chain = withServerMiddleware_ (toRawRequestMiddlewareArray chain)
+
+foreign import withServerMiddleware_ :: Array RawMiddleware -> CompiledRouteSpec -> CompiledRouteSpec
+
+-- | Internal: seed a chain with context already provided by global `Start.purs` middleware.
+unsafeSeedMiddlewareChain :: forall ctx. MiddlewareChain ctx
+unsafeSeedMiddlewareChain = MiddlewareChain []
+
+-- | Internal: seed a request chain with context already provided by global `Start.purs` middleware.
+unsafeSeedRequestMiddlewareChain :: forall ctx. RequestMiddlewareChain ctx
+unsafeSeedRequestMiddlewareChain = RequestMiddlewareChain []
 
 toRawMiddlewareArray :: forall ctx. MiddlewareChain ctx -> Array RawMiddleware
 toRawMiddlewareArray (MiddlewareChain mws) = mws
