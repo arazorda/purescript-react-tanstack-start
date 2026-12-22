@@ -295,6 +295,8 @@ newtype RouteHandle (path :: Symbol) (params :: Row Type) (search :: Type) (pare
     , ssrOverride :: Maybe Foreign
     }
 
+type role RouteHandle nominal nominal nominal nominal nominal
+
 -- | Phantom-typed handle for a pathless layout route (`Routes/Layout<Name>.purs`).
 -- | `ownCtx` is statically tied to the layout's paired `*Context.purs` row.
 newtype LayoutHandle (id :: Symbol) (params :: Row Type) (parentCtx :: Row Type) (ownCtx :: Row Type) (parentSSR :: Type) =
@@ -302,6 +304,8 @@ newtype LayoutHandle (id :: Symbol) (params :: Row Type) (parentCtx :: Row Type)
     { routeId :: String
     , ssrOverride :: Maybe Foreign
     }
+
+type role LayoutHandle nominal nominal nominal nominal nominal
 
 routePath :: forall path params search ctx ssr. RouteHandle path params search ctx ssr -> String
 routePath (RouteHandle r) = r.path
@@ -388,6 +392,8 @@ newtype StaticRouteApi (path :: Symbol) (params :: Row Type) (search :: Type) (c
     , parseSearch :: Foreign -> search
     }
 
+type role StaticRouteApi nominal nominal nominal nominal
+
 -- | API handle for routes with a loader.
 -- | Carries route ID, path, search parser, context row, and `fromWire` decoder.
 newtype LoadedRouteApi (path :: Symbol) (params :: Row Type) (search :: Type) (ctx :: Row Type) (loaderData :: Type) =
@@ -397,6 +403,8 @@ newtype LoadedRouteApi (path :: Symbol) (params :: Row Type) (search :: Type) (c
     , parseSearch :: Foreign -> search
     , decode :: WireValue -> loaderData
     }
+
+type role LoadedRouteApi nominal nominal nominal nominal nominal
 
 -- | Construct a `StaticRouteApi` from a `RouteHandle` (used by split `*View.purs` routes).
 staticRouteApi

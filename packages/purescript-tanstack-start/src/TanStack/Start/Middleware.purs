@@ -71,8 +71,12 @@ foreign import data RequestMiddleware :: Row Type -> Row Type -> Type
 -- | Type-checked sequence of function middleware whose cumulative provided context is `outCtx`.
 newtype MiddlewareChain (outCtx :: Row Type) = MiddlewareChain (Array RawMiddleware)
 
+type role MiddlewareChain nominal
+
 -- | Type-checked sequence of request middleware whose cumulative provided context is `outCtx`.
 newtype RequestMiddlewareChain (outCtx :: Row Type) = RequestMiddlewareChain (Array RawMiddleware)
+
+type role RequestMiddlewareChain nominal
 
 foreign import data RawMiddleware :: Type
 

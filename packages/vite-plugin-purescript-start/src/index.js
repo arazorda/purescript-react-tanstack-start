@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { createDevServer } from "./dev.js";
 import { refreshPlugin } from "./refresh.js";
+import { checkSources } from "./strict.js";
 import {
   scanPureScriptRoutes,
   syncPureScriptRoutes,
@@ -45,6 +46,9 @@ const findWorkspace = (from) => {
  *
  * `vite dev` compiles with `purs`. `buildCommand` replaces `spago build` in `vite build`: it
  * runs in a shell, in the folder of the spago workspace. `autoBuild: false` turns both off.
+ *
+ * `strict` stops code that the types can't check: `unsafe` functions, `foreign import`, and
+ * the internal modules of this library. `strict: { allow: ["My.Module"] }` skips a module.
  */
 export function purescriptTanStackStart(options = {}) {
   const {
@@ -54,6 +58,7 @@ export function purescriptTanStackStart(options = {}) {
     spagoPackage,
     autoBuild = true,
     buildCommand,
+    strict = true,
     tanstackStart = {},
   } = options;
 
@@ -79,6 +84,10 @@ export function purescriptTanStackStart(options = {}) {
   const sync = ({ pursOnly } = {}) =>
     syncPureScriptRoutes({ pursSrcDir: paths.source, pursOutputDir: paths.output, shimRoutesDir: paths.shims, pursOnly });
 
+  const check = () => {
+    if (strict) checkSources(paths.source, { generated: paths.generated, allow: strict.allow });
+  };
+
   const build = () => {
     const key = `${paths.workspace}::${buildCommand ?? spagoPackage ?? ""}`;
     if (!autoBuild || builtKeys.has(key)) return;
@@ -92,7 +101,7 @@ export function purescriptTanStackStart(options = {}) {
     if (status !== 0) throw new Error(`${label} failed with exit code ${status ?? signal}`);
   };
 
-  const dev = createDevServer({ paths: () => paths, spagoPackage, autoBuild, sync });
+  const dev = createDevServer({ paths: () => paths, spagoPackage, autoBuild, sync, check });
 
   const plugin = {
     name: "vite-plugin-purescript-start",
@@ -103,6 +112,7 @@ export function purescriptTanStackStart(options = {}) {
       if (isPreview) return;
       if (command === "serve") return dev.start();
       sync();
+      check();
       build();
     },
 

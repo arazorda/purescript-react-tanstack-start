@@ -375,7 +375,6 @@ export function transformPureScriptStart(code, id) {
           }
           const wireOutArg = args[args.length - 2];
           const wireOutSrc = code.slice(wireOutArg.start, wireOutArg.end);
-          const encodeExpr = `(${wireOutSrc}).toWire`;
 
           if (fnName === "createFormServerFn") {
             if (!props.handler || !props.formValidator) {
@@ -388,7 +387,7 @@ export function transformPureScriptStart(code, id) {
             ms.overwrite(
               span.start,
               span.end,
-              `createServerFn({ method: "POST" }).validator((raw) => ${serverFnNs}.runFormValidatorOrThrow(${props.formValidator})(raw)).handler(async (ctx) => ${serverFnNs}.runServerMToWirePromise(${encodeExpr})((${props.handler})(ctx))())`
+              `createServerFn({ method: "POST" }).validator((raw) => ${serverFnNs}.runFormValidatorOrThrow(${props.formValidator})(raw)).handler(async (ctx) => ${serverFnNs}.runServerMToWirePromise(${wireOutSrc})((${props.handler})(ctx))())`
             );
             transformed = true;
             return false;
@@ -405,7 +404,7 @@ export function transformPureScriptStart(code, id) {
             ms.overwrite(
               span.start,
               span.end,
-              `createServerFn({ method: "POST" }).middleware(${props.middleware}).validator((raw) => ${serverFnNs}.runFormValidatorOrThrow(${props.formValidator})(raw)).handler(async (ctx) => ${serverFnNs}.runServerMToWirePromise(${encodeExpr})((${props.handler})(ctx))())`
+              `createServerFn({ method: "POST" }).middleware(${props.middleware}).validator((raw) => ${serverFnNs}.runFormValidatorOrThrow(${props.formValidator})(raw)).handler(async (ctx) => ${serverFnNs}.runServerMToWirePromise(${wireOutSrc})((${props.handler})(ctx))())`
             );
             transformed = true;
             return false;
@@ -430,7 +429,6 @@ export function transformPureScriptStart(code, id) {
         // dictWireOutput is always args[args.length - 3] (right before method and spec)
         const wireOutArg = args[args.length - 3];
         const wireOutSrc = code.slice(wireOutArg.start, wireOutArg.end);
-        const encodeExpr = `(${wireOutSrc}).toWire`;
 
         if (fnName === "createServerFn") {
           if (!props.handler) {
@@ -439,7 +437,7 @@ export function transformPureScriptStart(code, id) {
           ms.overwrite(
             span.start,
             span.end,
-            `createServerFn({ method: "${method}" }).handler(async () => ${serverFnNs}.runServerMToWirePromise(${encodeExpr})(${props.handler})())`
+            `createServerFn({ method: "${method}" }).handler(async () => ${serverFnNs}.runServerMToWirePromise(${wireOutSrc})(${props.handler})())`
           );
           transformed = true;
           return false;
@@ -456,7 +454,7 @@ export function transformPureScriptStart(code, id) {
           ms.overwrite(
             span.start,
             span.end,
-            `createServerFn({ method: "${method}" }).validator((raw) => ${serverFnNs}.runValidatorOrThrow(${props.inputValidator})(raw)).handler(async (ctx) => ${serverFnNs}.runServerMToWirePromise(${encodeExpr})((${props.handler})(ctx))())`
+            `createServerFn({ method: "${method}" }).validator((raw) => ${serverFnNs}.runValidatorOrThrow(${props.inputValidator})(raw)).handler(async (ctx) => ${serverFnNs}.runServerMToWirePromise(${wireOutSrc})((${props.handler})(ctx))())`
           );
           transformed = true;
           return false;
@@ -473,7 +471,7 @@ export function transformPureScriptStart(code, id) {
           ms.overwrite(
             span.start,
             span.end,
-            `createServerFn({ method: "${method}" }).middleware(${props.middleware}).handler(async (ctx) => ${serverFnNs}.runServerMToWirePromise(${encodeExpr})((${props.handler})(ctx))())`
+            `createServerFn({ method: "${method}" }).middleware(${props.middleware}).handler(async (ctx) => ${serverFnNs}.runServerMToWirePromise(${wireOutSrc})((${props.handler})(ctx))())`
           );
           transformed = true;
           return false;
@@ -490,7 +488,7 @@ export function transformPureScriptStart(code, id) {
           ms.overwrite(
             span.start,
             span.end,
-            `createServerFn({ method: "${method}" }).middleware(${props.middleware}).validator((raw) => ${serverFnNs}.runValidatorOrThrow(${props.inputValidator})(raw)).handler(async (ctx) => ${serverFnNs}.runServerMToWirePromise(${encodeExpr})((${props.handler})(ctx))())`
+            `createServerFn({ method: "${method}" }).middleware(${props.middleware}).validator((raw) => ${serverFnNs}.runValidatorOrThrow(${props.inputValidator})(raw)).handler(async (ctx) => ${serverFnNs}.runServerMToWirePromise(${wireOutSrc})((${props.handler})(ctx))())`
           );
           transformed = true;
           return false;
@@ -549,10 +547,11 @@ export function transformPureScriptStart(code, id) {
         }
         neededStartImports.add("createIsomorphicFn");
         if (member) handledCalleeNodes.add(rootCallee);
+        needsAffBridge = true;
         ms.overwrite(
           span.start,
           span.end,
-          `createIsomorphicFn().server(${props.server}).client(${props.client})`
+          `((__fn) => (a) => __tss_toAffE(() => __fn(a)))(createIsomorphicFn().server((a) => ${serverFnNs}.runServerMToPromise((${props.server})(a))()).client(async (a) => (${props.client})(a)()))`
         );
         transformed = true;
         return false;

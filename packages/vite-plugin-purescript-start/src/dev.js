@@ -34,9 +34,9 @@ const settled = (action, delay) => {
 
 /**
  * `paths()` returns `{ workspace, output, generated }`. `sync({ pursOnly })` writes the
- * generated files.
+ * generated files. `check()` throws if the sources contain unchecked code.
  */
-export function createDevServer({ paths, spagoPackage, autoBuild, sync }) {
+export function createDevServer({ paths, spagoPackage, autoBuild, sync, check }) {
   let sources = [];
   let sourcesChanged = true;
   let logger = console;
@@ -78,12 +78,14 @@ export function createDevServer({ paths, spagoPackage, autoBuild, sync }) {
     sync({ pursOnly: true });
     if (sourcesChanged) await findSources(showProgress);
     const { workspace, output: outputDir } = paths();
-    const args = ["compile", "--codegen", "corefn,docs,js,sourcemaps", "--json-errors", "--output", outputDir];
+    // An absolute output path gives wrong paths in the source maps.
+    const args = ["compile", "--codegen", "corefn,docs,js,sourcemaps", "--json-errors", "--output", path.relative(workspace, outputDir)];
     const { output } = await run("purs", [...args, ...sources], workspace, showProgress);
     if (!output.includes("{")) throw new Error(`purs compile failed:\n${output}`);
     const { warnings, errors } = JSON.parse(output.slice(output.indexOf("{")));
     for (const warning of warnings) if (isLocal(warning.filename ?? "")) logger.warn(`\n${describe(warning)}`);
     if (errors.length === 0) {
+      check();
       sync();
       return;
     }
@@ -93,7 +95,7 @@ export function createDevServer({ paths, spagoPackage, autoBuild, sync }) {
   };
 
   const compile = async (showProgress) => {
-    const found = await runCompiler(showProgress).catch((error) => ({ message: error.message }));
+    const found = await runCompiler(showProgress).catch(({ message, loc }) => ({ message, loc }));
     failure = found && { ...found, stack: "", plugin: "vite-plugin-purescript-start" };
     if (failure) logger.error(`\n${failure.message}`);
   };

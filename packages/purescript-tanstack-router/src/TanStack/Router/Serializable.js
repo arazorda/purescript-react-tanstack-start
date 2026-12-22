@@ -116,26 +116,7 @@ export function encodeRecord_(entries) {
   };
 }
 
-export function decodeRecord_(entries) {
-  let allId = true;
-  for (let i = 0; i < entries.length; i++) {
-    if (!isIdentity(entries[i].fn)) {
-      allId = false;
-      break;
-    }
-  }
-  if (allId) return IDENTITY;
-  return (rec) => {
-    const out = {};
-    for (let i = 0; i < entries.length; i++) {
-      const { key, fn } = entries[i];
-      out[key] = fn(rec[key]);
-    }
-    return out;
-  };
-}
-
-// --- Total, backend- and minifier-safe Wire decoders (`safeFromWire`) ---
+export const decodeRecord_ = encodeRecord_;
 
 function unpackEither(foldEither, e) {
   let ok = false;

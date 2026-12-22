@@ -3,12 +3,12 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { syncPureScriptRoutes, transformPureScriptStart } from "../packages/vite-plugin-purescript-start/src/index.js";
 import { refreshModule, refreshShim } from "../packages/vite-plugin-purescript-start/src/refresh.js";
 
-const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "purs-start-compile-"));
+// Inside `node_modules`, so that compiled modules can import the library's packages.
+const tmp = fs.mkdtempSync(path.resolve("node_modules/.purs-start-compile-"));
 const out = path.join(tmp, "output");
 const src = path.join(tmp, "src");
 const sources = execFileSync("spago", ["sources"], { encoding: "utf8" })
@@ -57,6 +57,8 @@ d = createServerFn GET { handler: pure 2 }`);
   // forms that TanStack Start can split.
   compile("Primitives", `
 import Data.Either (Either(..))
+import Data.Maybe (Maybe(..))
+import Effect.Aff (Aff)
 import Effect.Class (liftEffect)
 import Effect.Console (log)
 import TanStack.Router (safeFromWire)
@@ -82,8 +84,8 @@ formWithMiddleware = createFormServerFnWithMiddleware
   { middleware: singleMiddleware tagged, formValidator: \\_ -> Right unit, handler: \\_ -> pure "form" }
 serverOnly = createServerOnlyFn \\(name :: String) -> pure name
 clientOnlyFn = createClientOnlyFn \\(line :: String) -> liftEffect (log line)
-isomorphic :: Unit -> String
-isomorphic = createIsomorphicFn { server: \\_ -> "server", client: \\_ -> "client" }`);
+isomorphic :: Unit -> Aff (Maybe String)
+isomorphic = createIsomorphicFn { server: \\_ -> getCookie "theme", client: \\_ -> pure Nothing }`);
   const esOut = path.join(tmp, "output-es");
   execFileSync("purs-backend-es", ["build", "--corefn-dir", out, "--output-dir", esOut], { stdio: "ignore" });
   for (const dir of [out, esOut]) {
@@ -120,6 +122,46 @@ mkMode = component "Mode" \\initial -> React.do
   const shim = refreshShim(fs.readFileSync(path.join(tmp, "routes/_private/home.tsx"), "utf8"), "home.tsx").code;
   assert.match(shim, /createElement\(\$refresh\.own\("home\.tsx:component", __psRoute\.component\)/);
   console.log("✓ refreshed");
+
+  compile("OwnTypes", `
+import Control.Lazy as Lazy
+import Data.Either (Either(..))
+import TanStack.Router (class Wire, wireVia)
+data Theme = Light | Dark
+instance Wire Theme where
+  wire = wireVia (case _ of
+    Light -> "light"
+    Dark -> "dark") case _ of
+    "light" -> Right Light
+    "dark" -> Right Dark
+    _ -> Left "Unknown theme"
+newtype UserId = UserId Int
+derive newtype instance Wire UserId
+data Tree = Tree UserId (Array Tree)
+instance Wire Tree where
+  wire = Lazy.defer \\_ -> wireVia (\\(Tree id children) -> { id, children }) \\r -> Right (Tree r.id r.children)`);
+  const { wireTheme, wireTree, wireUserId, Tree, Dark } = await import(path.join(out, "OwnTypes/index.js"));
+  const { toWire, fromWire, safeFromWire } = await import(path.join(out, "TanStack.Router.Serializable/index.js"));
+  const sent = JSON.parse(JSON.stringify(toWire(wireTree)(new Tree(1, [new Tree(2, [])]))));
+  assert.deepEqual(fromWire(wireTree)(sent), new Tree(1, [new Tree(2, [])]));
+  assert.equal(fromWire(wireTheme)(toWire(wireTheme)(Dark.value)), Dark.value);
+  assert.equal(safeFromWire(wireTheme)("blue").value0, "Unknown theme");
+  assert.equal(safeFromWire(wireUserId)(7).value0, 7);
+  console.log("✓ own types round-trip");
+
+  compile("ForgedValue", `
+import TanStack.Router (fromWire, toWire)
+bad = fromWire <<< toWire :: Int -> String`, /fromWire/);
+  compile("CoercedParams", `
+import Generated.Routes as Routes
+import Safe.Coerce (coerce)
+import TanStack.Router (RouteHandle, SSRFull)
+bad = coerce Routes.layoutPrivateHome :: RouteHandle "/home" (id :: String) Unit () SSRFull`, /Could not match|Coercible/);
+  compile("CoercedMiddleware", `
+import Safe.Coerce (coerce)
+import TanStack.Start (MiddlewareChain)
+bad :: MiddlewareChain () -> MiddlewareChain (user :: String)
+bad = coerce`, /Could not match|Coercible/);
 
   compile("WidenParent", `
 import Generated.Routes as Routes

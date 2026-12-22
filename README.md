@@ -127,6 +127,33 @@ purescriptTanStackStart({
 - `vite dev` does not run it, so development always uses the output of `purs`.
 - `autoBuild: false` turns off all builds.
 
+## Code that the types can't check
+
+The plugin stops the build, and shows an error in development, when a module under `src` contains:
+
+- `foreign import` of a value
+- a function whose name starts with `unsafe`, such as `unsafeCoerce` or `unsafeTrustedHtml`
+- a module under `TanStack.Router` or `TanStack.Start`, such as `TanStack.Start.ServerM`. Import `TanStack.Router` and `TanStack.Start`
+
+Once you have reviewed a module, allow it with `strict: { allow: ["My.Module"] }`. `strict: false` turns the check off. Your dependencies aren't checked.
+
+## Your own types in loader data and server functions
+
+```purs
+data Theme = Light | Dark
+
+instance Wire Theme where
+  wire = wireVia themeName parseTheme
+
+themeName :: Theme -> String
+parseTheme :: String -> Either String Theme
+
+newtype UserId = UserId Int
+derive newtype instance Wire UserId
+```
+
+`parseTheme` also checks a server function's input, and its `Left` text is the `ValidationError`. For a type that contains itself, write `wire = Control.Lazy.defer \_ -> wireVia ...`.
+
 ## Route and middleware contracts
 
 - Use the generated handle directly in a parent route definition. To narrow SSR, write `defineLayoutRoute (restrictLayoutSSR SSRClientOnly Routes.layoutPrivate)` or the corresponding `restrictSSR` call on an ordinary route. The generator passes the mode to descendants and rejects ambiguous parent definitions.
