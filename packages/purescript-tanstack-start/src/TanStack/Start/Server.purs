@@ -5,13 +5,22 @@ module TanStack.Start.Server
   , SameSitePolicy(..)
   , CookieOptions
   , defaultSecureCookieOptions
+  , devCookieOptions
   , getRequestHeader
   , getRequestHeaders
   , getRequestUrl
   , getRequestMethod
   , getRequestSignal
+  , getRequestIP
+  , getRequestHost
+  , getRequestProtocol
+  , getResponseHeader
+  , getResponseHeaders
+  , getResponseStatus
   , setResponseHeader
   , appendResponseHeader
+  , removeResponseHeader
+  , clearResponseHeaders
   , setResponseStatus
   , getCookie
   , getCookies
@@ -27,12 +36,10 @@ module TanStack.Start.Server
   , readServerRef
   , writeServerRef
   , modifyServerRef
-  , ApiRequest
-  , apiRequestMethod
-  , apiRequestUrl
-  , apiRequestHeader
   , readApiRequestText
+  , readApiRequestBytes
   , readApiRequestJson
+  , readApiRequestJsonAs
   , readApiRequestFormData
   , ApiContext
   , ApiHandler
@@ -45,8 +52,9 @@ module TanStack.Start.Server
 import Prelude
 
 import Control.Promise (Promise, fromAff, toAffE)
+import Data.ArrayBuffer.Types (Uint8Array)
 import Data.Either (Either(..))
-import Data.Function.Uncurried (Fn2, runFn2)
+import Data.JSDate (JSDate)
 import Data.Maybe (Maybe(..))
 import Data.Nullable (Nullable, toMaybe, toNullable)
 import Effect (Effect)
@@ -58,8 +66,9 @@ import Effect.Unsafe (unsafePerformEffect)
 import Foreign (Foreign)
 import Foreign.Object (Object)
 import TanStack.Router.Route (AbortSignal, RouteHandle)
-import TanStack.Start.Http (ApiResponse, HttpStatus(..), WebResponse, emptyResponse, jsonRawResponse, jsonResponse, statusCode, textResponse, toWebResponse, withResponseHeader) as Http
-import TanStack.Start.Http (ApiResponse, HttpStatus, WebResponse, statusCode, toWebResponse)
+import TanStack.Router.Serializable (class Wire, safeFromWire)
+import TanStack.Start.Http (ApiRequest, ApiResponse, ApiResponseBody(..), CustomStatusCode, HttpStatus(..), RawStream, WebResponse, apiRequestBodyStream, apiRequestHeader, apiRequestHeaders, apiRequestMethod, apiRequestSearchParam, apiRequestSignal, apiRequestUrl, appendApiResponseHeader, bytesResponse, customStatus, customStatusCode, emptyResponse, htmlResponse, jsonRawResponse, jsonResponse, rawStream, rawTextStream, readWebResponseBytes, readWebResponseText, redirectResponse, sseResponse, statusCode, streamResponse, textResponse, toWebResponse, unwrapRawStream, webResponseBodyStream, webResponseHeader, webResponseHeaders, webResponseOk, webResponseStatus, withResponseHeader) as Http
+import TanStack.Start.Http (ApiRequest, ApiResponse, HttpStatus, WebResponse, statusCode, toWebResponse)
 import TanStack.Start.Middleware (RequestMiddlewareChain, noRequestMiddleware, toRawRequestMiddlewareArray)
 import TanStack.Start.ServerM (ServerM, unsafeMkServerM, unsafeRunServerM)
 import Unsafe.Coerce (unsafeCoerce)
@@ -81,6 +90,8 @@ type CookieOptions =
   , path :: String
   , domain :: Maybe String
   , maxAge :: Maybe Int
+  , expires :: Maybe JSDate
+  , partitioned :: Boolean
   }
 
 -- | Secure cookie defaults (`httpOnly: true`, `secure: true`, `sameSite: SameSiteLax`, `path: "/"`).
@@ -92,7 +103,13 @@ defaultSecureCookieOptions =
   , path: "/"
   , domain: Nothing
   , maxAge: Nothing
+  , expires: Nothing
+  , partitioned: false
   }
+
+-- | Cookie defaults for non-HTTPS local development (`secure: false`). Use `defaultSecureCookieOptions` in production.
+devCookieOptions :: CookieOptions
+devCookieOptions = defaultSecureCookieOptions { secure = false }
 
 type RawCookieOptions =
   { httpOnly :: Boolean
@@ -101,6 +118,8 @@ type RawCookieOptions =
   , path :: String
   , domain :: Nullable String
   , maxAge :: Nullable Int
+  , expires :: Nullable JSDate
+  , partitioned :: Boolean
   }
 
 encodeCookieOptions :: CookieOptions -> RawCookieOptions
@@ -110,9 +129,7 @@ encodeCookieOptions opts =
       SameSiteStrict -> "strict"
       SameSiteLax -> "lax"
       SameSiteNoneSecure -> "none"
-    effectiveSecure = case opts.sameSite of
-      SameSiteNoneSecure -> true
-      _ -> opts.secure
+    effectiveSecure = opts.secure || opts.partitioned || opts.sameSite == SameSiteNoneSecure
   in
     { httpOnly: opts.httpOnly
     , secure: effectiveSecure
@@ -120,6 +137,8 @@ encodeCookieOptions opts =
     , path: opts.path
     , domain: toNullable opts.domain
     , maxAge: toNullable opts.maxAge
+    , expires: toNullable opts.expires
+    , partitioned: opts.partitioned
     }
 
 getRequestHeader :: String -> ServerM (Maybe String)
@@ -138,11 +157,38 @@ getRequestMethod = liftEffect getRequestMethod_
 getRequestSignal :: ServerM AbortSignal
 getRequestSignal = liftEffect getRequestSignal_
 
+-- | Read the client IP address. Pass `{ xForwardedFor: true }` only behind a trusted proxy/CDN.
+getRequestIP :: { xForwardedFor :: Boolean } -> ServerM (Maybe String)
+getRequestIP opts = liftEffect (toMaybe <$> runEffectFn1 getRequestIP_ opts)
+
+-- | Read the request hostname (`x-forwarded-host` when `{ xForwardedHost: true }`).
+getRequestHost :: { xForwardedHost :: Boolean } -> ServerM String
+getRequestHost opts = liftEffect (runEffectFn1 getRequestHost_ opts)
+
+-- | Read the request protocol (`"http"` or `"https"`, honoring `x-forwarded-proto` when `{ xForwardedProto: true }`).
+getRequestProtocol :: { xForwardedProto :: Boolean } -> ServerM String
+getRequestProtocol opts = liftEffect (runEffectFn1 getRequestProtocol_ opts)
+
+getResponseHeader :: String -> ServerM (Maybe String)
+getResponseHeader name = liftEffect (toMaybe <$> runEffectFn1 getResponseHeader_ name)
+
+getResponseHeaders :: ServerM (Object String)
+getResponseHeaders = liftEffect getResponseHeaders_
+
+getResponseStatus :: ServerM Int
+getResponseStatus = liftEffect getResponseStatus_
+
 setResponseHeader :: String -> String -> ServerM Unit
 setResponseHeader name value = liftEffect (runEffectFn2 setResponseHeader_ name value)
 
 appendResponseHeader :: String -> String -> ServerM Unit
 appendResponseHeader name value = liftEffect (runEffectFn2 appendResponseHeader_ name value)
+
+removeResponseHeader :: String -> ServerM Unit
+removeResponseHeader name = liftEffect (runEffectFn1 removeResponseHeader_ name)
+
+clearResponseHeaders :: ServerM Unit
+clearResponseHeaders = liftEffect clearResponseHeaders_
 
 setResponseStatus :: HttpStatus -> ServerM Unit
 setResponseStatus status = liftEffect (runEffectFn1 setResponseStatus_ (statusCode status))
@@ -206,27 +252,22 @@ writeServerRef val (ServerRef ref) = liftEffect (Ref.write val ref)
 modifyServerRef :: forall a. (a -> a) -> ServerRef a -> ServerM a
 modifyServerRef f (ServerRef ref) = liftEffect (Ref.modify f ref)
 
--- | Opaque Web `Request` passed into `defineApiRoute` handlers for raw body / header access
--- | (e.g. Stripe webhook HMAC signature verification, REST POST/PATCH JSON parsing).
-foreign import data ApiRequest :: Type
-
-apiRequestMethod :: ApiRequest -> String
-apiRequestMethod = apiRequestMethod_
-
-apiRequestUrl :: ApiRequest -> String
-apiRequestUrl = apiRequestUrl_
-
-apiRequestHeader :: String -> ApiRequest -> Maybe String
-apiRequestHeader name req = toMaybe (runFn2 apiRequestHeader_ name req)
-
 -- | Read the raw request body text (e.g. for webhook HMAC signature verification).
 readApiRequestText :: ApiRequest -> ServerM String
 readApiRequestText req = unsafeMkServerM (toAffE (runEffectFn1 readApiRequestText_ req))
+
+-- | Read the raw request body as a `Uint8Array` (e.g. binary uploads or HMAC over raw bytes).
+readApiRequestBytes :: ApiRequest -> ServerM Uint8Array
+readApiRequestBytes req = unsafeMkServerM (toAffE (runEffectFn1 readApiRequestBytes_ req))
 
 -- | Safely parse the request body as JSON (`Left` on invalid JSON instead of throwing).
 readApiRequestJson :: ApiRequest -> ServerM (Either String Foreign)
 readApiRequestJson req =
   unsafeMkServerM (toAffE (runEffectFn3 readApiRequestJson_ Left Right req))
+
+-- | Safely parse and validate the request JSON body into a PureScript type using `safeFromWire`.
+readApiRequestJsonAs :: forall a. Wire a => ApiRequest -> ServerM (Either String a)
+readApiRequestJsonAs req = map (_ >>= safeFromWire) (readApiRequestJson req)
 
 -- | Safely parse the request body as `FormData` (`Left` on invalid multipart/form body).
 readApiRequestFormData :: ApiRequest -> ServerM (Either String FormData)
@@ -281,8 +322,8 @@ foreign import data CompiledApiRouteSpec :: Type
 -- |
 -- | Unlike server functions, API routes have no protection against cross-site requests.
 defineApiRoute
-  :: forall path params search routeCtx ctx ssr
-   . RouteHandle path params search routeCtx ssr
+  :: forall path params search routeCtx ownCtx ctx ssr
+   . RouteHandle path params search routeCtx ownCtx ssr
   -> ApiRouteConfig params ctx
   -> CompiledApiRouteSpec
 defineApiRoute _ cfg =
@@ -305,8 +346,16 @@ foreign import getRequestHeaders_ :: Effect (Object String)
 foreign import getRequestUrl_ :: Effect String
 foreign import getRequestMethod_ :: Effect String
 foreign import getRequestSignal_ :: Effect AbortSignal
+foreign import getRequestIP_ :: EffectFn1 { xForwardedFor :: Boolean } (Nullable String)
+foreign import getRequestHost_ :: EffectFn1 { xForwardedHost :: Boolean } String
+foreign import getRequestProtocol_ :: EffectFn1 { xForwardedProto :: Boolean } String
+foreign import getResponseHeader_ :: EffectFn1 String (Nullable String)
+foreign import getResponseHeaders_ :: Effect (Object String)
+foreign import getResponseStatus_ :: Effect Int
 foreign import setResponseHeader_ :: EffectFn2 String String Unit
 foreign import appendResponseHeader_ :: EffectFn2 String String Unit
+foreign import removeResponseHeader_ :: EffectFn1 String Unit
+foreign import clearResponseHeaders_ :: Effect Unit
 foreign import setResponseStatus_ :: EffectFn1 Int Unit
 foreign import getCookie_ :: EffectFn1 String (Nullable String)
 foreign import getCookies_ :: Effect (Object String)
@@ -314,9 +363,7 @@ foreign import setCookieWithOptions_ :: EffectFn3 String String RawCookieOptions
 foreign import deleteCookieWithOptions_ :: EffectFn2 String RawCookieOptions Unit
 foreign import getServerEnv_ :: EffectFn1 String (Nullable String)
 foreign import getGlobalStartContextRaw_ :: Effect (Nullable Foreign)
-foreign import apiRequestMethod_ :: ApiRequest -> String
-foreign import apiRequestUrl_ :: ApiRequest -> String
-foreign import apiRequestHeader_ :: Fn2 String ApiRequest (Nullable String)
 foreign import readApiRequestText_ :: EffectFn1 ApiRequest (Promise String)
+foreign import readApiRequestBytes_ :: EffectFn1 ApiRequest (Promise Uint8Array)
 foreign import readApiRequestJson_ :: EffectFn3 (String -> Either String Foreign) (Foreign -> Either String Foreign) ApiRequest (Promise (Either String Foreign))
 foreign import readApiRequestFormData_ :: EffectFn3 (String -> Either String FormData) (FormData -> Either String FormData) ApiRequest (Promise (Either String FormData))

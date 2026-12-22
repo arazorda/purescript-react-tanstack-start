@@ -3,6 +3,7 @@ import { isRedirect, isNotFound, useRouter } from "@tanstack/react-router";
 
 const REDIRECT_TAG = "__psRedirectSignal";
 const NOT_FOUND_TAG = "__psNotFoundSignal";
+const HTTP_ERROR_TAG = "__psHttpError";
 
 function wrapRouterSignal(val) {
   if (isRedirect(val)) {
@@ -18,7 +19,10 @@ function wrapRouterSignal(val) {
   // Wire values cannot be raw HTTP responses. A middleware short circuit
   // must never be interpreted as the handler's successful output.
   if (val instanceof Response) {
-    throw new Error(`Server function returned HTTP ${val.status} ${val.statusText}`.trim());
+    const msg = `Server function returned HTTP ${val.status} ${val.statusText}`.trim();
+    const err = new Error(msg);
+    err[HTTP_ERROR_TAG] = { status: val.status, message: msg };
+    throw err;
   }
   return val;
 }
@@ -33,8 +37,33 @@ async function runChecked(promise) {
   }
 }
 
-export function invokeServerFn_(fn, data, signal) {
-  return runChecked(fn({ data, signal: signal ?? undefined }));
+export function serverFnUrl(fn) {
+  return fn && typeof fn.url === "string" ? fn.url : "";
+}
+
+export const rawServerFnUrl = serverFnUrl;
+
+export function invokeServerFn_(fn, data, opts) {
+  const payload = { data };
+  if (opts && opts.signal !== undefined) payload.signal = opts.signal;
+  if (opts && opts.headers !== undefined) payload.headers = opts.headers;
+  return runChecked(fn(payload));
+}
+
+export function invokeRawServerFn_(fn, data, opts) {
+  const payload = { data };
+  if (opts && opts.signal !== undefined) payload.signal = opts.signal;
+  if (opts && opts.headers !== undefined) payload.headers = opts.headers;
+  return (async () => {
+    try {
+      const res = await fn(payload);
+      if (isRedirect(res) || isNotFound(res)) return wrapRouterSignal(res);
+      return res;
+    } catch (err) {
+      wrapRouterSignal(err);
+      throw err;
+    }
+  })();
 }
 
 // Safe React hook replacement for `@tanstack/react-start`'s `useServerFn`:
@@ -70,6 +99,16 @@ export function useServerFnSafe_(serverFn) {
   );
 }
 
+export const useRawServerFnSafe_ = useServerFnSafe_;
+
+export function useMemo1_(fn, dep) {
+  return React.useMemo(() => fn(dep), [dep]);
+}
+
+export function refEq_(a) {
+  return (b) => a === b;
+}
+
 export function checkFormData_(mkLeft) {
   return (mkRight) => (raw) =>
     typeof FormData !== "undefined" && raw instanceof FormData
@@ -86,12 +125,15 @@ export function throwValidationError_(msg) {
   throw err;
 }
 
-export function classifyError_(mkValidation, mkServer, mkRedirect, notFoundErr, err) {
+export function classifyError_(mkValidation, mkHttp, mkServer, mkRedirect, notFoundErr, err) {
   if (err && err[REDIRECT_TAG]) {
     return mkRedirect(err[REDIRECT_TAG]);
   }
   if (err && err[NOT_FOUND_TAG]) {
     return notFoundErr;
+  }
+  if (err && err[HTTP_ERROR_TAG]) {
+    return mkHttp(err[HTTP_ERROR_TAG].status)(err[HTTP_ERROR_TAG].message);
   }
   if (isRedirect(err)) {
     return mkRedirect(err);

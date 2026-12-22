@@ -5,13 +5,18 @@ import Prelude
 
 import Data.Maybe (Maybe(..))
 import Generated.Routes as Routes
-import TanStack.Start (CompiledApiRouteSpec, HttpStatus(..), defaultApiRoute, defineApiRoute, jsonResponse)
+import Start (startContext)
+import TanStack.Start (CompiledApiRouteSpec, HttpStatus(..), defaultApiRoute, defineApiRoute, getGlobalRequestContext, globalRequestMiddleware, jsonResponse)
 
 apiRoute :: CompiledApiRouteSpec
 apiRoute = defineApiRoute Routes.apiHealth defaultApiRoute
-  { get = Just \_ -> pure $ jsonResponse StatusOK
-      { ok: true
-      , framework: "purescript-react-tanstack-start"
-      , optionalNote: Nothing :: Maybe String
-      }
+  { middleware = globalRequestMiddleware startContext
+  , get = Just \{ context } -> do
+      globalCtx <- getGlobalRequestContext startContext
+      pure $ jsonResponse StatusOK
+        { ok: true
+        , framework: "purescript-react-tanstack-start"
+        , globalMw: context.globalMw && globalCtx.globalMw
+        , optionalNote: Nothing :: Maybe String
+        }
   }

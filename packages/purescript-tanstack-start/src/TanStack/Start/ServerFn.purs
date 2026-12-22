@@ -6,6 +6,7 @@
 -- client bundle.
 -- @inline export createServerFn never
 -- @inline export createFormServerFn never
+-- @inline export createRawServerFn never
 -- @inline export createServerOnlyFn never
 -- @inline export createClientOnlyFn never
 -- @inline export createIsomorphicFn never
@@ -18,22 +19,36 @@ module TanStack.Start.ServerFn
   , ServerFnError(..)
   , serverFnToRouteOutcome
   , ServerFn
+  , RawServerFn
+  , serverFnUrl
+  , rawServerFnUrl
   , class ServerFnOptions
+  , class FormServerFnOptions
   , createServerFn
   , createFormServerFn
+  , createRawServerFn
   , class ServerFnInput
   , encodeInput
+  , CallServerFnOptions
   , callServerFn
+  , callServerFnWith
   , callServerFnWithSignal
+  , callRawServerFn
+  , callRawServerFnWith
   , UseServerFn
   , useServerFn
+  , useServerFnWith
+  , useRawServerFn
+  , useRawServerFnWith
   , createServerOnlyFn
   , createClientOnlyFn
   , createIsomorphicFn
   , runValidatorOrThrow
   , runFormValidatorOrThrow
   , runServerMToWirePromise
+  , runServerMToWebResponse
   , runServerMToPromise
+  , runClientAffMToPromise
   ) where
 
 import Prelude
@@ -41,19 +56,21 @@ import Prelude
 import Control.Monad.Error.Class (try)
 import Control.Promise (Promise, fromAff, toAffE)
 import Data.Either (Either(..))
-import Data.Function.Uncurried (Fn5, runFn5)
-import Data.Nullable (Nullable, notNull, null)
+import Data.Function.Uncurried (Fn6, runFn6)
 import Effect (Effect)
 import Effect.Aff (Aff)
 import Effect.Exception (Error)
-import Effect.Uncurried (EffectFn1, EffectFn3, runEffectFn1, runEffectFn3)
+import Effect.Uncurried (EffectFn1, EffectFn2, EffectFn3, runEffectFn1, runEffectFn2, runEffectFn3)
 import Foreign (Foreign, unsafeToForeign)
+import Foreign.Object (Object)
+import Prim.Row (class Union)
 import Prim.RowList (class RowToList, Cons, Nil, RowList)
 import Prim.TypeError (class Fail, Text)
 import React.Basic.Hooks (Hook, unsafeHook)
-import TanStack.Router.ClientM (ClientM)
+import TanStack.Router.ClientM (ClientAffM, ClientM, unsafeRunClientAffM)
 import TanStack.Router.Route (AbortSignal, RouteOutcome(..), rawRedirect)
 import TanStack.Router.Serializable (class Wire, WireValue, fromWire, toWire)
+import TanStack.Start.Http (ApiResponse, WebResponse, toWebResponse)
 import TanStack.Start.Middleware (MiddlewareChain, notRewritten)
 import TanStack.Start.ServerM (ServerM, hideErrors, unsafeRunServerM)
 import Web.XHR.FormData (FormData)
@@ -77,20 +94,31 @@ type FormValidator input = FormData -> Either String input
 -- | Why a call to a server function gave no output.
 data ServerFnError
   = ValidationError String
+  | HttpError Int String
   | ServerError String
   | RedirectError Foreign
   | NotFoundError
 
+instance Eq ServerFnError where
+  eq = case _, _ of
+    ValidationError a, ValidationError b -> a == b
+    HttpError s1 m1, HttpError s2 m2 -> s1 == s2 && m1 == m2
+    ServerError a, ServerError b -> a == b
+    RedirectError a, RedirectError b -> refEq_ a b
+    NotFoundError, NotFoundError -> true
+    _, _ -> false
+
 instance Show ServerFnError where
   show = case _ of
     ValidationError msg -> "ValidationError(" <> show msg <> ")"
+    HttpError status msg -> "HttpError(" <> show status <> ", " <> show msg <> ")"
     ServerError msg -> "ServerError(" <> show msg <> ")"
     RedirectError _ -> "RedirectError"
     NotFoundError -> "NotFoundError"
 
 -- | Convert a `ServerFn` result into a `RouteOutcome` inside route loaders / `beforeLoad`,
 -- | propagating `RedirectError` and `NotFoundError` directly to TanStack Router while leaving
--- | validation/server errors explicit for caller handling.
+-- | validation/HTTP/server errors explicit for caller handling.
 serverFnToRouteOutcome :: forall a. Either ServerFnError a -> Either ServerFnError (RouteOutcome a)
 serverFnToRouteOutcome = case _ of
   Right a -> Right (Ok a)
@@ -101,6 +129,16 @@ serverFnToRouteOutcome = case _ of
 -- | Compiled TanStack Start RPC server function parameterized by HTTP method,
 -- | validated input type, and wire-encoded output type.
 foreign import data ServerFn :: Type -> Type -> Type -> Type
+
+-- | Compiled TanStack Start server function returning a raw HTTP `WebResponse`
+-- | (e.g. binary file download, PDF, CSV, or SSE stream).
+foreign import data RawServerFn :: Type -> Type -> Type
+
+-- | The HTTP endpoint URL of a compiled server function (e.g. for progressive-enhancement `<form action>`).
+foreign import serverFnUrl :: forall method input output. ServerFn method input output -> String
+
+-- | The HTTP endpoint URL of a compiled raw server function.
+foreign import rawServerFnUrl :: forall method input. RawServerFn method input -> String
 
 -- | The optional fields of `createServerFn`. Without `inputValidator` the input is `Unit`, and
 -- | without `middleware` the context is empty.
@@ -138,12 +176,22 @@ createServerFn
   -> ServerFn method input output
 createServerFn _ _ = notRewritten "createServerFn"
 
+-- | The only optional field of `createFormServerFn` is `middleware :: MiddlewareChain ctx`.
+class FormServerFnOptions :: RowList Type -> Row Type -> Constraint
+class FormServerFnOptions options ctx | options -> ctx
+
+instance FormServerFnOptions Nil ()
+else instance FormServerFnOptions (Cons "middleware" (MiddlewareChain ctx) Nil) ctx
+else instance
+  Fail (Text "The only optional field of `createFormServerFn` is `middleware :: MiddlewareChain ctx`.") =>
+  FormServerFnOptions options ctx
+
 -- | Create a server function that receives a form. It is always a `POST`. `middleware` is
 -- | optional.
 createFormServerFn
   :: forall options list input ctx output
    . RowToList options list
-  => ServerFnOptions list Unit ctx
+  => FormServerFnOptions list ctx
   => Wire output
   => { formValidator :: FormValidator input
      , handler :: { data :: input, context :: Record ctx } -> ServerM output
@@ -151,6 +199,18 @@ createFormServerFn
      }
   -> ServerFn POST FormData output
 createFormServerFn _ = notRewritten "createFormServerFn"
+
+-- | Create a server function that returns a raw HTTP `ApiResponse` (binary, streaming, SSE,
+-- | or custom content-type/status) rather than a `Wire`-encoded payload.
+createRawServerFn
+  :: forall method options list input ctx
+   . IsHttpMethod method
+  => RowToList options list
+  => ServerFnOptions list input ctx
+  => method
+  -> { handler :: { data :: input, context :: Record ctx } -> ServerM ApiResponse | options }
+  -> RawServerFn method input
+createRawServerFn _ _ = notRewritten "createRawServerFn"
 
 -- | What a server function can receive: a form, or a value with a `Wire` instance.
 class ServerFnInput input where
@@ -161,6 +221,12 @@ instance ServerFnInput FormData where
 else instance Wire input => ServerFnInput input where
   encodeInput = unsafeToForeign <<< toWire
 
+-- | Optional call-site options for `callServerFnWith` / `useServerFnWith`.
+type CallServerFnOptions =
+  ( headers :: Object String
+  , signal :: AbortSignal
+  )
+
 -- | Call a server function. Pass `unit` if it takes no input.
 callServerFn
   :: forall method input output
@@ -169,7 +235,23 @@ callServerFn
   => ServerFn method input output
   -> input
   -> Aff (Either ServerFnError output)
-callServerFn = callServerFn_ null
+callServerFn = callServerFnWith {}
+
+-- | Call a server function with optional `headers` and/or `signal`.
+callServerFnWith
+  :: forall method input output opts opts_
+   . Union opts opts_ CallServerFnOptions
+  => ServerFnInput input
+  => Wire output
+  => Record opts
+  -> ServerFn method input output
+  -> input
+  -> Aff (Either ServerFnError output)
+callServerFnWith opts fn input = do
+  result <- try (toAffE (runEffectFn3 invokeServerFn_ fn (encodeInput input) opts))
+  pure case result of
+    Right output -> Right (fromWire output)
+    Left err -> Left (runFn6 classifyError_ ValidationError HttpError ServerError RedirectError NotFoundError err)
 
 -- | Call a server function, and cancel the request when the signal aborts. Loaders and
 -- | `beforeLoad` get a `signal` that aborts when the user goes somewhere else.
@@ -181,21 +263,31 @@ callServerFnWithSignal
   -> ServerFn method input output
   -> input
   -> Aff (Either ServerFnError output)
-callServerFnWithSignal signal = callServerFn_ (notNull signal)
+callServerFnWithSignal signal = callServerFnWith { signal }
 
-callServerFn_
-  :: forall method input output
+-- | Call a raw HTTP server function and receive its `WebResponse`.
+callRawServerFn
+  :: forall method input
    . ServerFnInput input
-  => Wire output
-  => Nullable AbortSignal
-  -> ServerFn method input output
+  => RawServerFn method input
   -> input
-  -> Aff (Either ServerFnError output)
-callServerFn_ signal fn input = do
-  result <- try (toAffE (runEffectFn3 invokeServerFn_ fn (encodeInput input) signal))
+  -> Aff (Either ServerFnError WebResponse)
+callRawServerFn = callRawServerFnWith {}
+
+-- | Call a raw HTTP server function with optional `headers` and/or `signal`.
+callRawServerFnWith
+  :: forall method input opts opts_
+   . Union opts opts_ CallServerFnOptions
+  => ServerFnInput input
+  => Record opts
+  -> RawServerFn method input
+  -> input
+  -> Aff (Either ServerFnError WebResponse)
+callRawServerFnWith opts fn input = do
+  result <- try (toAffE (runEffectFn3 invokeRawServerFn_ fn (encodeInput input) opts))
   pure case result of
-    Right output -> Right (fromWire output)
-    Left err -> Left (runFn5 classifyError_ ValidationError ServerError RedirectError NotFoundError err)
+    Right res -> Right res
+    Left err -> Left (runFn6 classifyError_ ValidationError HttpError ServerError RedirectError NotFoundError err)
 
 foreign import data UseServerFn :: Type -> Type
 
@@ -206,7 +298,42 @@ useServerFn
   => Wire output
   => ServerFn method input output
   -> Hook UseServerFn (input -> Aff (Either ServerFnError output))
-useServerFn fn = unsafeHook (callServerFn <$> runEffectFn1 useServerFnSafe_ fn)
+useServerFn fn = unsafeHook do
+  wrapped <- runEffectFn1 useServerFnSafe_ fn
+  runEffectFn2 useMemo1_ callServerFn wrapped
+
+-- | Like `useServerFn`, also accepting call-site `headers` and/or `signal`.
+useServerFnWith
+  :: forall method input output opts opts_
+   . Union opts opts_ CallServerFnOptions
+  => ServerFnInput input
+  => Wire output
+  => ServerFn method input output
+  -> Hook UseServerFn (Record opts -> input -> Aff (Either ServerFnError output))
+useServerFnWith fn = unsafeHook do
+  wrapped <- runEffectFn1 useServerFnSafe_ fn
+  runEffectFn2 useMemo1_ (\w opts input -> callServerFnWith opts w input) wrapped
+
+-- | `callRawServerFn` for components. Follows redirects thrown by the raw server function.
+useRawServerFn
+  :: forall method input
+   . ServerFnInput input
+  => RawServerFn method input
+  -> Hook UseServerFn (input -> Aff (Either ServerFnError WebResponse))
+useRawServerFn fn = unsafeHook do
+  wrapped <- runEffectFn1 useRawServerFnSafe_ fn
+  runEffectFn2 useMemo1_ callRawServerFn wrapped
+
+-- | Like `useRawServerFn`, also accepting call-site `headers` and/or `signal`.
+useRawServerFnWith
+  :: forall method input opts opts_
+   . Union opts opts_ CallServerFnOptions
+  => ServerFnInput input
+  => RawServerFn method input
+  -> Hook UseServerFn (Record opts -> input -> Aff (Either ServerFnError WebResponse))
+useRawServerFnWith fn = unsafeHook do
+  wrapped <- runEffectFn1 useRawServerFnSafe_ fn
+  runEffectFn2 useMemo1_ (\w opts input -> callRawServerFnWith opts w input) wrapped
 
 -- | A function that only runs on the server. Its body is not in the client bundle.
 createServerOnlyFn :: forall a b. (a -> ServerM b) -> (a -> ServerM b)
@@ -216,8 +343,8 @@ createServerOnlyFn _ = notRewritten "createServerOnlyFn"
 createClientOnlyFn :: forall a b. (a -> ClientM b) -> (a -> ClientM b)
 createClientOnlyFn _ = notRewritten "createClientOnlyFn"
 
--- | A function with one body for the server and one for the browser.
-createIsomorphicFn :: forall a b. { server :: a -> ServerM b, client :: a -> ClientM b } -> (a -> Aff b)
+-- | A function with one body for the server (`ServerM`) and one for the browser (`ClientAffM`).
+createIsomorphicFn :: forall a b. { server :: a -> ServerM b, client :: a -> ClientAffM b } -> (a -> Aff b)
 createIsomorphicFn _ = notRewritten "createIsomorphicFn"
 
 -- | Internal bridge helper used by transformed `inputValidator` calls.
@@ -239,12 +366,24 @@ runFormValidatorOrThrow validator raw =
 runServerMToWirePromise :: forall a. Wire a => ServerM a -> Effect (Promise WireValue)
 runServerMToWirePromise m = hideErrors <$> fromAff (map toWire (unsafeRunServerM m))
 
+-- | Internal bridge helper converting a `ServerM ApiResponse` into `Effect (Promise WebResponse)`.
+runServerMToWebResponse :: ServerM ApiResponse -> Effect (Promise WebResponse)
+runServerMToWebResponse m = hideErrors <$> fromAff (map toWebResponse (unsafeRunServerM m))
+
 -- | Internal bridge helper converting a `ServerM a` into `Effect (Promise a)`.
 runServerMToPromise :: forall a. ServerM a -> Effect (Promise a)
 runServerMToPromise = fromAff <<< unsafeRunServerM
 
-foreign import invokeServerFn_ :: forall m i o. EffectFn3 (ServerFn m i o) Foreign (Nullable AbortSignal) (Promise WireValue)
+-- | Internal bridge helper converting a `ClientAffM a` into `Effect (Promise a)`.
+runClientAffMToPromise :: forall a. ClientAffM a -> Effect (Promise a)
+runClientAffMToPromise = fromAff <<< unsafeRunClientAffM
+
+foreign import invokeServerFn_ :: forall m i o opts. EffectFn3 (ServerFn m i o) Foreign opts (Promise WireValue)
+foreign import invokeRawServerFn_ :: forall m i opts. EffectFn3 (RawServerFn m i) Foreign opts (Promise WebResponse)
 foreign import useServerFnSafe_ :: forall m i o. EffectFn1 (ServerFn m i o) (ServerFn m i o)
+foreign import useRawServerFnSafe_ :: forall m i. EffectFn1 (RawServerFn m i) (RawServerFn m i)
+foreign import useMemo1_ :: forall a b. EffectFn2 (a -> b) a b
+foreign import refEq_ :: Foreign -> Foreign -> Boolean
 
 foreign import checkFormData_
   :: (String -> Either String FormData)
@@ -254,8 +393,9 @@ foreign import checkFormData_
 
 foreign import throwValidationError_ :: forall a. String -> a
 foreign import classifyError_
-  :: Fn5
+  :: Fn6
        (String -> ServerFnError)
+       (Int -> String -> ServerFnError)
        (String -> ServerFnError)
        (Foreign -> ServerFnError)
        ServerFnError

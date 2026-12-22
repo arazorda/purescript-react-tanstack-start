@@ -16,7 +16,7 @@ import Functions.Notes (getPostById)
 import Generated.Routes as Routes
 import I18n (copy, locales, siteOrigin)
 import Server.SecretStore (Post)
-import TanStack.Router (CompiledRouteSpec, Deferred, RouteApi, RouteOutcome(..), alternateLinks, defaultSplitRoute, defer, defineSplitRoute, emptyHeadMeta, jsonLd, localeOf)
+import TanStack.Router (CompiledRouteSpec, Deferred, RouteApi, RouteOutcome(..), alternateLinks, canonicalLink, defaultSplitRoute, defer, defineSplitRoute, emptyHeadMeta, externalScript, jsonLd, localeOf, localizedHref, metaName, metaProperty)
 import TanStack.Start (callServerFn, serverFnToRouteOutcome)
 
 type PostLoaderData =
@@ -44,15 +44,24 @@ postRoute = defineSplitRoute Routes.postsPostId defaultSplitRoute
   , head = Just \{ loaderData, params, localization } ->
       let
         label = (copy (localeOf locales localization)).post <> " #" <> params.postId
+        pageTitle = case loaderData of
+          Just d -> d.post.title <> " — " <> label
+          Nothing -> label
+        canonicalUrl = siteOrigin <> localizedHref locales (localeOf locales localization) localization
       in
         pure $ emptyHeadMeta
-          { title = Just case loaderData of
-              Just d -> d.post.title <> " — " <> label
-              Nothing -> label
+          { title = Just pageTitle
+          , meta =
+              [ metaProperty "og:title" pageTitle
+              , metaProperty "og:type" "article"
+              ] <> case loaderData of
+                Just { post } -> [ metaName "description" post.body ]
+                Nothing -> []
           , jsonLd = case loaderData of
               Just { post } -> [ jsonLd { "@context": "https://schema.org", "@type": "Article", headline: post.title, articleBody: post.body } ]
               Nothing -> []
-          , links = alternateLinks locales { origin: siteOrigin } localization
+          , links = [ canonicalLink canonicalUrl ] <> alternateLinks locales { origin: siteOrigin } localization
+          , scripts = [ externalScript "/analytics.js" { defer: true, crossOrigin: "anonymous" } ]
           }
   , headers = Just \_ ->
       Object.singleton "Cache-Control" "public, s-maxage=60, stale-while-revalidate=300"

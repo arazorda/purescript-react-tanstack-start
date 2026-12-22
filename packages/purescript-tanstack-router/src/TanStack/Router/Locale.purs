@@ -29,8 +29,7 @@ import Data.Foldable (find)
 import Data.Function.Uncurried (Fn2, runFn2)
 import Data.Maybe (fromMaybe)
 import Data.Nullable (Nullable, toMaybe)
-import Foreign.Object (Object)
-import Unsafe.Coerce (unsafeCoerce)
+import TanStack.Router.Head (LinkTag, linkTag)
 
 type LocalesConfig locale =
   { code :: locale -> String
@@ -100,15 +99,15 @@ localizedHref locales locale localization =
 -- | `<link rel="alternate" hreflang>` entries for `HeadMeta.links`: one for each language,
 -- | and `x-default` for the default language. `origin` is the public origin of the site
 -- | (`"https://example.com"`). Query strings are left out. A 404 page has no alternates.
-alternateLinks :: forall locale. Locales locale -> { origin :: String } -> Localization -> Array (Object String)
+alternateLinks :: forall locale. Locales locale -> { origin :: String } -> Localization -> Array LinkTag
 alternateLinks locales@(Locales cfg) { origin } localization =
   if localizationFound_ localization then
     map (\locale -> alternate (cfg.code locale) locale) ([ cfg.default ] <> cfg.prefixed)
       <> [ alternate "x-default" cfg.default ]
   else []
   where
-  alternate :: String -> locale -> Object String
-  alternate hrefLang locale = unsafeCoerce
+  alternate :: String -> locale -> LinkTag
+  alternate hrefLang locale = linkTag
     { rel: "alternate"
     , hrefLang
     , href: origin <> runFn2 localizedPath_ (prefixOf locales locale) localization

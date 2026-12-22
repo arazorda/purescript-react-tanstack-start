@@ -4,7 +4,7 @@ import MagicString from "magic-string";
 const SERVER_FN_MODULE_RE = /TanStack\.Start\.ServerFn\/index\.js$/;
 const MIDDLEWARE_MODULE_RE = /TanStack\.Start\.Middleware\/index\.js$/;
 
-const SERVER_RPC_NAMES = new Set(["createServerFn", "createFormServerFn"]);
+const SERVER_RPC_NAMES = new Set(["createServerFn", "createFormServerFn", "createRawServerFn"]);
 
 const SERVER_FN_NAMES = new Set([
   ...SERVER_RPC_NAMES,
@@ -47,7 +47,10 @@ function getMemberName(node) {
 }
 
 function detectHttpMethod(args, code) {
-  for (const arg of args) {
+  // Only inspect the `IsHttpMethod` dictionary (first arg) and the method value (last arg before
+  // the options record) so a `Wire` dictionary or module named `POST`/`GET` cannot misclassify it.
+  const candidates = args.length <= 2 ? args : [args[0], args[args.length - 1]];
+  for (const arg of candidates) {
     const src = code.slice(arg.start, arg.end);
     if (/\bPOST\b|isHttpMethodPOST/.test(src)) return "POST";
     if (/\bGET\b|isHttpMethodGET/.test(src)) return "GET";
@@ -111,7 +114,12 @@ function getReplacementSpan(node, ancestors) {
     invocation.callee === arrow &&
     invocation.arguments.length === 0
   ) {
-    return { start: invocation.start, end: invocation.end, outerParent: ancestors[n - 3] };
+    return {
+      start: invocation.start,
+      end: invocation.end,
+      outerParent: ancestors[n - 3],
+      outerAncestors: ancestors.slice(0, n - 2),
+    };
   }
   if (n >= 4) {
     const ret = ancestors[n - 1];
@@ -133,6 +141,7 @@ function getReplacementSpan(node, ancestors) {
         start: call.start,
         end: call.end,
         outerParent: n >= 5 ? ancestors[n - 5] : null,
+        outerAncestors: ancestors.slice(0, n - 4),
       };
     }
   }
@@ -140,6 +149,7 @@ function getReplacementSpan(node, ancestors) {
     start: node.start,
     end: node.end,
     outerParent: n >= 1 ? ancestors[n - 1] : null,
+    outerAncestors: ancestors,
   };
 }
 
@@ -281,7 +291,16 @@ export function transformPureScriptStart(code, id) {
   let transformed = false;
 
   const assertTopLevelVar = (fnName, node, span) => {
-    if (!span.outerParent || span.outerParent.type !== "VariableDeclarator") {
+    const anc = span.outerAncestors || [];
+    const declarator = anc[anc.length - 1];
+    const declaration = anc[anc.length - 2];
+    const container = anc[anc.length - 3];
+    const isTopLevel =
+      declarator?.type === "VariableDeclarator" &&
+      declaration?.type === "VariableDeclaration" &&
+      (container?.type === "Program" ||
+        (container?.type === "ExportNamedDeclaration" && anc[anc.length - 4]?.type === "Program"));
+    if (!isTopLevel) {
       failTransform(
         id,
         node,
@@ -345,15 +364,22 @@ export function transformPureScriptStart(code, id) {
         }
 
         const isForm = fnName === "createFormServerFn";
+        const isRaw = fnName === "createRawServerFn";
         const method = isForm ? "POST" : detectHttpMethod(args.slice(0, -1), code);
         if (!method) {
           failTransform(id, node, `${fnName} requires a static HTTP method (GET or POST).`);
         }
-        // The `Wire output` dictionary comes right before the method and the record.
-        const wireOutArg = args[args.length - (isForm ? 2 : 3)];
-        const wireOutSrc = code.slice(wireOutArg.start, wireOutArg.end);
         const check = isForm ? "runFormValidatorOrThrow" : "runValidatorOrThrow";
         const validator = isForm ? props.formValidator : props.inputValidator;
+        let handlerExpr;
+        if (isRaw) {
+          handlerExpr = `.handler(async (ctx) => ${serverFnNs}.runServerMToWebResponse((${props.handler})(ctx))())`;
+        } else {
+          // The `Wire output` dictionary comes right before the method and the record.
+          const wireOutArg = args[args.length - (isForm ? 2 : 3)];
+          const wireOutSrc = code.slice(wireOutArg.start, wireOutArg.end);
+          handlerExpr = `.handler(async (ctx) => ${serverFnNs}.runServerMToWirePromise(${wireOutSrc})((${props.handler})(ctx))())`;
+        }
 
         neededStartImports.add("createServerFn");
         if (member) handledCalleeNodes.add(rootCallee);
@@ -363,7 +389,7 @@ export function transformPureScriptStart(code, id) {
           `createServerFn({ method: "${method}" })` +
             (props.middleware ? `.middleware(${props.middleware})` : "") +
             (validator ? `.validator((raw) => ${serverFnNs}.${check}(${validator})(raw))` : "") +
-            `.handler(async (ctx) => ${serverFnNs}.runServerMToWirePromise(${wireOutSrc})((${props.handler})(ctx))())`
+            handlerExpr
         );
         transformed = true;
         return false;
@@ -425,7 +451,7 @@ export function transformPureScriptStart(code, id) {
         ms.overwrite(
           span.start,
           span.end,
-          `((__fn) => (a) => __tss_toAffE(() => __fn(a)))(createIsomorphicFn().server((a) => ${serverFnNs}.runServerMToPromise((${props.server})(a))()).client(async (a) => (${props.client})(a)()))`
+          `((__fn) => (a) => __tss_toAffE(() => __fn(a)))(createIsomorphicFn().server((a) => ${serverFnNs}.runServerMToPromise((${props.server})(a))()).client((a) => ${serverFnNs}.runClientAffMToPromise((${props.client})(a))()))`
         );
         transformed = true;
         return false;
@@ -445,10 +471,14 @@ export function transformPureScriptStart(code, id) {
       const mwType = fnName === "createRequestMiddleware" ? "request" : "function";
       neededStartImports.add("createMiddleware");
       if (member) handledCalleeNodes.add(rootCallee);
+      const serverArgs =
+        mwType === "request"
+          ? `async ({ request, pathname, handlerType, serverFnMeta, next, context }) => { const __ht = handlerType ?? (serverFnMeta ? "serverFn" : "router"); const __isServerFn = __ht === "serverFn" || request?.headers?.get?.("x-tsr-serverfn") === "true"; return ${middlewareNs}.runRequestMiddlewareServer(__isServerFn)((${props.server})({ request, pathname: pathname ?? (request ? new URL(request.url, "http://localhost").pathname : ""), handlerType: ${middlewareNs}.parseHandlerType(__ht), context: context ?? {}, next: (added) => ${middlewareNs}.awaitNext(() => next({ context: added })) }))(); }`
+          : `async ({ method, signal, request, next, context }) => ${middlewareNs}.runMiddlewareServer((${props.server})({ method: method ?? "GET", signal: signal ?? request?.signal ?? new AbortController().signal, context: context ?? {}, next: (added) => ${middlewareNs}.awaitNext(() => next({ context: added })) }))()`;
       ms.overwrite(
         span.start,
         span.end,
-        `createMiddleware({ type: "${mwType}" }).server(async ({ next, context }) => ${middlewareNs}.runMiddlewareServer((${props.server})({ context: context ?? {}, next: (added) => ${middlewareNs}.awaitNext(() => next({ context: added })) }))())`
+        `createMiddleware({ type: "${mwType}" }).server(${serverArgs})`
       );
       transformed = true;
       return false;

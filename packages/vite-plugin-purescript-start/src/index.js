@@ -19,19 +19,43 @@ export {
   transformPureScriptStart,
 };
 
-const builtKeys = new Set();
+const folderPattern = (folder) => {
+  const normalized = path.posix
+    .normalize(folder.replaceAll("\\", "/"))
+    .replace(/^(\.\.\/)+|^\.\//g, "")
+    .replace(/^\/+|\/+$/g, "");
+  const seg = normalized || path.basename(folder);
+  return new RegExp(`(^|/)${seg.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/`);
+};
 
 // TanStack Start checks these after it has removed server code, and names the chain of
 // imports that led to the module.
-const importProtection = (folders) => ({
+export const importProtection = (folders) => ({
   behavior: "error",
-  include: folders.map((folder) => new RegExp(`(^|/)${path.basename(folder).replace(/[^\w-]/g, "\\$&")}/`)),
+  include: folders.map(folderPattern),
   client: {
     specifiers: [/^node:/],
     // `Server`, `Server.*` and `*.Server`, which includes `TanStack.Start.Server`.
     files: ["**/*.server.*", /\/(Server(\.[\w']+)*|[\w.']+\.Server)\/(index|foreign)\.js$/],
   },
 });
+
+const mergeLists = (base = [], extra = []) => [...base, ...extra];
+
+export function mergeImportProtection(base, override) {
+  if (!override) return base;
+  return {
+    ...base,
+    ...override,
+    include: mergeLists(base.include, override.include),
+    client: {
+      ...base.client,
+      ...override.client,
+      specifiers: mergeLists(base.client?.specifiers, override.client?.specifiers),
+      files: mergeLists(base.client?.files, override.client?.files),
+    },
+  };
+}
 
 const findWorkspace = (from) => {
   for (let dir = path.resolve(from); ; dir = path.dirname(dir)) {
@@ -59,19 +83,28 @@ export function purescriptTanStackStart(options = {}) {
     autoBuild = true,
     buildCommand,
     strict = true,
+    stylesheets,
     tanstackStart = {},
   } = options;
 
   if (buildCommand !== undefined && (typeof buildCommand !== "string" || !buildCommand.trim())) {
     throw new Error("[vite-plugin-purescript-start] buildCommand must be a non-empty string");
   }
+  if (
+    stylesheets !== undefined &&
+    (!Array.isArray(stylesheets) || stylesheets.some((s) => typeof s !== "string" || !s.trim()))
+  ) {
+    throw new Error("[vite-plugin-purescript-start] stylesheets must be an array of non-empty strings");
+  }
 
   let paths;
+  const builtKeys = new Set();
 
   const resolvePaths = (root, dev) => {
     const workspace = findWorkspace(root);
     const pursOutput = path.join(workspace, "output");
     paths = {
+      root: path.resolve(root),
       workspace,
       source: path.resolve(root, pursSrcDir),
       // `buildCommand` can write somewhere else, but `vite dev` doesn't run it.
@@ -82,7 +115,14 @@ export function purescriptTanStackStart(options = {}) {
   };
 
   const sync = ({ pursOnly } = {}) =>
-    syncPureScriptRoutes({ pursSrcDir: paths.source, pursOutputDir: paths.output, shimRoutesDir: paths.shims, pursOnly });
+    syncPureScriptRoutes({
+      pursSrcDir: paths.source,
+      pursOutputDir: paths.output,
+      shimRoutesDir: paths.shims,
+      stylesheets,
+      projectRoot: paths.root,
+      pursOnly,
+    });
 
   const check = () => {
     if (strict) checkSources(paths.source, { generated: paths.generated, allow: strict.allow });
@@ -91,7 +131,6 @@ export function purescriptTanStackStart(options = {}) {
   const build = () => {
     const key = `${paths.workspace}::${buildCommand ?? spagoPackage ?? ""}`;
     if (!autoBuild || builtKeys.has(key)) return;
-    builtKeys.add(key);
     const options = { cwd: paths.workspace, stdio: "inherit" };
     const label = buildCommand ? `buildCommand "${buildCommand}"` : "spago build";
     const { error, status, signal } = buildCommand
@@ -99,6 +138,7 @@ export function purescriptTanStackStart(options = {}) {
       : spawnSync("spago", ["build", ...(spagoPackage ? ["-p", spagoPackage] : [])], options);
     if (error) throw new Error(`${label} could not start: ${error.message}`);
     if (status !== 0) throw new Error(`${label} failed with exit code ${status ?? signal}`);
+    builtKeys.add(key);
   };
 
   const dev = createDevServer({ paths: () => paths, spagoPackage, autoBuild, sync, check });
@@ -118,9 +158,24 @@ export function purescriptTanStackStart(options = {}) {
 
     configureServer(server) {
       dev.configureServer(server);
-      server.watcher.on("all", (event, file) => {
-        if (file.endsWith(".css") && (event === "add" || event === "unlink")) sync();
-      });
+      if (stylesheets === undefined) {
+        server.watcher.on("all", (event, file) => {
+          if (event !== "add" && event !== "unlink") return;
+          const resolved = path.resolve(file);
+          if (
+            resolved === path.join(paths.source, "styles.css") ||
+            resolved === path.join(paths.source, "app.css")
+          ) {
+            try {
+              sync();
+            } catch (err) {
+              server.config.logger.error(
+                `[vite-plugin-purescript-start] Failed to sync after stylesheet change: ${err?.message ?? err}`
+              );
+            }
+          }
+        });
+      }
     },
 
     hotUpdate: (update) => dev.hotUpdate(update),
@@ -133,13 +188,15 @@ export function purescriptTanStackStart(options = {}) {
     },
   };
 
+  const baseProtection = importProtection([...new Set([pursOutputDir ?? "output", "output", generatedDir])]);
+
   return [
     plugin,
     refreshPlugin(() => paths),
     tanstackStartPlugin({
-      srcDirectory: generatedDir,
-      importProtection: importProtection([pursOutputDir ?? "output", "output", generatedDir]),
       ...tanstackStart,
+      srcDirectory: generatedDir,
+      importProtection: mergeImportProtection(baseProtection, tanstackStart.importProtection),
     }),
   ];
 }

@@ -87,13 +87,14 @@ module Routes.Root (route) where
 
 import Prelude
 
+import Generated.Routes as Routes
 import React.Basic.DOM as R
 import React.Basic.Hooks (reactComponent)
 import TanStack.Router (CompiledRouteSpec, defaultRootRoute, defineRootRoute, headContent, outlet, scripts)
 
 route :: CompiledRouteSpec
-route = defineRootRoute defaultRootRoute
-  { component = reactComponent "Root" \_ -> pure $
+route = defineRootRoute Routes.root defaultRootRoute
+  { component = \_ -> reactComponent "Root" \_ -> pure $
       R.html
         { lang: "en"
         , children: [ R.head_ [ headContent ], R.body_ [ outlet, scripts ] ]
@@ -204,38 +205,42 @@ Each module under `src/Routes` is a page or an API route. The plugin writes `Gen
 
 | File | What it is |
 | :--- | :--- |
-| `Routes/Root.purs` | The document around every page |
+| `Routes/Root.purs` | The document around every page (`Routes.root`; supports `shellComponent`, `beforeLoad`, `loader`, `RootContext.purs`) |
 | `Routes/Index.purs` | `/` |
 | `Routes/AboutUs.purs` | `/about-us`, `Routes.aboutUs` |
 | `Routes/Posts/ParamPostId.purs` | `/posts/$postId`, `Routes.postsPostId` |
 | `Routes/Files/Splat.purs` | `/files/$`, any path under `/files` |
-| `Routes/LayoutPrivate.purs` | A layout for the pages in `Routes/LayoutPrivate/`, not part of the address |
-| `Routes/LayoutPrivateContext.purs` | `type Context r = ( user :: User \| r )`, what that layout gives its pages |
-| `Routes/IndexSearch.purs` | `type Search` and `searchCodec`, the search params of `Routes/Index.purs` |
+| `Routes/Robots.purs` | Dotted/special URLs via `routePattern = "/robots.txt"` (also `/.well-known/*`, `/og/$slug.png`, layout breakout `/posts_/new`) |
+| `Routes/LayoutPrivate.purs` | A pathless layout for the pages in `Routes/LayoutPrivate/`, not part of the address |
+| `Routes/LayoutPrivateContext.purs` | `type Context r = ( user :: User \| r )`, what that layout (or any path-bearing parent route using `defineParentRoute`) gives its pages |
+| `Routes/IndexSearch.purs` | `type Search` and `searchCodec` (build with `recordSearchCodec`), the search params of a route or layout |
 | `Routes/Posts/ParamPostIdView.purs` | `view`, the components of that page, loaded when it is first shown |
 | `Routes/Api/Health.purs` | An API route, if it has `apiRoute` instead of `route` |
 | `Router.purs` | Optional `routerOptions` |
 | `Start.purs` | Optional `startOptions`: middleware for every request or server function |
-| `styles.css` or `app.css` | Optional styles for every page |
+| `styles.css` or `app.css` | Optional styles for every page (or set `stylesheets: [...]` in the Vite plugin) |
 
 ## Routes
 
 `defineRoute` takes a handle and `defaultRoute` with the fields you set: `component`, `loader`, `loaderDeps`, `beforeLoad`, `head`, `headers`, `pendingComponent`, `errorComponent`, `notFoundComponent` and the timing options.
 
-- **Search:** the loader doesn't get the search params. `loaderDeps = _.page` picks what it uses and passes it on as `deps`, so other changes to the search don't load the data again.
+- **Search:** build total `SearchCodec`s with `recordSearchCodec` (`optionalParam`, `defaultedParam`, `trimmedStringParam`, `intParam`, `booleanParam`, `stringArrayParam`, `viaParam`). The loader doesn't get the search params directly: `loaderDeps` picks what it uses and passes it on as `deps`.
+- **Links, navigation & hooks:** `linkWith`, `navigateWith`, and `redirectWith` support `search`, functional `updateSearch` (mutually exclusive at compile time), `activeOptions`, `activeProps`, `_aria`/`_data`, `replace`, `hash`, `statusCode`, and `viewTransition`. `useRouterState`, `useBlocker`, `useMatchRoute` (`matchRoute`, `matchRouteFuzzy`, `matchRouteAny`, `matchRouteFuzzyAny`), `useOptionalSearchFromLayout`/`Root`, `useOptionalRouteContextFromLayout`/`Root`, and `historyBack`/`preloadRoute` on `RouterInstance` are included.
 - **Loaders run in the browser too**, when the user follows a link. Anything secret belongs in a server function.
 - **Lazy loading:** a page with only a `component` is loaded when it is first shown. For a page with a loader, put the components in a `*View.purs` module and use `defineSplitRoute`. It returns `route` and `api`; export both, and pass `api` to the hooks in the view.
-- **Layouts:** a layout's `beforeLoad` returns the record that its `*Context.purs` module declares. Its pages read it with `useRouteContext`. The router sends this record to the browser, so don't put secrets in it.
-- **Less server rendering:** `restrictSSR SSRDataOnly Routes.x` or `restrictSSR SSRClientOnly Routes.x`. As in TanStack Start, a page can't render more on the server than its layout does. For a layout, use `restrictLayoutSSR`.
-- **Browser-only code:** `clientOnly`, `defineClientOnlyRoute` and `createClientOnlyFn` run `ClientM`. Server code can't run `ClientM`. A plain `Effect` can still read `window`, and fails on the server.
+- **Layouts & parent routes:** a pathless layout (`defineLayoutRoute`), path-bearing parent route (`defineParentRoute`), or root route (`defineRootRoute`) returns the record declared in its `*Context.purs` module from `beforeLoad`. Descendant pages read it with `useRouteContext`. The router sends this record to the browser, so don't put secrets in it.
+- **Providers & SSR hydration:** `RouterOptions` supports `wrap`, `innerWrap`, `dehydrate`, `hydrate`, `basepath`, `trailingSlash`, per-request `ssrNonce :: Maybe (Effect String)`, and default error/pending/not-found components. For stateful per-request providers (such as a TanStack Query client shared between `wrap` and `dehydrate`), use `defineRouterOptionsPerRequest` so each SSR request gets its own isolated instance.
+- **Less server rendering:** `restrictSSR SSRDataOnly Routes.x` or `restrictSSR SSRClientOnly Routes.x`. As in TanStack Start, a page can't render more on the server than its layout does. For a layout, use `restrictLayoutSSR` (or `restrictRootSSR`).
+- **Head tags:** `HeadMeta` has typed `meta` (`metaCharSet`, `metaName`, `metaProperty`, `metaHttpEquiv`, `meta`), `links` (`canonicalLink`, `iconLink`, `preloadLink`, `stylesheetLink`, `preconnectLink`, `linkTag`), `styles` (`inlineStyle`), `scripts` (`externalScript`, `inlineScript`), and `jsonLd`. A child route's `metaName` or `metaProperty` overrides the root route's tag of the same name/property. For SSR-only bootstrap scripts (such as theme initialization), use `scriptOnce`.
+- **Browser-only code:** `clientOnly`, `defineClientOnlyRoute`, `createClientOnlyFn`, and `createIsomorphicFn` run `ClientM` / `ClientAffM`. Server code can't run them. A plain `Effect` can still read `window`, and fails on the server.
 
 ## Server functions
 
 - **Input:** without `inputValidator` a server function takes `Unit`. `safeFromWire` checks that the input has the right type. Anyone can call a server function with any input, so check permissions in the function itself.
 - **`GET` or `POST`:** the types can't tell whether a function writes. A `GET` can run without a click, for example when a link is preloaded, and browsers can repeat it. Use `POST` for anything that changes data.
-- **Errors:** a call returns `Left` with a `ValidationError`, `ServerError`, `RedirectError` or `NotFoundError`. An uncaught error is logged on the server, and in production the browser only gets a general message. Return failures that the user should see as data.
-- **Cancel:** `callServerFnWithSignal` takes the `signal` that loaders get.
-- **Middleware:** `createFunctionMiddleware` adds fields to the `context` of the handler, and can stop the call. The compiler checks that each middleware gets the fields it needs.
+- **Errors:** a call returns `Left` with a `ValidationError`, `HttpError`, `ServerError`, `RedirectError` or `NotFoundError`. An uncaught error is logged on the server, and in production the browser only gets a general message. Return failures that the user should see as data.
+- **Headers, cancel & raw HTTP:** `callServerFnWith` / `useServerFnWith` pass custom `headers` and `signal` (`callServerFnWithSignal` is a shorthand). Use `createRawServerFn` to return a binary, streaming, SSE, or custom `ApiResponse` (`bytesResponse`, `streamResponse`, `sseResponse`, `htmlResponse`, `redirectResponse`, `appendApiResponseHeader`), or return `RawStream` for binary/text streaming.
+- **Middleware & global context:** `createFunctionMiddleware` and `createRequestMiddleware` add typed fields to `context` and can inspect/modify downstream response headers on `NextResult`. Use `defineStart` (or `defineStartWith` when global `functionMiddleware` depends on global `requestMiddleware` context) in `src/Start.purs` to export an unforgeable `StartContext` token for `getGlobalRequestContext`, `globalRequestMiddleware`, and `globalFunctionMiddleware`. Attach per-route server middleware to page, layout, or root routes with `withServerMiddleware`.
 - **Other sites** can't call your server functions. This check does not cover API routes.
 
 ## What stays on the server
@@ -278,7 +283,7 @@ Route files, handles, and params do not change. `link`, `navigateTo` and `redire
 | :--- | :--- |
 | Components, `<html lang>` | `locale <- useLocale locales` |
 | `beforeLoad`, `loader`, `head`, `headers` | `localeOf locales ctx.localization` |
-| Root `head` | `head = Just \localization -> ...` |
+| Root `head` | `head = Just \{ localization } -> ...` |
 | Server functions | Pass `localeCode locales locale` as input. Their address has no language. |
 
 ```purescript
@@ -310,7 +315,7 @@ An edit keeps the state of the components on the page. Adding, removing or movin
 ```ts
 purescriptTanStackStart({
   pursOutputDir: "output-es",
-  buildCommand: "spago build && purs-backend-es build && node scripts/copy-js.mjs",
+  buildCommand: "spago build && pnpm exec purs-backend-es build",
 }),
 ```
 
@@ -323,10 +328,16 @@ purescriptTanStackStart({
 The plugin stops the build, and shows an error in development, when a module under `src` contains:
 
 - `foreign import` of a value
-- a function whose name starts with `unsafe`, such as `unsafeCoerce` or `unsafeTrustedHtml`
+- a function whose name starts with `unsafe`, such as `unsafeCoerce` or `R.unsafeTrustedHtml` (qualified or unqualified)
+- `defineStart` / `defineStartWith` outside `src/Start.purs`
 - a module under `TanStack.Router` or `TanStack.Start`, such as `TanStack.Start.ServerM`. Import `TanStack.Router` and `TanStack.Start`
 
-Once you have reviewed a module, allow it with `strict: { allow: ["My.Module"] }`. `strict: false` turns the check off. Your dependencies aren't checked.
+Once you have reviewed a module, allow it with `strict: { allow: ["My.Module", "Interop.*"] }`. `strict: false` turns the check off. Your dependencies and `test/` modules aren't checked.
+
+## Testing
+
+- **PureScript unit tests (`test/`):** import `TanStack.Start.Testing` for `mkTestRequest`, `runTestServerM`, `runTestServerMWithRequest`, and `runTestApiHandler` (executes inside a real TanStack Start request scope so `getCookie`/`getRequestHeader`/`setResponseHeader` work).
+- **Vitest integration tests:** import `{ fetchApp, createRpcTestClient } from "vite-plugin-purescript-start/testing"` to exercise built SSR pages, API routes, and server functions.
 
 ## Your own types in loader data and server functions
 
@@ -345,7 +356,7 @@ derive newtype instance Wire UserId
 
 `parseTheme` also checks a server function's input, and its `Left` text is the `ValidationError`. For a type that contains itself, write `wire = Control.Lazy.defer \_ -> wireVia ...`.
 
-A `Maybe`, `Either` or `Tuple` keeps its type on the way to the browser. For other programs, `jsonResponse` in an API route writes plain JSON, where `Nothing` is `null`.
+A `Maybe`, `Either` or `Tuple` keeps its type on the way to the browser. For other programs, `jsonResponse` in an API route writes plain JSON (`PlainJson`): `Nothing` is `null`, `Just x` is `x`, `JSDate` is an ISO-8601 string, `Instant`/`DateTime` are numeric epoch milliseconds, `Uint8Array` is base64, and `Map k v` is `[[k, v], ...]`.
 
 ## Upgrading
 

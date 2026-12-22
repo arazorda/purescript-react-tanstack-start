@@ -4,22 +4,23 @@ import Prelude
 
 import Data.Maybe (Maybe(..))
 import Effect (Effect)
-import Foreign.Object as Object
 import Generated.Routes as Routes
 import I18n (Locale(..), copy, locales)
 import React.Basic.DOM as R
 import React.Basic.Hooks (ReactComponent, reactComponent)
 import React.Basic.Hooks as React
-import TanStack.Router (CompiledRouteSpec, PreloadStrategy(..), defaultRootRoute, defineRootRoute, emptyHeadMeta, headContent, linkWith, localeCode, localeOf, localizedHref, outlet, scripts, useLocale, useLocalization)
+import TanStack.Router (ActiveLinkProps, ActiveOptions, CompiledRouteSpec, PreloadStrategy(..), activeLinkProps, activeOptions, defaultRootRoute, defineRootRoute, emptyHeadMeta, headContent, linkWith, localeCode, localeOf, localizedHref, metaCharSet, metaName, metaProperty, outlet, scripts, useLocale, useLocalization)
 
 navLinkProps
   :: { className :: String
-     , activeProps :: { className :: String }
+     , activeProps :: ActiveLinkProps
+     , activeOptions :: ActiveOptions
      , preload :: PreloadStrategy
      }
 navLinkProps =
   { className: "nav-link"
-  , activeProps: { className: "nav-link nav-link-active" }
+  , activeProps: activeLinkProps { className: "nav-link nav-link-active" }
+  , activeOptions: activeOptions { exact: true }
   , preload: PreloadIntent
   }
 
@@ -80,13 +81,15 @@ rootComponent = reactComponent "RootLayout" \_ -> React.do
     }
 
 route :: CompiledRouteSpec
-route = defineRootRoute defaultRootRoute
-  { component = rootComponent
+route = defineRootRoute Routes.root defaultRootRoute
+  { component = \_ -> rootComponent
   , head = Just \_ -> pure $ emptyHeadMeta
       { title = Just "PureScript + TanStack Start"
       , meta =
-          [ Object.singleton "charSet" "utf-8"
-          , Object.insert "name" "viewport" (Object.singleton "content" "width=device-width, initial-scale=1")
+          [ metaCharSet "utf-8"
+          , metaName "viewport" "width=device-width, initial-scale=1"
+          , metaName "description" "Full-stack PureScript application powered by TanStack Start and React 19."
+          , metaProperty "og:type" "website"
           ]
       }
   , notFoundComponent = Just $ reactComponent "NotFound" \_ -> React.do

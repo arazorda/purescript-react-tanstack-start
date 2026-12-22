@@ -6,6 +6,7 @@ import { JSDOM, VirtualConsole } from "jsdom";
 import { createElement, useState } from "react";
 import { renderToString } from "react-dom/server";
 import { createMemoryHistory, createRootRoute, createRoute, createRouter, RouterProvider } from "@tanstack/react-router";
+import { createRpcTestClient, fetchApp } from "vite-plugin-purescript-start/testing";
 import { defaultSerovalDeserializerPlugins } from "@tanstack/react-start";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -131,6 +132,40 @@ describe("Wire", () => {
     expect(Serializable.wireInt.wire.safeFromWire("not-an-int") instanceof DataEither.Left).toBe(true);
     expect(Serializable.wireInt.wire.safeFromWire(3.14) instanceof DataEither.Left).toBe(true);
 
+    // Reject __proto__ key in untrusted objects
+    const protoPayload = JSON.parse('{"__proto__": {"polluted": true}}');
+    expect(Serializable.wireObject(Serializable.wireString).wire.safeFromWire(protoPayload)).toBeInstanceOf(
+      DataEither.Left
+    );
+
+    // Built-in Wire instances for Char, JSDate, and Uint8Array
+    expect(Serializable.wireChar.wire.fromWire(Serializable.wireChar.wire.toWire("Z"))).toBe("Z");
+    expect(Serializable.wireChar.wire.safeFromWire("too-long")).toBeInstanceOf(DataEither.Left);
+    const iso = "2026-12-22T12:34:56.000Z";
+    const decodedDate = Serializable.wireJSDate.wire.fromWire(Serializable.wireJSDate.wire.toWire(new Date(iso)));
+    expect(decodedDate.toISOString()).toBe(iso);
+    expect(Serializable.wireJSDate.wire.safeFromWire("not-a-date")).toBeInstanceOf(DataEither.Left);
+    // Reject non-ISO / local-timezone strings, calendar rollover dates, and invalid JSDate serialization
+    expect(Serializable.wireJSDate.wire.safeFromWire("0")).toBeInstanceOf(DataEither.Left);
+    expect(Serializable.wireJSDate.wire.safeFromWire("2026/01/01")).toBeInstanceOf(DataEither.Left);
+    expect(Serializable.wireJSDate.wire.safeFromWire("2026-02-31T00:00:00Z")).toBeInstanceOf(DataEither.Left);
+    expect(() => Serializable.wireJSDate.wire.toWire(new Date("invalid"))).toThrow(RangeError);
+    const rawBytes = new Uint8Array([10, 20, 30, 255]);
+    const encodedBytes = Serializable.wireUint8Array.wire.toWire(rawBytes);
+    expect(typeof encodedBytes).toBe("string");
+    const decodedBytes = Serializable.wireUint8Array.wire.fromWire(encodedBytes);
+    expect(decodedBytes).toEqual(rawBytes);
+    // Must not expose Node's shared 8KB Buffer slab pool via bytes.buffer
+    expect(decodedBytes.buffer.byteLength).toBe(rawBytes.byteLength);
+    expect(decodedBytes.byteOffset).toBe(0);
+    expect(Serializable.wireUint8Array.wire.safeFromWire("%%%invalid%%%")).toBeInstanceOf(DataEither.Left);
+
+    // Record safeFromWire ignores Object.prototype properties on omitted keys
+    const protoFieldRec = record({ constructor: Serializable.wireMaybe(Serializable.wireString) });
+    const decodedProtoField = protoFieldRec.wire.safeFromWire({});
+    expect(decodedProtoField).toBeInstanceOf(DataEither.Right);
+    expect(decodedProtoField.value0.constructor).toBeInstanceOf(DataMaybe.Nothing);
+
     const eitherDict = Serializable.wireEither(Serializable.wireString)(
       Serializable.wireTuple(Serializable.wireInt)(Serializable.wireBoolean)
     );
@@ -236,13 +271,281 @@ describe("router and middleware boundaries", () => {
       Serializable.wireArray(Serializable.wireMaybe(Serializable.wireString))]) {
       const result = await ControlPromise.fromAff(ServerFnMod.callServerFn(noInput)(wire)(fn)())();
       expect(result).toBeInstanceOf(DataEither.Left);
-      expect(result.value0).toBeInstanceOf(ServerFnMod.ServerError);
-      expect(result.value0.value0).toContain("401");
+      expect(result.value0).toBeInstanceOf(ServerFnMod.HttpError);
+      expect(result.value0.value0).toBe(401);
+      expect(result.value0.value1).toContain("401");
     }
   });
 });
 
 describe("purescript-react-tanstack-start E2E (production build)", () => {
+  it("supports TanStack.Start.Testing and vite-plugin-purescript-start/testing helpers", async () => {
+    const Testing = await import("../../../output/TanStack.Start.Testing/index.js");
+    const Server = await import("../../../output/TanStack.Start.Server/index.js");
+    const Http = await import("../../../output/TanStack.Start.Http/index.js");
+
+    const req = Testing.mkTestRequest({
+      ...Testing.defaultTestRequest,
+      headers: { cookie: "session=tok123", "x-custom": "hello" },
+    });
+    const cookieVal = await ControlPromise.fromAff(
+      Testing.runTestServerMWithRequest(req)(Server.getCookie("session"))
+    )();
+    expect(cookieVal).toBeInstanceOf(DataMaybe.Just);
+    expect(cookieVal.value0).toBe("tok123");
+
+    const EffectAff = await import("../../../output/Effect.Aff/index.js");
+    // Reconciles ServerM response helpers (setResponseHeader, setCookie, setResponseStatus)
+    const apiRes = await ControlPromise.fromAff(
+      Testing.runTestApiHandler((ctx) =>
+        EffectAff.bindAff.bind(Server.setResponseHeader("x-helper-hdr")("applied"))(() =>
+          EffectAff.bindAff.bind(Server.setCookie("sid")("tok-abc"))(() =>
+            EffectAff.bindAff.bind(Server.setResponseStatus(Http.StatusAccepted.value))(() =>
+              EffectAff.applicativeAff.pure(Http.textResponse(Http.StatusOK.value)(Http.apiRequestHeader("x-custom")(ctx.request).value0))
+            )
+          )
+        )
+      )({
+        params: {},
+        request: req,
+        context: {},
+      })
+    )();
+    expect(Http.webResponseStatus(apiRes)).toBe(202);
+    expect(apiRes.headers.get("x-helper-hdr")).toBe("applied");
+    expect(apiRes.headers.get("set-cookie")).toContain("sid=tok-abc");
+    expect(await ControlPromise.fromAff(Http.readWebResponseText(apiRes))()).toBe("hello");
+
+    // Thrown ServerM errors reject instead of resolving `undefined`
+    await expect(
+      ControlPromise.fromAff(
+        Testing.runTestServerMWithRequest(req)(EffectAff.monadThrowAff.throwError(new Error("test-boom")))
+      )()
+    ).rejects.toThrow("test-boom");
+
+    await expect(
+      ControlPromise.fromAff(
+        Testing.runTestApiHandler(() => EffectAff.monadThrowAff.throwError(new Error("handler-boom")))({
+          params: {},
+          request: req,
+          context: {},
+        })
+      )()
+    ).rejects.toThrow("handler-boom");
+
+    const appRes = await fetchApp(serverHandler, "/robots.txt");
+    expect(appRes.status).toBe(200);
+    expect(await appRes.text()).toContain("User-agent: *");
+
+    const rpcGetPost = await createRpcTestClient(serverHandler, rpcHandlers.getPostById_createServerFn_handler, "GET");
+    const postWire = await rpcGetPost({ data: { postId: "1" } });
+    expect(postWire.__ps).toBe("J");
+    expect(postWire.v.title).toBe("Type-Safe Full-Stack PureScript");
+
+    // RawServerFn returning JSON must NOT be misparsed as seroval cross-JSON
+    const rpcRawJson = await createRpcTestClient(serverHandler, rpcHandlers.exportNotesJsonRaw_createServerFn_handler, "GET");
+    const rawJsonRes = await rpcRawJson();
+    expect(rawJsonRes).toBeInstanceOf(Response);
+    expect(rawJsonRes.status).toBe(200);
+    expect(await rawJsonRes.json()).toMatchObject({ kind: "raw-json" });
+
+    // RawServerFn with validated input returning CSV text
+    const rpcRawCsv = await createRpcTestClient(serverHandler, rpcHandlers.exportNotesCsv_createServerFn_handler, "GET");
+    const rawCsvRes = await rpcRawCsv({ data: { label: "notes" } });
+    expect(rawCsvRes).toBeInstanceOf(Response);
+    expect(await rawCsvRes.text()).toMatch(/^label,count\nnotes,\d+\n$/);
+
+    // RawServerFn invoked through PureScript callRawServerFn
+    const labelWire = record({ label: Serializable.wireString });
+    const rawCallEither = await ControlPromise.fromAff(
+      ServerFnMod.callRawServerFn(ServerFnMod.serverFnInput(labelWire))(rpcRawCsv)({ label: "ps" })
+    )();
+    expect(rawCallEither).toBeInstanceOf(DataEither.Right);
+    expect(await ControlPromise.fromAff(Http.readWebResponseText(rawCallEither.value0))()).toMatch(/^label,count\nps,\d+\n$/);
+
+    // Cross-site CSRF failure rejects cleanly in createRpcTestClient instead of returning 403 Response as data
+    const badSiteClient = await createRpcTestClient(serverHandler, rpcHandlers.getPostById_createServerFn_handler, "GET", {
+      headers: { "sec-fetch-site": "cross-site" },
+    });
+    await expect(badSiteClient({ data: { postId: "1" } })).rejects.toThrow(/403/);
+
+    // createRpcTestClient preserves redirect and notFound signals, accepts Headers instances, and rejects truncated frames
+    const rpcRedirect = await createRpcTestClient(serverHandler, rpcHandlers.redirectToAboutFn_createServerFn_handler, "GET");
+    const redirectEither = await ControlPromise.fromAff(
+      ServerFnMod.callServerFn(noInput)(Serializable.wireString)(rpcRedirect)()
+    )();
+    expect(redirectEither).toBeInstanceOf(DataEither.Left);
+    expect(redirectEither.value0).toBeInstanceOf(ServerFnMod.RedirectError);
+
+    const notFoundHandler = {
+      fetch: async () => new Response(JSON.stringify({ isNotFound: true }), {
+        status: 404,
+        headers: { "content-type": "application/json" },
+      }),
+    };
+    const rpcNotFound = await createRpcTestClient(notFoundHandler, "/_serverFn/nf", "GET");
+    const nfEither = await ControlPromise.fromAff(
+      ServerFnMod.callServerFn(noInput)(Serializable.wireString)(rpcNotFound)()
+    )();
+    expect(nfEither).toBeInstanceOf(DataEither.Left);
+    expect(nfEither.value0).toBeInstanceOf(ServerFnMod.NotFoundError);
+
+    let seenHeader;
+    const hdrHandler = {
+      fetch: async (r) => {
+        seenHeader = r.headers.get("x-from-headers-obj");
+        return new Response(JSON.stringify({ result: "ok" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      },
+    };
+    const rpcHdr = await createRpcTestClient(hdrHandler, "/_serverFn/hdr", "GET");
+    expect(await rpcHdr({ headers: new Headers({ "x-from-headers-obj": "yes" }) })).toBe("ok");
+    expect(seenHeader).toBe("yes");
+
+    const truncatedHandler = {
+      fetch: async () => {
+        const badFrame = new Uint8Array([0, 0, 0, 0, 0, 0, 0, 0, 50, 1, 2, 3]);
+        return new Response(badFrame, {
+          status: 200,
+          headers: { "content-type": "application/x-tss-framed; v=1", "x-tss-serialized": "true" },
+        });
+      },
+    };
+    const rpcTrunc = await createRpcTestClient(truncatedHandler, "/_serverFn/trunc", "GET");
+    await expect(rpcTrunc()).rejects.toThrow(/Truncated framed response/);
+
+    // runRequestMiddlewareServer marks short-circuit JSON responses on serverFn requests with x-tss-raw: thrown
+    const Middleware = await import("../../../output/TanStack.Start.Middleware/index.js");
+    const shortJson = new Middleware.ShortCircuitResponse(Http.jsonResponse(Serializable.plainJsonRecord()(Serializable.plainJsonRowListCons({ reflectSymbol: () => "err" })(Serializable.plainJsonString)(Serializable.plainJsonRowListNil)))(Http.StatusUnauthorized.value)({ err: "denied" }));
+    const rpcShortRes = await Middleware.runRequestMiddlewareServer(true)(EffectAff.applicativeAff.pure(shortJson))();
+    expect(rpcShortRes.headers.get("x-tss-raw")).toBe("thrown");
+    const pageShortRes = await Middleware.runRequestMiddlewareServer(false)(EffectAff.applicativeAff.pure(shortJson))();
+    expect(pageShortRes.headers.get("x-tss-raw")).toBeNull();
+
+    // defaultRootRoute / defaultLayoutRoute omit unused beforeLoad to avoid per-navigation Aff overhead
+    const RouteMod = await import("../../../output/TanStack.Router.Route/index.js");
+    const { root } = await import("../../../output/Generated.Routes/index.js");
+    const emptyRecWire = Serializable.wireRecord()(Serializable.wireRowListNil);
+    const compiledRoot = RouteMod.defineRootRoute(emptyRecWire)(Serializable.wireUnit)(Serializable.wireUnit)(root)({
+      ...RouteMod.defaultRootRoute,
+      component: () => () => () => null,
+    });
+    expect(compiledRoot.beforeLoad).toBeNull();
+    const compiledRootWithGuard = RouteMod.defineRootRoute(emptyRecWire)(Serializable.wireUnit)(Serializable.wireUnit)(root)({
+      ...RouteMod.defaultRootRoute,
+      beforeLoad: () => EffectAff.applicativeAff.pure(new RouteMod.Ok({})),
+      component: () => () => () => null,
+    });
+    expect(typeof compiledRootWithGuard.beforeLoad).toBe("function");
+  });
+
+  it("handles RawStream unwrap on both server RawStream wrappers and client ReadableStreams, HttpStatus 200-599/205, SSE sanitization & stream cancellation, partitioned cookies, and immutable NextResult headers", async () => {
+    const Http = await import("../../../output/TanStack.Start.Http/index.js");
+    const Server = await import("../../../output/TanStack.Start.Server/index.js");
+    const Middleware = await import("../../../output/TanStack.Start.Middleware/index.js");
+    const EffectAff = await import("../../../output/Effect.Aff/index.js");
+
+    // 1. unwrapRawStream works on both server RawStream wrapper AND client deserialized ReadableStream
+    const byteStream = Serializable.createByteStream((ctrl) =>
+      EffectAff.bindAff.bind(EffectAff.monadEffectAff.liftEffect(ctrl.enqueueText("hello-raw")))(() =>
+        EffectAff.monadEffectAff.liftEffect(ctrl.close)
+      )
+    )();
+    const wrapped = Http.rawTextStream(byteStream);
+    expect(Http.unwrapRawStream(wrapped)).toBe(byteStream);
+    expect(Http.unwrapRawStream(byteStream)).toBe(byteStream);
+    expect(await ControlPromise.fromAff(Serializable.readByteStreamText(Http.unwrapRawStream(byteStream)))()).toBe("hello-raw");
+
+    // 2. streamNoteLines RPC endpoint streams framed RawStream and createRpcTestClient decodes it to ReadableStream -> unwrapRawStream -> readByteStreamText
+    const rpcStream = await createRpcTestClient(serverHandler, rpcHandlers.streamNoteLines_createServerFn_handler, "GET");
+    const streamedFromClient = await rpcStream();
+    expect(streamedFromClient).toBeInstanceOf(ReadableStream);
+    const decodedStreamText = await ControlPromise.fromAff(
+      Serializable.readByteStreamText(Http.unwrapRawStream(streamedFromClient))
+    )();
+    expect(decodedStreamText).toBe("chunk-1\nchunk-2\n");
+
+    // 3. HttpStatus rejects < 200 and strips body for 205 Reset Content
+    expect(Http.customStatus(100)).toBeInstanceOf(DataMaybe.Nothing);
+    expect(Http.customStatus(199)).toBeInstanceOf(DataMaybe.Nothing);
+    const s205 = Http.customStatus(205);
+    expect(s205).toBeInstanceOf(DataMaybe.Just);
+    const res205 = Http.toWebResponse(Http.textResponse(s205.value0)("ignored"));
+    expect(res205.status).toBe(205);
+    expect(await res205.text()).toBe("");
+
+    // 4. sseResponse omits HTTP/2-forbidden connection header; formatSseEvent sanitizes CR/LF/NUL
+    const sse = Http.sseResponse(byteStream);
+    expect(sse.headers.some((t) => t.value0.toLowerCase() === "connection")).toBe(false);
+    const sanitizedSse = Serializable.createSseStream((ctrl) =>
+      EffectAff.bindAff.bind(
+        EffectAff.monadEffectAff.liftEffect(
+          ctrl.send({
+            event: new DataMaybe.Just("bad\nevent: injected"),
+            id: new DataMaybe.Just("1\r\n\0id: 2"),
+            data: "a\rb\nc",
+          })
+        )
+      )(() => EffectAff.monadEffectAff.liftEffect(ctrl.close))
+    )();
+    expect(await ControlPromise.fromAff(Serializable.readByteStreamText(sanitizedSse))()).toBe(
+      "event: badevent: injected\nid: 1id: 2\ndata: a\ndata: b\ndata: c\n\n"
+    );
+
+    // 5. Cancelling a ByteStream kills the producer Aff fiber and runs cleanup
+    let cleanedUp = false;
+    const cancellable = Serializable.createByteStream(() =>
+      EffectAff.generalBracket(EffectAff.applicativeAff.pure(undefined))({
+        killed: () => () => EffectAff.monadEffectAff.liftEffect(() => { cleanedUp = true; }),
+        failed: () => () => EffectAff.applicativeAff.pure(undefined),
+        completed: () => () => EffectAff.applicativeAff.pure(undefined),
+      })(() => EffectAff.delay(60000))
+    )();
+    await cancellable.cancel("client-gone");
+    await vi.waitFor(() => expect(cleanedUp).toBe(true), { timeout: 2000 });
+
+    // 6. Partitioned cookies always enforce Secure=true (even from devCookieOptions)
+    const Testing = await import("../../../output/TanStack.Start.Testing/index.js");
+    const req = Testing.mkTestRequest(Testing.defaultTestRequest);
+    const cookieRes = await ControlPromise.fromAff(
+      Testing.runTestApiHandler(() =>
+        EffectAff.bindAff.bind(
+          Server.setCookieWithOptions("part")("v")({ ...Server.devCookieOptions, partitioned: true })
+        )(() => EffectAff.applicativeAff.pure(Http.emptyResponse(Http.StatusNoContent.value)))
+      )({ params: {}, request: req, context: {} })
+    )();
+    const setCookie = cookieRes.headers.get("set-cookie") || "";
+    expect(setCookie).toMatch(/Partitioned/i);
+    expect(setCookie).toMatch(/Secure/i);
+
+    // 7. setNextResultHeader / appendNextResultHeader safely clone immutable Response.headers
+    const immutableNext = { response: Response.redirect("https://example.com/", 302) };
+    await ControlPromise.fromAff(Middleware.setNextResultHeader("x-mutated")("ok")(immutableNext))();
+    await ControlPromise.fromAff(Middleware.appendNextResultHeader("x-multi")("a")(immutableNext))();
+    expect(immutableNext.response.headers.get("x-mutated")).toBe("ok");
+    expect(immutableNext.response.headers.get("x-multi")).toBe("a");
+
+    // 8. defineRouterOptionsPerRequest produces isolated per-request nonces and dehydrate/hydrate state
+    const RouteMod = await import("../../../output/TanStack.Router.Route/index.js");
+    let seq = 0;
+    const perReqFactory = RouteMod.defineRouterOptionsPerRequest(() => {
+      const id = ++seq;
+      return {
+        ...RouteMod.defaultRouterOptions,
+        ssrNonce: new DataMaybe.Just(() => `nonce-${id}`),
+        dehydrate: new DataMaybe.Just(EffectAff.applicativeAff.pure({ reqId: id })),
+      };
+    });
+    const opts1 = perReqFactory();
+    const opts2 = perReqFactory();
+    expect(opts1.ssrNonce()).toBe("nonce-1");
+    expect(opts2.ssrNonce()).toBe("nonce-2");
+    expect(await opts1.dehydrate()).toEqual({ reqId: 1 });
+    expect(await opts2.dehydrate()).toEqual({ reqId: 2 });
+  });
+
   it("strips all server-only secrets, Server.* modules, Node built-ins, and TanStack.Start.Server from client bundles", () => {
     const clientAssetsDir = path.join(appRoot, "dist/client/assets");
     const files = fs.readdirSync(clientAssetsDir).filter((f) => f.endsWith(".js"));
@@ -317,7 +620,7 @@ describe("purescript-react-tanstack-start E2E (production build)", () => {
     expect(badRes.status).toBe(200);
   });
 
-  it("SSR renders split /posts/$postId with dynamic head title, ISR Cache-Control header, Either ADT, and streamed Deferred <Await>", async () => {
+  it("SSR renders split /posts/$postId with dynamic head title, Open Graph override, canonical link, deferred script, ISR Cache-Control header, Either ADT, and streamed Deferred <Await>", async () => {
     const res = await serverHandler.fetch(new Request("http://localhost:3000/posts/1"));
     const html = await res.text();
     expect(res.status).toBe(200);
@@ -325,9 +628,93 @@ describe("purescript-react-tanstack-start E2E (production build)", () => {
       "public, s-maxage=60, stale-while-revalidate=300"
     );
     expect(html).toContain("<title>Type-Safe Full-Stack PureScript — Post #1</title>");
+    const doc = new JSDOM(html).window.document;
+    expect(doc.querySelector('meta[property="og:title"]')?.getAttribute("content")).toBe(
+      "Type-Safe Full-Stack PureScript — Post #1"
+    );
+    // Child route `og:type="article"` overrides root `og:type="website"`.
+    const ogTypes = [...doc.querySelectorAll('meta[property="og:type"]')].map((m) => m.getAttribute("content"));
+    expect(ogTypes).toEqual(["article"]);
+    expect(doc.querySelector('meta[name="description"]')?.getAttribute("content")).toBe(
+      "Built on React 19 + TanStack Start."
+    );
+    expect(doc.querySelector('link[rel="canonical"]')?.getAttribute("href")).toBe("https://example.com/posts/1");
+    const analyticsScript = doc.querySelector('script[src="/analytics.js"]');
+    expect(analyticsScript).toBeTruthy();
+    expect(analyticsScript.hasAttribute("defer")).toBe(true);
+    expect(analyticsScript.getAttribute("defer")).toBe("");
+    expect(analyticsScript.getAttribute("crossorigin")).toBe("anonymous");
     expect(html).toContain("Route param postId: 1");
     expect(html).toContain("Verified: post-1");
     expect(html).toContain("Streamed summary for 1");
+  });
+
+  it("renders HeadMeta inlineStyle and ScriptOnce on the server", async () => {
+    const Head = await import("../../../output/TanStack.Router.Head/index.js");
+    const Components = await import("../../../output/TanStack.Router.Components/index.js");
+    const formatted = Head.formatHeadMeta({
+      ...Head.emptyHeadMeta,
+      meta: [
+        Head.metaCharSet("utf-8"),
+        Head.metaProperty("og:image")("https://example.com/og.png"),
+      ],
+      links: [
+        Head.preloadLink()({ href: "/inter.woff2", as: "font", crossOrigin: "anonymous" }),
+      ],
+      styles: [
+        Head.inlineStyle()("body { margin: 0; }")({ media: "screen" }),
+      ],
+      scripts: [
+        Head.externalScript()("/sdk.js")({ async: true, defer: true }),
+      ],
+    });
+    expect(formatted.meta).toEqual([
+      { charSet: "utf-8" },
+      { property: "og:image", content: "https://example.com/og.png" },
+    ]);
+    expect(formatted.links).toEqual([
+      { rel: "preload", href: "/inter.woff2", as: "font", crossOrigin: "anonymous" },
+    ]);
+    expect(formatted.styles).toEqual([
+      { children: "body { margin: 0; }", media: "screen" },
+    ]);
+    expect(formatted.scripts).toEqual([
+      { src: "/sdk.js", async: true, defer: true },
+    ]);
+
+    const root = createRootRoute({
+      head: () => formatted,
+      shellComponent: ({ children }) => createElement("html", { "data-shell": "ok" },
+        createElement("head", null, Components.headContent),
+        createElement("body", null, children, Components.scriptOnce("window.__theme='dark'"))
+      ),
+      component: () => createElement("main", null, "shell-child"),
+    });
+    const routeTree = root.addChildren([createRoute({ getParentRoute: () => root, path: "/" })]);
+    const router = createRouter({ routeTree, isServer: true, history: createMemoryHistory({ initialEntries: ["/"] }) });
+    await router.load();
+    const ssrHtml = renderToString(createElement(RouterProvider, { router }));
+    expect(ssrHtml).toContain('data-shell="ok"');
+    expect(ssrHtml).toContain("shell-child");
+    expect(ssrHtml).toContain('<style media="screen">body { margin: 0; }</style>');
+    expect(ssrHtml).toContain("window.__theme='dark';document.currentScript.remove()");
+
+    // Verify inlineScript also renders inside <HeadContent>
+    const inlineHead = Head.formatHeadMeta({
+      ...Head.emptyHeadMeta,
+      scripts: [Head.inlineScript()("window.__inline=1;")({ type: "text/javascript" })],
+    });
+    const inlineRoot = createRootRoute({
+      head: () => inlineHead,
+      component: () => createElement("html", null, createElement("head", null, Components.headContent), createElement("body", null)),
+    });
+    const inlineRouter = createRouter({
+      routeTree: inlineRoot.addChildren([createRoute({ getParentRoute: () => inlineRoot, path: "/" })]),
+      isServer: true,
+      history: createMemoryHistory({ initialEntries: ["/"] }),
+    });
+    await inlineRouter.load();
+    expect(renderToString(createElement(RouterProvider, { router: inlineRouter }))).toContain("window.__inline=1;");
   });
 
   // Text that could end the tag would let the author of a post run a script on the page.
@@ -363,6 +750,7 @@ describe("purescript-react-tanstack-start E2E (production build)", () => {
     );
     const html = await authRes.text();
     expect(authRes.status).toBe(200);
+    expect(authRes.headers.get("x-dashboard-mw")).toBe("active");
     expect(authRes.headers.get("cache-control")).toBe("private, no-store");
     expect(html).toContain("Signed in as: Alice (member)");
     expect(html).toContain("Dashboard for Alice");
@@ -376,6 +764,47 @@ describe("purescript-react-tanstack-start E2E (production build)", () => {
     expect(html).not.toContain("Client-Only Selective SSR Route");
   });
 
+  it("streams SSE events, preserves multi-value headers, and echoes binary bytes on /api/stream", async () => {
+    const sseRes = await serverHandler.fetch(new Request("http://localhost:3000/api/stream"));
+    expect(sseRes.status).toBe(200);
+    expect(sseRes.headers.get("content-type")).toContain("text/event-stream");
+    expect(sseRes.headers.get("x-tag")).toBe("first, second");
+    expect(await sseRes.text()).toBe("event: greeting\nid: 1\ndata: hello\n\nid: 2\ndata: line1\ndata: line2\n\n");
+
+    const payload = new Uint8Array([0, 1, 2, 255, 128]);
+    const binRes = await serverHandler.fetch(
+      new Request("http://localhost:3000/api/stream", {
+        method: "POST",
+        headers: { "content-type": "application/octet-stream" },
+        body: payload,
+      })
+    );
+    expect(binRes.status).toBe(200);
+    expect(binRes.headers.get("content-type")).toBe("application/octet-stream");
+    expect(new Uint8Array(await binRes.arrayBuffer())).toEqual(payload);
+  });
+
+  it("serves dotted literal API route /robots.txt and dotted inline-param /og/{$slug}.png via routePattern without localizing them", async () => {
+    const res = await serverHandler.fetch(new Request("http://localhost:3000/robots.txt"));
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toContain("text/plain");
+    expect(await res.text()).toBe("User-agent: *\nAllow: /\n");
+
+    const localized = await serverHandler.fetch(new Request("http://localhost:3000/fr/robots.txt"));
+    expect(localized.status).toBe(404);
+
+    // Braced param /og/{$slug}.png extracts params.slug cleanly and rejects non-.png extensions
+    const ogRes = await serverHandler.fetch(new Request("http://localhost:3000/og/hello-world.png"));
+    expect(ogRes.status).toBe(200);
+    expect(await ogRes.text()).toBe("og-image:hello-world");
+
+    const ogBadExt = await serverHandler.fetch(new Request("http://localhost:3000/og/hello-world.jpg"));
+    expect(ogBadExt.status).toBe(404);
+
+    const ogLocalized = await serverHandler.fetch(new Request("http://localhost:3000/fr/og/hello-world.png"));
+    expect(ogLocalized.status).toBe(404);
+  });
+
   it("serves tag-free PlainJson on /api/health (Maybe Nothing -> null, zero __ps tags)", async () => {
     const res = await serverHandler.fetch(new Request("http://localhost:3000/api/health"));
     expect(res.status).toBe(200);
@@ -384,6 +813,7 @@ describe("purescript-react-tanstack-start E2E (production build)", () => {
     expect(body).toEqual({
       ok: true,
       framework: "purescript-react-tanstack-start",
+      globalMw: true,
       optionalNote: null,
     });
   });
@@ -719,6 +1149,135 @@ describe("hooks", () => {
     renderToString(createElement(RouterProvider, { router }));
     expect(seen).toHaveLength(2);
     expect(seen[1]).toBe(seen[0]);
+  });
+
+  it("encodes Link _aria, _data, activeProps, and functional updateSearch, and parses recordSearchCodec", async () => {
+    const Components = await import("../../../output/TanStack.Router.Components/index.js");
+    const Search = await import("../../../output/TanStack.Router.Search/index.js");
+    const Hooks = await import("../../../output/TanStack.Router.Hooks/index.js");
+    const { index, about } = await import("../../../output/Generated.Routes/index.js");
+
+    // Link props transformation (_aria, _data, activeProps, updateSearch) via public linkWith
+    const linkEl = Components.linkWith()()()(index)({})({
+      _aria: { label: "Next page" },
+      _data: { testid: "next-btn" },
+      activeProps: { className: "active", _aria: { current: "page" } },
+      activeOptions: { exact: true },
+      updateSearch: (prev) => ({ filter: new DataMaybe.Just((prev.filter instanceof DataMaybe.Just ? prev.filter.value0 : "all") + "-next") }),
+    })([]);
+    expect(linkEl.props["aria-label"]).toBe("Next page");
+    expect(linkEl.props["data-testid"]).toBe("next-btn");
+    expect(linkEl.props.activeProps["aria-current"]).toBe("page");
+    expect(linkEl.props.activeOptions).toEqual({ exact: true });
+    expect(typeof linkEl.props.search).toBe("function");
+    expect(linkEl.props.search({ filter: "SSR" })).toEqual({ filter: "SSR-next" });
+
+    // Search parameter parsers
+    expect(Search.intParam.parse("42").value0).toBe(42);
+    expect(Search.intParam.parse(7).value0).toBe(7);
+    expect(Search.intParam.parse("nope")).toBeInstanceOf(DataMaybe.Nothing);
+    expect(Search.numberParam.parse("3.5").value0).toBe(3.5);
+    expect(Search.numberParam.parse("12px")).toBeInstanceOf(DataMaybe.Nothing);
+    expect(Search.numberParam.parse("Infinity")).toBeInstanceOf(DataMaybe.Nothing);
+    expect(Search.optionalParam(Search.trimmedStringParam).serialize(new DataMaybe.Just("   "))).toBeInstanceOf(DataMaybe.Nothing);
+    expect(Search.booleanParam.parse("true").value0).toBe(true);
+    expect(Search.booleanParam.parse("false").value0).toBe(false);
+    expect(Search.stringArrayParam.parse("one").value0).toEqual(["one"]);
+    expect(Search.stringArrayParam.parse(["a", "b"]).value0).toEqual(["a", "b"]);
+
+    // useRouterState, useServerFn referential stability, and matchRouteAny
+    const { postsPostId } = await import("../../../output/Generated.Routes/index.js");
+    const snaps = [];
+    const fnRefs = [];
+    let matchedHome;
+    let matchedAbout;
+    let matchedPostAny;
+    const dummyFn = async () => "ok";
+    const Probe = () => {
+      const [renders, setRenders] = useState(1);
+      snaps.push(Hooks.useRouterState());
+      fnRefs.push(ServerFnMod.useServerFn(noInput)(Serializable.wireString)(dummyFn)());
+      const matcher = Hooks.useMatchRoute();
+      matchedHome = Hooks.matchRoute(matcher)(index)({});
+      matchedAbout = Hooks.matchRoute(matcher)(about)({});
+      matchedPostAny = Hooks.matchRouteAny(matcher)(postsPostId);
+      if (renders < 2) setRenders(2);
+      return null;
+    };
+    const root = createRootRoute();
+    const routeTree = root.addChildren([
+      createRoute({ getParentRoute: () => root, path: "/", component: Probe }),
+      createRoute({ getParentRoute: () => root, path: "/about" }),
+      createRoute({ getParentRoute: () => root, path: "/posts/$postId", component: Probe }),
+    ]);
+    const router = createRouter({ routeTree, isServer: true, history: createMemoryHistory({ initialEntries: ["/"] }) });
+    await router.load();
+    renderToString(createElement(RouterProvider, { router }));
+    expect(snaps).toHaveLength(2);
+    expect(snaps[1]).toBe(snaps[0]);
+    expect(fnRefs[1]).toBe(fnRefs[0]);
+    expect(snaps[0].status).toBe(Hooks.RouterIdle.value);
+    expect(snaps[0].isLoading).toBe(false);
+    expect(snaps[0].location.pathname).toBe("/");
+    expect(matchedHome).toBeInstanceOf(DataMaybe.Just);
+    expect(matchedAbout).toBeInstanceOf(DataMaybe.Nothing);
+    expect(matchedPostAny).toBeInstanceOf(DataMaybe.Nothing);
+
+    const postRouter = createRouter({ routeTree, isServer: true, history: createMemoryHistory({ initialEntries: ["/posts/42"] }) });
+    await postRouter.load();
+    renderToString(createElement(RouterProvider, { router: postRouter }));
+    expect(matchedPostAny).toBeInstanceOf(DataMaybe.Just);
+    expect(matchedPostAny.value0.postId).toBe("42");
+  });
+
+  it("keeps useBlocker history.block subscription stable across component re-renders", async () => {
+    const Hooks = await import("../../../output/TanStack.Router.Hooks/index.js");
+    const { createRoot } = await import("react-dom/client");
+    const { act } = await import("react");
+    const { RouterContextProvider } = await import("@tanstack/react-router");
+    const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', { url: "http://localhost/" });
+    let reactRoot;
+    try {
+      vi.stubGlobal("window", dom.window);
+      vi.stubGlobal("self", dom.window);
+      vi.stubGlobal("document", dom.window.document);
+      vi.stubGlobal("HTMLElement", dom.window.HTMLElement);
+      vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+      let blockRegs = 0;
+      let setCount;
+      const Probe = () => {
+        const [c, sc] = useState(0);
+        setCount = sc;
+        Hooks.useBlocker({ shouldBlock: () => () => c > 0, enableBeforeUnload: true, disabled: false })();
+        return createElement("div", null, String(c));
+      };
+      const root = createRootRoute();
+      const routeTree = root.addChildren([createRoute({ getParentRoute: () => root, path: "/" })]);
+      const history = createMemoryHistory({ initialEntries: ["/"] });
+      const origBlock = history.block.bind(history);
+      history.block = (...args) => {
+        blockRegs++;
+        return origBlock(...args);
+      };
+      const router = createRouter({ routeTree, history, isServer: false });
+      reactRoot = createRoot(dom.window.document.getElementById("root"));
+      await act(async () => {
+        reactRoot.render(createElement(RouterContextProvider, { router }, createElement(Probe)));
+      });
+      expect(blockRegs).toBe(1);
+      await act(async () => { setCount(1); });
+      await act(async () => { setCount(2); });
+      await act(async () => { setCount(3); });
+      expect(blockRegs).toBe(1);
+    } finally {
+      if (reactRoot) {
+        await act(async () => {
+          reactRoot.unmount();
+        });
+      }
+      vi.unstubAllGlobals();
+      dom.window.close();
+    }
   });
 });
 
