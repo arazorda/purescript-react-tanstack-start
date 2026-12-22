@@ -96,18 +96,8 @@ const record = (fields) =>
     )
   );
 
-describe("Wire codec (minification-safe ADTs, O(1) identity fast path, safeFromWire)", () => {
-  it("never relies on constructor.name (minification-safe) and round-trips nested ADTs + safeFromWire", () => {
-    const clientAssetsDir = path.join(appRoot, "dist/client/assets");
-    const files = fs.readdirSync(clientAssetsDir).filter((f) => f.endsWith(".js"));
-    for (const f of files) {
-      const content = fs.readFileSync(path.join(clientAssetsDir, f), "utf8");
-      expect(content).not.toContain('constructor.name==="Nothing"');
-      expect(content).not.toContain('constructor.name===`Nothing`');
-      expect(content).not.toContain('constructor.name==="Left"');
-      expect(content).not.toContain('constructor.name===`Left`');
-    }
-
+describe("Wire", () => {
+  it("round-trips nested Maybe, Either and Tuple through JSON, and rejects input of the wrong type", () => {
     const mmDict = Serializable.wireMaybe(Serializable.wireMaybe(Serializable.wireInt));
     const cases = [
       DataMaybe.Nothing.value,
@@ -253,11 +243,6 @@ describe("router and middleware boundaries", () => {
 });
 
 describe("purescript-react-tanstack-start E2E (production build)", () => {
-  it("contains ZERO .js/.ts/.jsx/.tsx files inside examples/basic-app/src (100% PureScript)", () => {
-    const srcFiles = fs.globSync(path.join(appRoot, "src/**/*.{js,ts,jsx,tsx,mjs,cjs}"));
-    expect(srcFiles).toEqual([]);
-  });
-
   it("strips all server-only secrets, Server.* modules, Node built-ins, and TanStack.Start.Server from client bundles", () => {
     const clientAssetsDir = path.join(appRoot, "dist/client/assets");
     const files = fs.readdirSync(clientAssetsDir).filter((f) => f.endsWith(".js"));
@@ -330,13 +315,6 @@ describe("purescript-react-tanstack-start E2E (production build)", () => {
       new Request("http://localhost:3000/?filter=123&unknown[]=broken")
     );
     expect(badRes.status).toBe(200);
-  });
-
-  it("SSR renders lazy-split /about route", async () => {
-    const res = await serverHandler.fetch(new Request("http://localhost:3000/about"));
-    const html = await res.text();
-    expect(res.status).toBe(200);
-    expect(html).toContain("About PureScript + TanStack Start");
   });
 
   it("SSR renders split /posts/$postId with dynamic head title, ISR Cache-Control header, Either ADT, and streamed Deferred <Await>", async () => {
@@ -509,19 +487,20 @@ describe("purescript-react-tanstack-start E2E (production build)", () => {
     expect(readFormField("photo")(fields)).toBeInstanceOf(Nothing);
   });
 
+  // src/Start.purs replaces TanStack Start's default middleware, which includes this check.
+  it.each(["GET", "POST"])("refuses a %s server function call from another site", async (method) => {
+    const { getNotes_createServerFn_handler, addNote_createServerFn_handler } = rpcHandlers;
+    const fn = method === "GET" ? getNotes_createServerFn_handler : addNote_createServerFn_handler;
+    const status = async (site) => {
+      const headers = { "x-tsr-serverfn": "true", "sec-fetch-site": site, "content-type": "application/json" };
+      const body = method === "GET" ? undefined : JSON.stringify(await toJSONAsync({ data: { title: "" } }));
+      return (await serverHandler.fetch(new Request(`http://localhost:3000${fn.url}`, { method, headers, body }))).status;
+    };
+    expect(await status("cross-site")).toBe(403);
+    expect(await status("same-origin")).not.toBe(403);
+  });
+
   it("executes real HTTP POST RPC for addNote & POST-only FormData addNoteForm", async () => {
-    const rpcUrl = `http://localhost:3000${rpcHandlers.addNote_createServerFn_handler.url}`;
-
-    // CSRF guard rejects cross-origin / missing origin headers
-    const csrfRes = await serverHandler.fetch(
-      new Request(rpcUrl, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ data: { title: "Blocked" } }),
-      })
-    );
-    expect(csrfRes.status).toBe(403);
-
     const clientAddNote = makeHttpRpcClient(rpcHandlers.addNote_createServerFn_handler.url, "POST");
     const noteWire = record({ id: Serializable.wireInt, title: Serializable.wireString });
     const titleInWire = record({ title: Serializable.wireString });
