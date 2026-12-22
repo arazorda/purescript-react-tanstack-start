@@ -6,6 +6,7 @@ import {
   validateRouteHandleBinding,
 } from "./routes.js";
 import { transformPureScriptStart } from "./transform.js";
+import { tanstackStart as tanstackStartPlugin } from "@tanstack/react-start/plugin/vite";
 
 export {
   scanPureScriptRoutes,
@@ -16,43 +17,23 @@ export {
 
 const builtKeys = new Set();
 
-const FORBIDDEN_CLIENT_MODULE_PATTERNS = [
-  /TanStack\.Start\.Server\/(index|foreign)\.js$/,
-  /@tanstack\/react-start\/server/,
-  /^node:/,
-  // Import protection matching TanStack Start's `.server.ts` rule:
-  // Any user PureScript module under `Server.*` or `*.Server` is strictly server-only.
-  // (PureScript type-only imports from `Server.*` are erased and emit no JS import.)
-  /\/(Server(\.[A-Za-z0-9]+)*|[A-Za-z0-9.]+\.Server)\/(index|foreign)\.js$/,
-];
+// TanStack Start checks these after it has removed server code, and names the chain of
+// imports that led to the module.
+const importProtection = (folders) => ({
+  behavior: "error",
+  include: folders.map((folder) => new RegExp(`(^|/)${path.basename(folder).replace(/[^\w-]/g, "\\$&")}/`)),
+  client: {
+    specifiers: [/^node:/],
+    // `Server`, `Server.*` and `*.Server`, which includes `TanStack.Start.Server`.
+    files: ["**/*.server.*", /\/(Server(\.[\w']+)*|[\w.']+\.Server)\/(index|foreign)\.js$/],
+  },
+});
 
 /**
- * Verify that no server-only PureScript module (`TanStack.Start.Server`, user `Server.*` /
- * `*.Server` modules), `@tanstack/react-start/server`, or `node:*` built-in survived
- * dead-code elimination into a client bundle chunk.
- */
-export function assertNoServerModulesInClientBundle(moduleIds, chunkName = "client") {
-  for (const modId of moduleIds) {
-    const clean = modId.split("?")[0].replace(/\\/g, "/");
-    for (const pat of FORBIDDEN_CLIENT_MODULE_PATTERNS) {
-      if (pat.test(clean)) {
-        throw new Error(
-          `[vite-plugin-purescript-start] Server-only module leaked into client bundle chunk "${chunkName}": ${clean}. ` +
-            `Move server-only logic inside a \`createServerFn*\`, \`createServerOnlyFn\`, or middleware \`.server\` block.`
-        );
-      }
-    }
-  }
-}
-
-/**
- * Vite plugin bridging PureScript ES module output (`output/` or `output-es/`)
- * with TanStack Start (`@tanstack/react-start/plugin/vite`).
+ * `tanstackStart()` for an app written in PureScript. `tanstackStart` takes its options.
  *
  * `buildCommand` replaces `spago build` for the first build and for each rebuild in
  * development. It runs in a shell, in `spagoCwd`. `autoBuild: false` turns both off.
- *
- * Place `purescriptTanStackStart(...)` BEFORE `tanstackStart(...)` in `vite.config.ts`.
  */
 export function purescriptTanStackStart(options = {}) {
   const {
@@ -67,6 +48,7 @@ export function purescriptTanStackStart(options = {}) {
     spagoPackage,
     autoBuild = true,
     buildCommand,
+    tanstackStart = {},
   } = options;
 
   if (buildCommand !== undefined && (typeof buildCommand !== "string" || !buildCommand.trim())) {
@@ -185,7 +167,7 @@ export function purescriptTanStackStart(options = {}) {
     runSyncBuild();
   };
 
-  return {
+  const plugin = {
     name: "vite-plugin-purescript-start",
     enforce: "pre",
 
@@ -232,14 +214,14 @@ export function purescriptTanStackStart(options = {}) {
       if (!cleanId.endsWith(".js")) return null;
       return transformPureScriptStart(code, cleanId);
     },
-
-    generateBundle(_options, bundle) {
-      if (this.environment?.name !== "client") return;
-      for (const [fileName, output] of Object.entries(bundle)) {
-        if (output.type === "chunk" && Array.isArray(output.moduleIds)) {
-          assertNoServerModulesInClientBundle(output.moduleIds, fileName);
-        }
-      }
-    },
   };
+
+  return [
+    plugin,
+    tanstackStartPlugin({
+      srcDirectory: generatedDir,
+      importProtection: importProtection([pursOutputDir, generatedDir]),
+      ...tanstackStart,
+    }),
+  ];
 }
