@@ -45,6 +45,7 @@ import Effect.Aff (Aff)
 import Foreign (Foreign)
 import Foreign.Object (Object)
 import Prim.RowList (class RowToList, Cons, Nil, RowList)
+import React.Basic.DOM (TrustedHtml)
 import Type.Proxy (Proxy(..))
 import Unsafe.Coerce (unsafeCoerce)
 
@@ -142,6 +143,12 @@ instance Wire a => Wire (Deferred a) where
   toWire = unsafeCoerce identityWire_
   fromWire = unsafeCoerce identityWire_
   safeFromWire _ = Left "Deferred streams cannot be decoded from untrusted client input"
+
+-- | HTML crosses from the server to the browser only.
+instance Wire TrustedHtml where
+  toWire = unsafeCoerce identityWire_
+  fromWire = unsafeCoerce identityWire_
+  safeFromWire _ = Left "TrustedHtml cannot be decoded from untrusted client input"
 
 instance (RowToList r rl, WireRowList rl) => Wire (Record r) where
   toWire = unsafeCoerce (encodeRecord_ (wireRowListEncoders (Proxy :: Proxy rl)))

@@ -60,7 +60,7 @@ posts = Object.fromFoldable
   , Tuple "2"
       { id: "2"
       , title: "Zero-Cost Abstractions"
-      , body: "Phantom RouteHandles and ServerM erase completely at runtime."
+      , body: "Phantom RouteHandles and ServerM erase completely at runtime, and text such as </script> stays text."
       }
   ]
 

@@ -122,6 +122,16 @@ import TanStack.Start (ServerM)
 bad :: forall a. ClientM a -> ServerM a
 bad = liftEffect <<< runClientM`, /runClientM/);
 
+  compile("StringAsHtml", `
+import React.Basic (JSX)
+import React.Basic.DOM as R
+bad :: String -> JSX
+bad text = R.div { dangerouslySetInnerHTML: { __html: text } }`, /TrustedHtml/);
+  compile("StringAsScript", `
+import Foreign.Object as Object
+import TanStack.Router (HeadScript, inlineScript)
+bad :: String -> HeadScript
+bad text = inlineScript text Object.empty`, /TrustedHtml/);
   compile("StaticLoader", `
 import Generated.Routes as Routes
 import TanStack.Router (staticRouteApi, useLoaderData)
