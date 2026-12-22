@@ -10,23 +10,23 @@ import Data.Tuple.Nested ((/\))
 import Effect (Effect)
 import Effect.Aff (launchAff_)
 import Effect.Class (liftEffect)
-import Functions.Notes (NotesPayload, addNote, getNotes)
+import Functions.Notes (NotesPayload, addNoteForm, getNotes)
 import Generated.Routes as Routes
 import React.Basic.DOM as R
-import React.Basic.DOM.Events (preventDefault, targetValue)
+import React.Basic.DOM.Events (targetValue)
 import React.Basic.Events (handler, handler_)
 import React.Basic.Hooks (ReactComponent, reactComponent, useState')
 import React.Basic.Hooks as React
 import Routes.IndexSearch (Search)
 import TanStack.Router (CompiledRouteSpec, LoadedRouteApi, RouteOutcome(..), defaultLifecycle, defineRouteWithSearch, invalidateRouter, linkWithProps, useLoaderData, useRouter, useSearch)
-import TanStack.Start (callServerFn, serverFnToRouteOutcome, useServerFn)
+import TanStack.Start (callServerFn, formSubmit, serverFnToRouteOutcome, useFormServerFn)
 
 mkIndexPage :: LoadedRouteApi "/" () Search () NotesPayload -> Effect (ReactComponent {})
 mkIndexPage api = reactComponent "IndexPage" \_ -> React.do
   payload <- useLoaderData api
   search <- useSearch api
   router <- useRouter
-  submitNote <- useServerFn addNote
+  submitNote <- useFormServerFn addNoteForm
   title /\ setTitle <- useState' ""
   status /\ setStatus <- useState' ""
   let
@@ -38,8 +38,8 @@ mkIndexPage api = reactComponent "IndexPage" \_ -> React.do
       Nothing -> "none"
       Just n -> n.title
 
-    onSubmit = handler preventDefault \_ -> launchAff_ do
-      res <- submitNote { title }
+    onSubmit = formSubmit \fields -> launchAff_ do
+      res <- submitNote fields
       case res of
         Left err -> liftEffect $ setStatus ("Error: " <> show err)
         Right created -> do
@@ -102,6 +102,7 @@ mkIndexPage api = reactComponent "IndexPage" \_ -> React.do
                     , children:
                         [ R.input
                             { type: "text"
+                            , name: "title"
                             , className: "text-input"
                             , value: title
                             , placeholder: "New note title..."

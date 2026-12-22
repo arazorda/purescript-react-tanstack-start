@@ -70,9 +70,9 @@ import React.Basic.Hooks (Hook, unsafeHook)
 import TanStack.Router.ClientM (ClientM, mkClientM)
 import TanStack.Router.Route (AbortSignal, RouteOutcome(..), rawRedirect)
 import TanStack.Router.Serializable (class Wire, WireValue, fromWire, toWire)
-import TanStack.Start.FormData (FormData)
 import TanStack.Start.Middleware (MiddlewareChain, toRawMiddlewareArray)
 import TanStack.Start.ServerM (ServerM, hideErrors, unsafeMkServerM, unsafeRunServerM)
+import Web.XHR.FormData (FormData)
 
 data GET = GET
 data POST = POST

@@ -64,12 +64,12 @@ import Effect.Unsafe (unsafePerformEffect)
 import Foreign (Foreign)
 import Foreign.Object (Object)
 import TanStack.Router.Route (AbortSignal, RouteHandle, routeId, routePath)
-import TanStack.Start.FormData (FormData)
 import TanStack.Start.Http (ApiResponse, HttpStatus(..), WebResponse, emptyResponse, jsonRawResponse, jsonResponse, statusCode, textResponse, toWebResponse, withResponseHeader) as Http
 import TanStack.Start.Http (ApiResponse, HttpStatus, WebResponse, statusCode, toWebResponse)
 import TanStack.Start.Middleware (RequestMiddlewareChain, toRawRequestMiddlewareArray)
 import TanStack.Start.ServerM (ServerM, unsafeMkServerM, unsafeRunServerM)
 import Unsafe.Coerce (unsafeCoerce)
+import Web.XHR.FormData (FormData)
 
 -- | Exhaustive `SameSite` policy ADT making the browser-invalid combination
 -- | `SameSite=None` without `Secure=true` unrepresentable.
