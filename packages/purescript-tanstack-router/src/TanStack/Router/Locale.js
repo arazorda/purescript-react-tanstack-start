@@ -51,29 +51,7 @@ function getCompiledRoutePaths(routePaths) {
   return cached;
 }
 
-export function installLocales_({ default: defaultCode, prefixed }) {
-  const codes = [defaultCode, ...prefixed];
-  for (const code of codes) {
-    if (!/^[A-Za-z0-9]+(-[A-Za-z0-9]+)*$/.test(code)) {
-      throw new Error(`Invalid locale code ${JSON.stringify(code)}. Use a language tag such as "en" or "pt-BR".`);
-    }
-  }
-  if (new Set(codes).size !== codes.length) {
-    throw new Error(`Locale codes must be unique: ${codes.join(", ")}`);
-  }
-
-  const split = (pathname) => {
-    if (pathname.charCodeAt(0) !== 47) return null;
-    for (let i = 0; i < prefixed.length; i++) {
-      const c = prefixed[i];
-      const end = c.length + 1;
-      if (pathname.startsWith(c, 1) && (pathname.length === end || pathname.charCodeAt(end) === 47)) {
-        return { code: c, rest: pathname.length === end ? "/" : pathname.slice(end) };
-      }
-    }
-    return null;
-  };
-
+export function installLocales_(split) {
   return (router, routePaths) => {
     const { patterns, lastApiIndex } = getCompiledRoutePaths(routePaths);
     // An API route has one address in every language.
@@ -160,18 +138,6 @@ export function localizationFromRaw(raw) {
     "",
     matches.every((m) => !m._notFound && m.status !== "notFound")
   );
-}
-
-export function localizationCode_(l) {
-  return l.code;
-}
-
-export function localizationSearch_(l) {
-  return l.search;
-}
-
-export function localizationFound_(l) {
-  return l.found;
 }
 
 export function localizedPath_(prefix, l) {

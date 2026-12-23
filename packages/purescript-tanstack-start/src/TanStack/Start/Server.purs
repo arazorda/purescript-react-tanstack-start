@@ -48,25 +48,31 @@ module TanStack.Start.Server
 
 import Prelude
 
+import Control.Monad.Error.Class (catchError, throwError)
 import Control.Promise (Promise)
-import TanStack.Router.Promise (fromAff, toAffE)
+import Data.Array as Array
 import Data.ArrayBuffer.Types (Uint8Array)
-import Data.Either (Either(..))
+import Data.Either (Either(..), either)
 import Data.Maybe (Maybe(..))
 import Data.Nullable (Nullable, toMaybe, toNullable)
+import Data.String as String
 import Data.Tuple (Tuple(..))
 import Effect (Effect)
+import Effect.Aff (attempt)
 import Effect.Class (liftEffect)
+import Effect.Exception as Exception
 import Effect.Ref (Ref)
 import Effect.Ref as Ref
-import Effect.Uncurried (EffectFn1, EffectFn2, EffectFn3, EffectFn4, runEffectFn1, runEffectFn2, runEffectFn3, runEffectFn4)
+import Effect.Uncurried (EffectFn1, EffectFn2, runEffectFn1, runEffectFn2)
 import Effect.Unsafe (unsafePerformEffect)
 import Foreign (Foreign)
 import Foreign.Object (Object)
+import TanStack.Router.Promise (fromAff, toAffE)
 import TanStack.Router.Route (AbortSignal, RouteHandle)
 import TanStack.Router.Serializable (class Wire, WireValue, safeFromWire, toWire)
-import TanStack.Start.Http (ApiRequest, ApiResponse, ApiResponseBody(..), CookieOptions, CustomStatusCode, HttpStatus(..), RawStream, SameSitePolicy(..), WebResponse, apiRequestBodyStream, apiRequestCookie, apiRequestCookies, apiRequestHeader, apiRequestHeaders, apiRequestMethod, apiRequestSearchParam, apiRequestSignal, apiRequestUrl, appendApiResponseHeader, bytesResponse, clearCookie, clearCookieWithOptions, customStatus, customStatusCode, defaultSecureCookieOptions, devCookieOptions, emptyResponse, htmlResponse, isSecureApiRequest, jsonRawResponse, jsonResponse, rawStream, rawTextStream, readWebResponseBytes, readWebResponseText, redirectResponse, sseResponse, statusCode, streamResponse, textResponse, toWebResponse, unwrapRawStream, webResponseBodyStream, webResponseHeader, webResponseHeaders, webResponseOk, webResponseSetCookies, webResponseStatus, withCookie, withCookieOptions, withResponseHeader) as Http
-import TanStack.Start.Http (ApiRequest, ApiResponse, CookieOptions, HttpStatus, RawCookieOptions, WebResponse, defaultSecureCookieOptions, encodeCookieOptions, statusCode, toWebResponse)
+import TanStack.Start.Cookie (serializeCookie)
+import TanStack.Start.Http (ApiRequest, ApiResponse, ApiResponseBody(..), CookieOptions, CustomStatusCode, HttpStatus(..), RawStream, SameSitePolicy(..), WebResponse, apiRequestBodyStream, apiRequestCookie, apiRequestCookies, apiRequestHeader, apiRequestHeaders, apiRequestMethod, apiRequestSearchParam, apiRequestSignal, apiRequestUrl, appendApiResponseHeader, bytesResponse, clearCookie, clearCookieWithOptions, customStatus, customStatusCode, defaultSecureCookieOptions, devCookieOptions, emptyResponse, htmlResponse, isSecureApiRequest, jsonRawResponse, tryJsonRawResponse, jsonResponse, rawStream, rawTextStream, readWebResponseBytes, readWebResponseText, redirectResponse, sseResponse, statusCode, streamResponse, textResponse, toWebResponse, unwrapRawStream, webResponseBodyStream, webResponseHeader, webResponseHeaders, webResponseOk, webResponseSetCookies, webResponseStatus, withCookie, withCookieOptions, withResponseHeader) as Http
+import TanStack.Start.Http (ApiRequest, ApiResponse, CookieOptions, HttpStatus, WebResponse, defaultSecureCookieOptions, statusCode, toWebResponse)
 import TanStack.Start.Middleware (RequestMiddlewareChain, noRequestMiddleware, toRawRequestMiddlewareArray)
 import TanStack.Start.ServerM (class MonadServer, PublicServerM, ServerM, hideErrors, unsafeMkServerM, unsafeRunPublicServerM, unsafeRunServerM)
 import Unsafe.Coerce (unsafeCoerce)
@@ -76,17 +82,17 @@ getRequestHeader :: String -> ServerM (Maybe String)
 getRequestHeader name = liftEffect (toMaybe <$> runEffectFn1 getRequestHeader_ name)
 
 getRequestHeaders :: ServerM (Object String)
-getRequestHeaders = liftEffect getRequestHeaders_
+getRequestHeaders = liftEffect (Http.apiRequestHeaders <$> getRequest_)
 
 getRequestUrl :: ServerM String
 getRequestUrl = liftEffect getRequestUrl_
 
 getRequestMethod :: ServerM String
-getRequestMethod = liftEffect getRequestMethod_
+getRequestMethod = liftEffect (Http.apiRequestMethod <$> getRequest_)
 
 -- | Read the current HTTP request's `AbortSignal` for cancelling long-running DB/HTTP work.
 getRequestSignal :: forall m. MonadServer m => m AbortSignal
-getRequestSignal = liftEffect getRequestSignal_
+getRequestSignal = liftEffect (Http.apiRequestSignal <$> getRequest_)
 
 -- | Read the client IP address. Pass `{ xForwardedFor: true }` only behind a trusted proxy/CDN.
 getRequestIP :: { xForwardedFor :: Boolean } -> ServerM (Maybe String)
@@ -125,10 +131,10 @@ setResponseStatus :: HttpStatus -> ServerM Unit
 setResponseStatus status = liftEffect (runEffectFn1 setResponseStatus_ (statusCode status))
 
 getCookie :: String -> ServerM (Maybe String)
-getCookie name = liftEffect (toMaybe <$> runEffectFn1 getCookie_ name)
+getCookie name = liftEffect (Http.apiRequestCookie name <$> getRequest_)
 
 getCookies :: ServerM (Object String)
-getCookies = liftEffect getCookies_
+getCookies = liftEffect (Http.apiRequestCookies <$> getRequest_)
 
 -- | Set a cookie using `defaultSecureCookieOptions` (`HttpOnly`, `Secure`, `SameSite=Lax`, `Path=/`).
 setCookie :: String -> String -> ServerM Unit
@@ -137,7 +143,9 @@ setCookie name value = setCookieWithOptions name value defaultSecureCookieOption
 -- | Set a cookie with explicit security options.
 setCookieWithOptions :: String -> String -> CookieOptions -> ServerM Unit
 setCookieWithOptions name value opts =
-  liftEffect (runEffectFn3 setCookieWithOptions_ name value (encodeCookieOptions opts))
+  case serializeCookie name value opts of
+    Left err -> liftEffect (Exception.throw err)
+    Right header -> appendResponseHeader "set-cookie" header
 
 -- | Delete a cookie with `defaultSecureCookieOptions`.
 deleteCookie :: String -> ServerM Unit
@@ -145,7 +153,7 @@ deleteCookie name = deleteCookieWithOptions name defaultSecureCookieOptions
 
 deleteCookieWithOptions :: String -> CookieOptions -> ServerM Unit
 deleteCookieWithOptions name opts =
-  liftEffect (runEffectFn2 deleteCookieWithOptions_ name (encodeCookieOptions opts))
+  setCookieWithOptions name "" (opts { maxAge = Just 0, expires = Nothing })
 
 -- | Read a server-only environment variable (`process.env[name]`).
 -- | Strictly isolated to server monads (`ServerM` / `PublicServerM`) and blocked from client bundles.
@@ -193,8 +201,7 @@ readApiRequestBytes req = unsafeMkServerM (toAffE (runEffectFn1 readApiRequestBy
 
 -- | Safely parse the request body as JSON (`Left` on invalid JSON instead of throwing).
 readApiRequestJson :: ApiRequest -> ServerM (Either String Foreign)
-readApiRequestJson req =
-  unsafeMkServerM (toAffE (runEffectFn3 readApiRequestJson_ Left Right req))
+readApiRequestJson req = readBody (runEffectFn1 readApiRequestJson_ req)
 
 -- | Safely parse and validate the request JSON body into a PureScript type using `safeFromWire`.
 readApiRequestJsonAs :: forall a. Wire a => ApiRequest -> ServerM (Either String a)
@@ -202,8 +209,10 @@ readApiRequestJsonAs req = map (_ >>= safeFromWire) (readApiRequestJson req)
 
 -- | Safely parse the request body as `FormData` (`Left` on invalid multipart/form body).
 readApiRequestFormData :: ApiRequest -> ServerM (Either String FormData)
-readApiRequestFormData req =
-  unsafeMkServerM (toAffE (runEffectFn3 readApiRequestFormData_ Left Right req))
+readApiRequestFormData req = readBody (runEffectFn1 readApiRequestFormData_ req)
+
+readBody :: forall a. Effect (Promise a) -> ServerM (Either String a)
+readBody read = unsafeMkServerM (either (Left <<< Exception.message) Right <$> attempt (toAffE read))
 
 type ApiContext (params :: Row Type) (ctx :: Row Type) =
   { params :: Record params
@@ -270,7 +279,7 @@ defineApiRoute _ cfg =
     }
   where
   handler :: Maybe (ApiHandler params ctx) -> Nullable (ApiContext params ctx -> Effect (Promise WebResponse))
-  handler = toNullable <<< map \fn ctx -> fromAff (map toWebResponse (unsafeRunServerM (fn ctx)))
+  handler = toNullable <<< map \fn ctx -> fromAff (unsafeRunServerM (fn ctx) >>= liftEffect <<< toWebResponse)
 
 -- | Internal bridge helper used by transformed `createPublicGetFn` calls.
 -- | Rejects `Set-Cookie` headers, executes the `PublicServerM` handler, computes
@@ -284,28 +293,54 @@ runPublicServerMToWirePromise
   -> PublicServerM a
   -> Effect (Promise WireValue)
 runPublicServerMToWirePromise cacheHeaders notFoundCacheHeaders action =
-  hideErrors <$> runEffectFn4 runPublicServerMToWirePromise_
-    (\value -> map toHeaderEntry (cacheHeaders value))
-    (map toHeaderEntry notFoundCacheHeaders)
-    toWire
-    (fromAff (unsafeRunPublicServerM action))
-  where
-  toHeaderEntry (Tuple name value) = { name, value }
+  hideErrors <$> fromAff do
+    rpc <- liftEffect isServerFnRpcRequest_
+    let
+      run = do
+        notFoundHeaders <- liftEffect (validateCacheHeaders notFoundCacheHeaders)
+        result <- attempt (unsafeRunPublicServerM action)
+        case result of
+          Right value -> do
+            headers <- liftEffect (validateCacheHeaders (cacheHeaders value))
+            let encoded = toWire value
+            when rpc (liftEffect (applyCacheHeaders headers))
+            pure encoded
+          Left err -> do
+            when (rpc && isNotFound_ err) $ liftEffect do
+              applyCacheHeaders notFoundHeaders
+              runEffectFn1 setResponseStatus_ 404
+            throwError err
+    catchError run \err -> do
+      when (rpc && isError_ err) (liftEffect (runEffectFn1 setResponseStatus_ 500))
+      throwError err
 
-foreign import runPublicServerMToWirePromise_
-  :: forall a
-   . EffectFn4
-       (a -> Array { name :: String, value :: String })
-       (Array { name :: String, value :: String })
-       (a -> WireValue)
-       (Effect (Promise a))
-       (Promise WireValue)
+type CacheHeader = { name :: String, value :: String }
+
+-- Validate the entire batch before the first mutation. A late invalid header
+-- must never leave a public cache directive on an error response.
+validateCacheHeaders :: Array (Tuple String String) -> Effect (Array CacheHeader)
+validateCacheHeaders entries = do
+  let headers = entries <#> \(Tuple name value) -> { name, value }
+  when (Array.any (\h -> String.toLower (String.trim h.name) == "set-cookie") headers)
+    (Exception.throw "Public GET server functions cannot set Set-Cookie headers.")
+  runEffectFn1 validateHeaders_ headers
+  pure headers
+
+applyCacheHeaders :: Array CacheHeader -> Effect Unit
+applyCacheHeaders headers = unless (Array.null headers) do
+  cookies <- toMaybe <$> runEffectFn1 getResponseHeader_ "set-cookie"
+  when (cookies /= Nothing) $
+    Exception.throw "Public GET server functions cannot attach cache headers when a Set-Cookie response header is present."
+  runEffectFn1 writeHeaders_ headers
+
+foreign import validateHeaders_ :: EffectFn1 (Array CacheHeader) Unit
+foreign import writeHeaders_ :: EffectFn1 (Array CacheHeader) Unit
+foreign import isServerFnRpcRequest_ :: Effect Boolean
+foreign import isNotFound_ :: Exception.Error -> Boolean
+foreign import isError_ :: Exception.Error -> Boolean
 
 foreign import getRequestHeader_ :: EffectFn1 String (Nullable String)
-foreign import getRequestHeaders_ :: Effect (Object String)
 foreign import getRequestUrl_ :: Effect String
-foreign import getRequestMethod_ :: Effect String
-foreign import getRequestSignal_ :: Effect AbortSignal
 foreign import getRequestIP_ :: EffectFn1 { xForwardedFor :: Boolean } (Nullable String)
 foreign import getRequestHost_ :: EffectFn1 { xForwardedHost :: Boolean } String
 foreign import getRequestProtocol_ :: EffectFn1 { xForwardedProto :: Boolean } String
@@ -317,13 +352,10 @@ foreign import appendResponseHeader_ :: EffectFn2 String String Unit
 foreign import removeResponseHeader_ :: EffectFn1 String Unit
 foreign import clearResponseHeaders_ :: Effect Unit
 foreign import setResponseStatus_ :: EffectFn1 Int Unit
-foreign import getCookie_ :: EffectFn1 String (Nullable String)
-foreign import getCookies_ :: Effect (Object String)
-foreign import setCookieWithOptions_ :: EffectFn3 String String RawCookieOptions Unit
-foreign import deleteCookieWithOptions_ :: EffectFn2 String RawCookieOptions Unit
+foreign import getRequest_ :: Effect ApiRequest
 foreign import getServerEnv_ :: EffectFn1 String (Nullable String)
 foreign import getGlobalStartContextRaw_ :: Effect (Nullable Foreign)
 foreign import readApiRequestText_ :: EffectFn1 ApiRequest (Promise String)
 foreign import readApiRequestBytes_ :: EffectFn1 ApiRequest (Promise Uint8Array)
-foreign import readApiRequestJson_ :: EffectFn3 (String -> Either String Foreign) (Foreign -> Either String Foreign) ApiRequest (Promise (Either String Foreign))
-foreign import readApiRequestFormData_ :: EffectFn3 (String -> Either String FormData) (FormData -> Either String FormData) ApiRequest (Promise (Either String FormData))
+foreign import readApiRequestJson_ :: EffectFn1 ApiRequest (Promise Foreign)
+foreign import readApiRequestFormData_ :: EffectFn1 ApiRequest (Promise FormData)

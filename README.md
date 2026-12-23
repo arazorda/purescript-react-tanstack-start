@@ -244,6 +244,8 @@ Each module under `src/Routes` is a page or an API route. The plugin writes `Gen
 
 ## Server functions
 
+Form server functions accept `FormData`. The validator reads an immutable `FormSnapshot`. To inspect a live form outside a validator, run `snapshot <- snapshotFormData form` in `Effect` and use `readFormField "note" snapshot`.
+
 - **Input:** without `inputValidator` a server function takes `Unit`. `safeFromWire` checks that the input has the right type. Anyone can call a server function with any input, so check permissions in the function itself.
 - **`GET` or `POST`:** the types can't tell whether a function writes. A `GET` can run without a click, for example when a link is preloaded, and browsers can repeat it. Use `POST` for anything that changes data.
 - **Errors:** a call returns `Left` with a `ValidationError`, `HttpError`, `ServerError`, `RedirectError` or `NotFoundError`. An uncaught error is logged on the server, and in production the browser only gets a general message. Return failures that the user should see as data.
@@ -366,6 +368,8 @@ derive newtype instance Wire UserId
 ```
 
 `parseTheme` also checks a server function's input, and its `Left` text is the `ValidationError`. For a type that contains itself, write `wire = Control.Lazy.defer \_ -> wireVia ...`.
+
+For dynamic `Foreign` payloads, `tryJsonRawResponse status value` returns `Left` if the value cannot be serialized.
 
 A `Maybe`, `Either` or `Tuple` keeps its type on the way to the browser. For other programs, `jsonResponse` in an API route writes plain JSON (`PlainJson`): `Nothing` is `null`, `Just x` is `x`, `JSDate` is an ISO-8601 string, `Instant`/`DateTime` are numeric epoch milliseconds, `Uint8Array` is base64, and `Map k v` is `[[k, v], ...]`.
 

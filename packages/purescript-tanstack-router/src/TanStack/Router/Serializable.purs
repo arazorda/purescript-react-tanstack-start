@@ -38,7 +38,6 @@ import Prelude
 
 import Control.Lazy (class Lazy)
 import Control.Promise (Promise)
-import TanStack.Router.Promise (fromAff, toAffE)
 import Data.Array as Array
 import Data.Array.NonEmpty (NonEmptyArray)
 import Data.Array.NonEmpty as NEA
@@ -47,31 +46,40 @@ import Data.DateTime (DateTime)
 import Data.DateTime.Instant (Instant)
 import Data.DateTime.Instant as Instant
 import Data.Either (Either(..), either, note)
+import Data.Int as Int
 import Data.JSDate (JSDate)
 import Data.Lazy as Lazy
 import Data.List (List)
 import Data.List as List
 import Data.Map (Map)
 import Data.Map as Map
-import Data.Maybe (Maybe(..))
-import Data.Nullable (Nullable, toNullable)
+import Data.Maybe (Maybe(..), maybe)
+import Data.Nullable (Nullable, toMaybe, toNullable)
+import Data.Number as Number
 import Data.Set (Set)
 import Data.Set as Set
+import Data.String as String
 import Data.String.CodeUnits as SCU
+import Data.String.Regex as Regex
+import Data.String.Regex.Flags (noFlags)
+import Data.String.Regex.Unsafe (unsafeRegex)
 import Data.Symbol (class IsSymbol, reflectSymbol)
 import Data.Time.Duration (Milliseconds(..))
 import Data.Tuple (Tuple(..))
 import Effect (Effect)
 import Effect.Aff (Aff)
 import Effect.Aff as Aff
+import Effect.Class (liftEffect)
 import Effect.Exception (Error)
 import Effect.Exception as Exception
 import Effect.Exception.Unsafe (unsafeThrow)
 import Effect.Uncurried (EffectFn1, EffectFn2, runEffectFn1, runEffectFn2)
+import Foreign as Foreign
 import Foreign (Foreign)
 import Foreign.Object (Object)
 import Prim.RowList (class RowToList, Cons, Nil, RowList)
 import React.Basic.DOM (TrustedHtml)
+import TanStack.Router.Promise (fromAff, toAffE)
 import Type.Proxy (Proxy(..))
 import Unsafe.Coerce (unsafeCoerce)
 
@@ -126,18 +134,41 @@ createSseStream
 createSseStream producer =
   createByteStream \ctrl ->
     producer
-      { send: \msg ->
-          ctrl.enqueueText (formatSseEvent_ (toNullable msg.event) (toNullable msg.id) msg.data)
+      { send: ctrl.enqueueText <<< formatSseEvent
       , close: ctrl.close
       }
 
--- | Consume every `Uint8Array` chunk of a `ByteStream` until it closes.
-readByteStreamChunks :: ByteStream -> (Uint8Array -> Effect Unit) -> Aff Unit
-readByteStreamChunks stream onChunk = toAffE (runEffectFn2 readByteStreamChunks_ stream onChunk)
+formatSseEvent :: { event :: Maybe String, id :: Maybe String, data :: String } -> String
+formatSseEvent msg =
+  maybe "" (\name -> "event: " <> clean name <> "\n") msg.event
+    <> maybe "" (\id -> "id: " <> replace "\x00" "" (clean id) <> "\n") msg.id
+    <> "data: " <> replace "\n" "\ndata: " normalized <> "\n\n"
+  where
+  replace pat val = String.replaceAll (String.Pattern pat) (String.Replacement val)
+  clean = replace "\r" "" <<< replace "\n" ""
+  normalized = replace "\r" "\n" (replace "\r\n" "\n" msg.data)
 
--- | Read a UTF-8 `ByteStream` to completion as a `String`.
+-- | Own the reader until EOF. Killing the fiber also cancels a pending read.
+readByteStreamChunks :: ByteStream -> (Uint8Array -> Effect Unit) -> Aff Unit
+readByteStreamChunks stream onChunk =
+  Aff.generalBracket (liftEffect (runEffectFn1 openReader_ stream))
+    { killed: cancel, failed: cancel, completed: \_ -> liftEffect <<< runEffectFn1 releaseReader_ }
+    loop
+  where
+  cancel err reader = liftEffect (runEffectFn2 cancelReader_ reader err)
+  loop reader = do
+    chunk <- toAffE (runEffectFn1 readChunk_ reader)
+    case toMaybe chunk.value of
+      Just bytes -> liftEffect (onChunk bytes) *> loop reader
+      Nothing | chunk.done -> pure unit
+      Nothing -> loop reader
+
+-- | Read UTF-8 incrementally, including characters split between chunks.
 readByteStreamText :: ByteStream -> Aff String
-readByteStreamText stream = toAffE (runEffectFn1 readByteStreamText_ stream)
+readByteStreamText stream = do
+  sink <- liftEffect textSink_
+  readByteStreamChunks stream sink.write
+  liftEffect sink.finish
 
 -- | Types that can cross between the server and the browser. Give your own type an instance
 -- | with `wireVia`, or derive it for a newtype:
@@ -197,20 +228,40 @@ unchanged safe = Codec
   , safeFromWire: safe
   }
 
+missing :: Foreign -> Boolean
+missing raw = Foreign.isNull raw || Foreign.isUndefined raw
+
 instance Wire Unit where
-  wire = unchanged (safeDecodeUnit_ unit Left Right)
+  wire = Codec
+    { toWire: unsafeCoerce identityWire_
+    , fromWire: const unit
+    , safeFromWire: \raw -> if missing raw then Right unit else Left "Expected Unit"
+    }
 
 instance Wire Boolean where
-  wire = unchanged (safeDecodeBoolean_ Left Right)
+  wire = unchanged \raw ->
+    if Foreign.typeOf raw == "boolean" then Right (Foreign.unsafeFromForeign raw)
+    else Left "Expected Boolean"
 
 instance Wire Int where
-  wire = unchanged (safeDecodeInt_ Left Right)
+  wire = unchanged \raw ->
+    if Foreign.typeOf raw == "number" && inRange (Foreign.unsafeFromForeign raw)
+      then Right (Foreign.unsafeFromForeign raw)
+    else Left "Expected Int"
+    where
+    -- Avoid an intermediate Maybe per element when decoding numeric arrays.
+    inRange n = n >= Int.toNumber bottom && n <= Int.toNumber top && Number.floor n == n
 
 instance Wire Number where
-  wire = unchanged (safeDecodeNumber_ Left Right)
+  wire = unchanged \raw ->
+    if Foreign.typeOf raw == "number" && Number.isFinite (Foreign.unsafeFromForeign raw)
+      then Right (Foreign.unsafeFromForeign raw)
+    else Left "Expected finite Number"
 
 instance Wire String where
-  wire = unchanged (safeDecodeString_ Left Right)
+  wire = unchanged \raw ->
+    if Foreign.typeOf raw == "string" then Right (Foreign.unsafeFromForeign raw)
+    else Left "Expected String"
 
 instance Wire Char where
   wire = wireVia SCU.singleton (note "Expected single-character String" <<< SCU.toChar)
@@ -227,8 +278,36 @@ instance (Ord a, Wire a) => Wire (Set a) where
 instance (Ord k, Wire k, Wire v) => Wire (Map k v) where
   wire = wireVia (Map.toUnfoldable :: Map k v -> Array (Tuple k v)) (Right <<< Map.fromFoldable)
 
+-- Only accept timestamps with an explicit offset. JS Date silently rolls
+-- invalid dates such as February 31 into the next month.
+isoTimestamp :: Regex.Regex
+isoTimestamp = unsafeRegex
+  ("^([+-]\\d{6}|\\d{4})-(\\d{2})-(\\d{2})T" <> hoursMinutes
+    <> ":[0-5]\\d(?:\\.\\d{1,9})?(?:Z|[+-]" <> hoursMinutes <> ")$") noFlags
+  where
+  hoursMinutes = "(?:[01]\\d|2[0-3]):[0-5]\\d"
+
+parseIsoDate :: String -> Maybe JSDate
+parseIsoDate str = do
+  parts <- Regex.match isoTimestamp str
+  case NEA.toArray parts of
+    [ _, Just y, Just m, Just d ] -> do
+      year <- Int.fromString y
+      month <- Int.fromString m
+      day <- Int.fromString d
+      if month >= 1 && month <= 12 && day >= 1 && day <= daysInMonth year month then
+        toMaybe (parseIsoJsDate_ str)
+      else Nothing
+    _ -> Nothing
+  where
+  daysInMonth year month
+    | month == 2 =
+        if mod year 400 == 0 || (mod year 4 == 0 && mod year 100 /= 0) then 29 else 28
+    | Array.elem month [ 4, 6, 9, 11 ] = 30
+    | otherwise = 31
+
 instance Wire JSDate where
-  wire = wireVia jsDateToIso_ (parseIsoJsDate_ Left Right)
+  wire = wireVia jsDateToIso_ (note "Expected valid ISO date string" <<< parseIsoDate)
 
 instance Wire Instant where
   wire = wireVia
@@ -238,8 +317,14 @@ instance Wire Instant where
 instance Wire DateTime where
   wire = wireVia Instant.fromDateTime (Right <<< Instant.toDateTime)
 
+base64Pattern :: Regex.Regex
+base64Pattern = unsafeRegex "^[A-Za-z0-9+/]*={0,2}$" noFlags
+
 instance Wire Uint8Array where
-  wire = wireVia bytesToBase64_ (base64ToBytes_ Left Right)
+  wire = wireVia bytesToBase64_ \str ->
+    note "Expected valid base64 string" $
+      if mod (SCU.length str) 4 == 0 && Regex.test base64Pattern str then toMaybe (base64ToBytes_ str)
+      else Nothing
 
 instance Wire a => Wire (Array a) where
   wire = case wire :: Codec a of
@@ -254,7 +339,8 @@ instance Wire a => Wire (Nullable a) where
     Codec a -> Codec
       { toWire: unsafeCoerce (encodeNullable_ (unsafeCoerce a.toWire))
       , fromWire: unsafeCoerce (decodeNullable_ (unsafeCoerce a.fromWire))
-      , safeFromWire: safeDecodeNullable_ either Left Right a.safeFromWire
+      , safeFromWire: \raw -> if missing raw then Right (toNullable Nothing)
+          else (toNullable <<< Just) <$> a.safeFromWire raw
       }
 
 instance Wire a => Wire (Object a) where
@@ -265,32 +351,72 @@ instance Wire a => Wire (Object a) where
       , safeFromWire: safeDecodeObject_ either Left Right a.safeFromWire
       }
 
+tagged :: String -> WireValue -> WireValue
+tagged tag v = unsafeCoerce { "__ps": tag, v: payload_ v }
+
+withPath :: forall a. String -> Either String a -> Either String a
+withPath path = either (\err -> Left (path <> ": " <> err)) Right
+
+decodePayload :: forall a. String -> (Foreign -> Either String a) -> Foreign -> Either String a
+decodePayload name decode raw
+  | hasPayload_ raw = withPath name (decode (getPayload_ raw))
+  | otherwise = Left (name <> ": missing \"v\" field")
+
+wireTag :: WireValue -> Maybe String
+wireTag = toMaybe <<< tag_ <<< Foreign.unsafeToForeign
+
+wirePayload :: WireValue -> WireValue
+wirePayload = unsafeCoerce <<< getPayload_ <<< Foreign.unsafeToForeign
+
 instance Wire a => Wire (Maybe a) where
   wire = case wire of
     Codec a -> Codec
       { toWire: case _ of
-          Nothing -> wireNothing_
-          Just value -> wireJust_ (a.toWire value)
-      , fromWire: decodeMaybe_ Nothing Just a.fromWire
-      , safeFromWire: safeDecodeMaybe_ either Left Right Nothing Just a.safeFromWire
+          Nothing -> unsafeCoerce { "__ps": "N" }
+          Just value -> tagged "J" (a.toWire value)
+      , fromWire: \w -> case wireTag w of
+          Just "J" -> Just (a.fromWire (wirePayload w))
+          _ -> Nothing
+      , safeFromWire: \raw -> case toMaybe (tag_ raw) of
+          Just "N" -> Right Nothing
+          Just "J" -> Just <$> decodePayload "Just" a.safeFromWire raw
+          _ | missing raw -> Right Nothing
+          _ -> case a.safeFromWire raw of
+            Right x -> Right (Just x)
+            Left err -> Left ("Expected Maybe wire value or valid inner value (" <> err <> ")")
       }
 
 instance (Wire a, Wire b) => Wire (Either a b) where
   wire = case wire, wire of
     Codec a, Codec b -> Codec
       { toWire: case _ of
-          Left value -> wireLeft_ (a.toWire value)
-          Right value -> wireRight_ (b.toWire value)
-      , fromWire: decodeEither_ Left Right a.fromWire b.fromWire
-      , safeFromWire: safeDecodeEither_ either either Left Right Left Right a.safeFromWire b.safeFromWire
+          Left value -> tagged "L" (a.toWire value)
+          Right value -> tagged "R" (b.toWire value)
+      , fromWire: \w -> case wireTag w of
+          Just "L" -> Left (a.fromWire (wirePayload w))
+          Just "R" -> Right (b.fromWire (wirePayload w))
+          _ -> unsafeThrow "Malformed Either wire value"
+      , safeFromWire: \raw -> case toMaybe (tag_ raw) of
+          Just "L" -> Left <$> decodePayload "Left" a.safeFromWire raw
+          Just "R" -> Right <$> decodePayload "Right" b.safeFromWire raw
+          _ -> Left "Expected Either wire object tagged L or R"
       }
 
 instance (Wire a, Wire b) => Wire (Tuple a b) where
   wire = case wire, wire of
     Codec a, Codec b -> Codec
-      { toWire: \(Tuple x y) -> wireTuple_ (a.toWire x) (b.toWire y)
-      , fromWire: decodeTuple_ Tuple a.fromWire b.fromWire
-      , safeFromWire: safeDecodeTuple_ either either Left Right Tuple a.safeFromWire b.safeFromWire
+      { toWire: \(Tuple x y) -> unsafeCoerce [ a.toWire x, b.toWire y ]
+      , fromWire: \w -> case unsafeCoerce w of
+          [ x, y ] -> Tuple (a.fromWire x) (b.fromWire y)
+          _ -> unsafeThrow "Malformed Tuple wire value"
+      , safeFromWire: \raw ->
+          if Foreign.isArray raw then case Foreign.unsafeFromForeign raw of
+            [ x, y ] -> do
+              left <- withPath "[0]" (a.safeFromWire x)
+              right <- withPath "[1]" (b.safeFromWire y)
+              pure (Tuple left right)
+            _ -> Left "Expected 2-element Tuple array"
+          else Left "Expected 2-element Tuple array"
       }
 
 instance Wire a => Wire (Deferred a) where
@@ -395,7 +521,7 @@ instance PlainJson a => PlainJson (Maybe a) where
     Just a -> toPlainJson a
 
 instance (PlainJson a, PlainJson b) => PlainJson (Tuple a b) where
-  toPlainJson (Tuple a b) = unsafeCoerce (wireTuple_ (unsafeCoerce (toPlainJson a)) (unsafeCoerce (toPlainJson b)))
+  toPlainJson (Tuple a b) = Foreign.unsafeToForeign [ toPlainJson a, toPlainJson b ]
 
 instance (RowToList r rl, PlainJsonRowList rl) => PlainJson (Record r) where
   toPlainJson = unsafeCoerce (encodeRecord_ (plainJsonRowListEncoders (Proxy :: Proxy rl)))
@@ -436,21 +562,20 @@ foreign import createByteStream_
          -> Effect (Effect Unit)
        )
        ByteStream
-foreign import formatSseEvent_ :: Nullable String -> Nullable String -> String -> String
-foreign import readByteStreamChunks_ :: EffectFn2 ByteStream (Uint8Array -> Effect Unit) (Promise Unit)
-foreign import readByteStreamText_ :: EffectFn1 ByteStream (Promise String)
+foreign import data Reader :: Type
+foreign import openReader_ :: EffectFn1 ByteStream Reader
+foreign import readChunk_ :: EffectFn1 Reader (Promise { done :: Boolean, value :: Nullable Uint8Array })
+foreign import releaseReader_ :: EffectFn1 Reader Unit
+foreign import cancelReader_ :: EffectFn2 Reader Error Unit
+foreign import textSink_ :: Effect { write :: Uint8Array -> Effect Unit, finish :: Effect String }
 foreign import jsDateToIso_ :: JSDate -> String
-foreign import parseIsoJsDate_ :: (String -> Either String JSDate) -> (JSDate -> Either String JSDate) -> String -> Either String JSDate
+foreign import parseIsoJsDate_ :: String -> Nullable JSDate
 foreign import bytesToBase64_ :: Uint8Array -> String
-foreign import base64ToBytes_ :: (String -> Either String Uint8Array) -> (Uint8Array -> Either String Uint8Array) -> String -> Either String Uint8Array
-foreign import wireNothing_ :: WireValue
-foreign import wireJust_ :: WireValue -> WireValue
-foreign import wireLeft_ :: WireValue -> WireValue
-foreign import wireRight_ :: WireValue -> WireValue
-foreign import wireTuple_ :: WireValue -> WireValue -> WireValue
-foreign import decodeMaybe_ :: forall a. Maybe a -> (a -> Maybe a) -> (WireValue -> a) -> WireValue -> Maybe a
-foreign import decodeEither_ :: forall a b. (a -> Either a b) -> (b -> Either a b) -> (WireValue -> a) -> (WireValue -> b) -> WireValue -> Either a b
-foreign import decodeTuple_ :: forall a b. (a -> b -> Tuple a b) -> (WireValue -> a) -> (WireValue -> b) -> WireValue -> Tuple a b
+foreign import base64ToBytes_ :: String -> Nullable Uint8Array
+foreign import payload_ :: WireValue -> WireValue
+foreign import tag_ :: Foreign -> Nullable String
+foreign import hasPayload_ :: Foreign -> Boolean
+foreign import getPayload_ :: Foreign -> Foreign
 foreign import encodeArray_ :: (WireValue -> WireValue) -> WireValue -> WireValue
 foreign import decodeArray_ :: (WireValue -> WireValue) -> WireValue -> WireValue
 foreign import encodeNullable_ :: (WireValue -> WireValue) -> WireValue -> WireValue
@@ -460,15 +585,6 @@ foreign import decodeObject_ :: (WireValue -> WireValue) -> WireValue -> WireVal
 foreign import encodeRecord_ :: Array PlainJsonEntry -> WireValue -> WireValue
 foreign import decodeRecord_ :: Array PlainJsonEntry -> WireValue -> WireValue
 
-foreign import safeDecodeUnit_ :: Unit -> (String -> Either String Unit) -> (Unit -> Either String Unit) -> Foreign -> Either String Unit
-foreign import safeDecodeBoolean_ :: (String -> Either String Boolean) -> (Boolean -> Either String Boolean) -> Foreign -> Either String Boolean
-foreign import safeDecodeInt_ :: (String -> Either String Int) -> (Int -> Either String Int) -> Foreign -> Either String Int
-foreign import safeDecodeNumber_ :: (String -> Either String Number) -> (Number -> Either String Number) -> Foreign -> Either String Number
-foreign import safeDecodeString_ :: (String -> Either String String) -> (String -> Either String String) -> Foreign -> Either String String
 foreign import safeDecodeArray_ :: forall a. FoldEither a -> (String -> Either String (Array a)) -> (Array a -> Either String (Array a)) -> (Foreign -> Either String a) -> Foreign -> Either String (Array a)
-foreign import safeDecodeNullable_ :: forall a. FoldEither a -> (String -> Either String (Nullable a)) -> (Nullable a -> Either String (Nullable a)) -> (Foreign -> Either String a) -> Foreign -> Either String (Nullable a)
 foreign import safeDecodeObject_ :: forall a. FoldEither a -> (String -> Either String (Object a)) -> (Object a -> Either String (Object a)) -> (Foreign -> Either String a) -> Foreign -> Either String (Object a)
-foreign import safeDecodeMaybe_ :: forall a. FoldEither a -> (String -> Either String (Maybe a)) -> (Maybe a -> Either String (Maybe a)) -> Maybe a -> (a -> Maybe a) -> (Foreign -> Either String a) -> Foreign -> Either String (Maybe a)
-foreign import safeDecodeEither_ :: forall a b. FoldEither a -> FoldEither b -> (String -> Either String (Either a b)) -> (Either a b -> Either String (Either a b)) -> (a -> Either a b) -> (b -> Either a b) -> (Foreign -> Either String a) -> (Foreign -> Either String b) -> Foreign -> Either String (Either a b)
-foreign import safeDecodeTuple_ :: forall a b. FoldEither a -> FoldEither b -> (String -> Either String (Tuple a b)) -> (Tuple a b -> Either String (Tuple a b)) -> (a -> b -> Tuple a b) -> (Foreign -> Either String a) -> (Foreign -> Either String b) -> Foreign -> Either String (Tuple a b)
 foreign import safeDecodeRecord_ :: forall r. FoldEither WireValue -> (String -> Either String r) -> (r -> Either String r) -> Array { key :: String, fn :: Foreign -> Either String WireValue } -> Foreign -> Either String r

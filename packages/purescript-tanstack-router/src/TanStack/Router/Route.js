@@ -38,22 +38,17 @@ export function documentRedirect_(href) {
   return redirect({ href, reloadDocument: true });
 }
 
-export function encodeRedirectOpts_(encoders) {
-  return (opts) => {
-    const out = { ...opts };
-    if ("search" in opts && "updateSearch" in opts) {
-      throw new Error("redirectWith: pass either `search` or `updateSearch`, not both.");
-    }
-    if ("search" in opts) {
-      out.search = encoders.serializeSearch(opts.search);
-    } else if ("updateSearch" in opts) {
-      const updater = opts.updateSearch;
-      delete out.updateSearch;
-      out.search = (prev) => encoders.serializeSearch(updater(encoders.parseSearch(prev)));
-    }
-    return out;
-  };
-}
+export const encodeRouteOptions_ = (source) => (serialize) => (encodeUpdate) => (opts) => {
+  const out = { ...opts };
+  if ("updateSearch" in out) {
+    if ("search" in out) throw new Error(source + ": pass either search or updateSearch, not both.");
+    out.search = encodeUpdate(out.updateSearch);
+    delete out.updateSearch;
+  } else if ("search" in out) {
+    out.search = serialize(out.search);
+  }
+  return out;
+};
 
 export function throwNotFound() {
   throw notFound();

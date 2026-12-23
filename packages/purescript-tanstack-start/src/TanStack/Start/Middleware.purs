@@ -51,13 +51,12 @@ import Prelude
 
 import Control.Promise (Promise)
 import TanStack.Router.Promise (fromAff, toAff')
-import Data.Function.Uncurried (Fn2, runFn2)
 import Data.Maybe (Maybe)
 import Data.Nullable (Nullable, toMaybe)
 import Effect (Effect)
 import Effect.Class (liftEffect)
 import Effect.Exception (Error)
-import Effect.Uncurried (EffectFn3, runEffectFn3)
+import Effect.Uncurried (EffectFn2, EffectFn3, runEffectFn2, runEffectFn3)
 import Foreign (Foreign)
 import Prim.Row (class Nub, class Union)
 import TanStack.Router.Route (AbortSignal, CompiledRouteSpec, RedirectTarget)
@@ -94,8 +93,8 @@ nextResultStatus :: NextResult RequestPhase -> Int
 nextResultStatus = nextResultStatus_
 
 -- | Read a header from the downstream response after calling `next` in request middleware.
-nextResultHeader :: String -> NextResult RequestPhase -> Maybe String
-nextResultHeader name res = toMaybe (runFn2 nextResultHeader_ name res)
+nextResultHeader :: String -> NextResult RequestPhase -> ServerM (Maybe String)
+nextResultHeader name res = liftEffect (toMaybe <$> runEffectFn2 nextResultHeader_ name res)
 
 -- | Set a header on the downstream response after calling `next` in request middleware.
 setNextResultHeader :: String -> String -> NextResult RequestPhase -> ServerM Unit
@@ -142,7 +141,7 @@ runMiddlewareOutcome = case _ of
   Continue res -> pure res
   ShortCircuitRedirect target -> throwServerRedirect target
   ShortCircuitNotFound -> throwServerNotFound
-  ShortCircuitResponse apiRes -> pure (responseAsNextResult_ (toWebResponse apiRes))
+  ShortCircuitResponse apiRes -> responseAsNextResult_ <$> liftEffect (toWebResponse apiRes)
 
 -- | TanStack rejects next() with the original redirect Response or notFound
 -- | object. Preserve it across Aff so the outer router can recognize it.
@@ -180,7 +179,7 @@ foreign import markServerFnShortCircuit_ :: forall phase. Boolean -> Promise (Ne
 foreign import throwServerFnShortCircuit_ :: forall phase. Promise (NextResult phase) -> Promise (NextResult phase)
 foreign import responseAsNextResult_ :: forall phase. WebResponse -> NextResult phase
 foreign import nextResultStatus_ :: NextResult RequestPhase -> Int
-foreign import nextResultHeader_ :: Fn2 String (NextResult RequestPhase) (Nullable String)
+foreign import nextResultHeader_ :: EffectFn2 String (NextResult RequestPhase) (Nullable String)
 foreign import setNextResultHeader_ :: EffectFn3 String String (NextResult RequestPhase) Unit
 foreign import appendNextResultHeader_ :: EffectFn3 String String (NextResult RequestPhase) Unit
 

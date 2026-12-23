@@ -1,6 +1,8 @@
 -- | Reads form fields and connects React forms to form server functions.
 module TanStack.Start.FormData
   ( module Web.XHR.FormData
+  , FormSnapshot
+  , snapshotFormData
   , newFormData
   , appendFormField
   , appendFormFile
@@ -21,6 +23,7 @@ import Data.Array (head)
 import Data.Function.Uncurried (Fn2, runFn2)
 import Data.Maybe (Maybe(..))
 import Effect (Effect)
+import Effect.Uncurried (EffectFn1, runEffectFn1)
 import React.Basic.DOM.Events (preventDefault)
 import React.Basic.DOM.Form (FormStatus, unsafeUseFormStatus)
 import React.Basic.Events (EventHandler, SyntheticEvent, handler, unsafeEventFn)
@@ -50,19 +53,27 @@ setFormField name value fd = XHRFormData.set (EntryName name) value fd
 hasFormField :: String -> FormData -> Effect Boolean
 hasFormField name fd = XHRFormData.has (EntryName name) fd
 
+-- | Immutable view of a submission. Later edits to the live form are invisible.
+foreign import data FormSnapshot :: Type
+
+snapshotFormData :: FormData -> Effect FormSnapshot
+snapshotFormData = runEffectFn1 snapshotFormData_
+
+foreign import snapshotFormData_ :: EffectFn1 FormData FormSnapshot
+
 -- | The first text value of a field.
-readFormField :: String -> FormData -> Maybe String
+readFormField :: String -> FormSnapshot -> Maybe String
 readFormField name = head <<< readFormFields name
 
 -- | Every text value of a field, for example from checkboxes that share a name.
-readFormFields :: String -> FormData -> Array String
+readFormFields :: String -> FormSnapshot -> Array String
 readFormFields = runFn2 readFormFields_
 
 -- | The first file of a field, or `Nothing` if the user didn't choose one.
-readFormFile :: String -> FormData -> Maybe File
+readFormFile :: String -> FormSnapshot -> Maybe File
 readFormFile name = head <<< readFormFiles name
 
-readFormFiles :: String -> FormData -> Array File
+readFormFiles :: String -> FormSnapshot -> Array File
 readFormFiles = runFn2 readFormFiles_
 
 -- | Use as a form's `onSubmit`. It stops the page load and passes on the form's fields.
@@ -78,6 +89,6 @@ foreign import data UseFormStatus :: Type -> Type
 useFormStatus :: Hook UseFormStatus FormStatus
 useFormStatus = unsafeHook unsafeUseFormStatus
 
-foreign import readFormFields_ :: Fn2 String FormData (Array String)
-foreign import readFormFiles_ :: Fn2 String FormData (Array File)
+foreign import readFormFields_ :: Fn2 String FormSnapshot (Array String)
+foreign import readFormFiles_ :: Fn2 String FormSnapshot (Array File)
 foreign import submittedForm_ :: SyntheticEvent -> FormData

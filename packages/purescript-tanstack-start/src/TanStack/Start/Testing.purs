@@ -105,7 +105,7 @@ runTestApiHandler
   -> ApiContext params ctx
   -> Aff WebResponse
 runTestApiHandler handler ctx =
-  toAffE (runEffectFn2 runApiHandlerInScope_ ctx.request (fromAff (map toWebResponse (unsafeRunServerM (handler ctx)))))
+  toAffE (runEffectFn2 runApiHandlerInScope_ ctx.request (fromAff (unsafeRunServerM (handler ctx) >>= liftEffect <<< toWebResponse)))
 
 -- | Dispatch a `CompiledApiRouteSpec` (`Routes.Api.*.apiRoute`) by HTTP method inside a
 -- | real TanStack Start request scope, returning `405 Method Not Allowed` with an `Allow`

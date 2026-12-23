@@ -30,7 +30,7 @@ import React.Basic.DOM.Internal (CSS)
 import React.Basic.Events (EventHandler)
 import Record.Unsafe.Union (unsafeUnion)
 import TanStack.Router.ClientM (ClientM)
-import TanStack.Router.Route (class ExclusiveSearchOption, PreloadStrategy, RouteHandle, preloadStrategyToRaw, routeParseSearch, routePath, routeSerializeSearch)
+import TanStack.Router.Route (class ExclusiveSearchOption, PreloadStrategy, RouteHandle, preloadStrategyToRaw, encodeRouteOptions, routePath)
 import TanStack.Router.Serializable (class Wire, Deferred, WireValue, fromWire)
 import Unsafe.Coerce (unsafeCoerce)
 
@@ -104,7 +104,9 @@ activeLinkProps
   -> ActiveLinkProps
 activeLinkProps = unsafeCoerce
 
-foreign import linkComponent :: forall props. ReactComponent props
+type EncodedLink = { to :: String, children :: Array JSX }
+
+foreign import linkComponent :: ReactComponent EncodedLink
 
 type LinkProps search =
   ( search :: search
@@ -156,19 +158,7 @@ linkWith
   -> Record props
   -> Array JSX
   -> JSX
-linkWith handle params props children = element linkComponent $ runFn2 linkProps_
-  { parseSearch: routeParseSearch handle
-  , serializeSearch: routeSerializeSearch handle
-  , preload: preloadStrategyToRaw
-  }
-  (unsafeUnion { to: routePath handle, params, children } props)
+linkWith handle params props children = element linkComponent $ runFn2 linkProps_ preloadStrategyToRaw
+  (encodeRouteOptions "linkWith" handle (unsafeUnion { to: routePath handle, params, children } props))
 
-foreign import linkProps_
-  :: forall search props
-   . Fn2
-       { parseSearch :: Foreign -> search
-       , serializeSearch :: search -> Foreign
-       , preload :: PreloadStrategy -> Foreign
-       }
-       props
-       props
+foreign import linkProps_ :: Fn2 (PreloadStrategy -> Foreign) Foreign EncodedLink

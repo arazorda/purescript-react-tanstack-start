@@ -25,11 +25,17 @@ module TanStack.Router.Locale
 
 import Prelude
 
+import Data.Array as Array
 import Data.Foldable (find)
 import Data.Function.Uncurried (Fn2, runFn2)
 import Data.Maybe (Maybe(..), fromMaybe)
-import Data.Nullable (Nullable, toMaybe)
+import Data.Nullable (Nullable, toMaybe, toNullable)
 import Data.String as String
+import Data.String.CodeUnits as CU
+import Data.String.Regex as Regex
+import Data.String.Regex.Flags (noFlags)
+import Data.String.Regex.Unsafe (unsafeRegex)
+import Effect.Exception.Unsafe (unsafeThrow)
 import TanStack.Router.Head (LinkTag, linkTag)
 
 type LocalesConfig locale =
@@ -63,25 +69,45 @@ foreign import data InstallLocales :: Type
 
 -- | Internal. Throws when a code is empty, repeated, or not a language tag.
 installLocales :: LocaleRouting -> InstallLocales
-installLocales (LocaleRouting codes) = installLocales_ codes
+installLocales (LocaleRouting codes) =
+  case find (not <<< Regex.test localePattern) allCodes of
+    Just invalid -> unsafeThrow ("Invalid locale code " <> show invalid <> ". Use a language tag such as \"en\" or \"pt-BR\".")
+    Nothing
+      | Array.length (Array.nub allCodes) /= Array.length allCodes ->
+          unsafeThrow ("Locale codes must be unique: " <> String.joinWith ", " allCodes)
+      | otherwise -> installLocales_ (toNullable <<< split)
+  where
+  allCodes = Array.cons codes.default codes.prefixed
+  split path = Array.findMap (match path) codes.prefixed
+  match path code = case CU.stripPrefix (String.Pattern ("/" <> code)) path of
+    Just "" -> Just { code, rest: "/" }
+    Just rest | CU.startsWith (String.Pattern "/") rest -> Just { code, rest }
+    _ -> Nothing
 
-foreign import installLocales_ :: { default :: String, prefixed :: Array String } -> InstallLocales
+localePattern :: Regex.Regex
+localePattern = unsafeRegex "^[A-Za-z0-9]+(-[A-Za-z0-9]+)*$" noFlags
+
+foreign import installLocales_ :: (String -> Nullable { code :: String, rest :: String }) -> InstallLocales
 
 -- | The language and page of the current URL. Route hooks receive it as `localization`.
 -- | Components read it with `useLocalization`.
-foreign import data Localization :: Type
+newtype Localization = Localization
+  { code :: Nullable String
+  , basepath :: String
+  , pathname :: String
+  , search :: String
+  , found :: Boolean
+  }
 
 -- | Internal. The TanStack Router callback argument passed on by generated route shims.
 foreign import data RawLocalization :: Type
 
 foreign import localizationFromRaw :: RawLocalization -> Localization
 
-foreign import localizationCode_ :: Localization -> Nullable String
-
 -- | The language of the current URL. An unknown prefix is not a language, so it gives the default.
 localeOf :: forall locale. Locales locale -> Localization -> locale
-localeOf (Locales cfg) localization = fromMaybe cfg.default do
-  code <- toMaybe (localizationCode_ localization)
+localeOf (Locales cfg) (Localization localization) = fromMaybe cfg.default do
+  code <- toMaybe localization.code
   find (\locale -> cfg.code locale == code) cfg.prefixed
 
 prefixOf :: forall locale. Locales locale -> locale -> String
@@ -94,15 +120,15 @@ prefixOf (Locales cfg) locale
 -- | Render it in a plain `<a>`. Changing the language loads a new document, so
 -- | loader data in the old language is never reused.
 localizedHref :: forall locale. Locales locale -> locale -> Localization -> String
-localizedHref locales locale localization =
-  runFn2 localizedPath_ (prefixOf locales locale) localization <> localizationSearch_ localization
+localizedHref locales locale localization@(Localization loc) =
+  runFn2 localizedPath_ (prefixOf locales locale) localization <> loc.search
 
 -- | `<link rel="alternate" hreflang>` entries for `HeadMeta.links`: one for each language,
 -- | and `x-default` for the default language. `origin` is the public origin of the site
 -- | (`"https://example.com"`). Query strings are left out. A 404 page has no alternates.
 alternateLinks :: forall locale. Locales locale -> { origin :: String } -> Localization -> Array LinkTag
-alternateLinks locales@(Locales cfg) { origin } localization =
-  if localizationFound_ localization then
+alternateLinks locales@(Locales cfg) { origin } localization@(Localization loc) =
+  if loc.found then
     map (\locale -> alternate (cfg.code locale) locale) ([ cfg.default ] <> cfg.prefixed)
       <> [ alternate "x-default" cfg.default ]
   else []
@@ -123,5 +149,3 @@ alternateLinks locales@(Locales cfg) { origin } localization =
     }
 
 foreign import localizedPath_ :: Fn2 String Localization String
-foreign import localizationSearch_ :: Localization -> String
-foreign import localizationFound_ :: Localization -> Boolean

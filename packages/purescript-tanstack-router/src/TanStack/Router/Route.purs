@@ -47,6 +47,7 @@ module TanStack.Router.Route
   , routeId
   , routeParseSearch
   , routeSerializeSearch
+  , encodeRouteOptions
   , routeSsrOverride
   , layoutId
   , layoutParseSearch
@@ -608,11 +609,19 @@ redirectWith
   -> Record opts
   -> RedirectTarget
 redirectWith handle params opts =
-  InternalRedirect
-    ( encodeRedirectOpts_
-        { parseSearch: routeParseSearch handle, serializeSearch: routeSerializeSearch handle }
-        (unsafeUnion { to: routePath handle, params } opts)
-    )
+  InternalRedirect (encodeRouteOptions "redirectWith" handle (unsafeUnion { to: routePath handle, params } opts))
+
+-- | Internal. Use one search codec for links, navigation, preloads and redirects.
+encodeRouteOptions
+  :: forall path params search ctx ownCtx ssr opts
+   . String
+  -> RouteHandle path params search ctx ownCtx ssr
+  -> Record opts
+  -> Foreign
+encodeRouteOptions source handle =
+  encodeRouteOptions_ source serialize (\update -> serialize <<< update <<< routeParseSearch handle)
+  where
+  serialize = routeSerializeSearch handle
 
 -- | Create an external URL redirect.
 redirectExternal :: String -> RedirectTarget
@@ -634,10 +643,12 @@ redirectToLocale locales locale localization =
   RawRedirect (documentRedirect_ (localizedHref locales locale localization))
 
 foreign import documentRedirect_ :: String -> Foreign
-foreign import encodeRedirectOpts_
+foreign import encodeRouteOptions_
   :: forall search opts
-   . { parseSearch :: Foreign -> search, serializeSearch :: search -> Foreign }
-  -> opts
+   . String
+  -> (search -> Foreign)
+  -> ((search -> search) -> Foreign -> Foreign)
+  -> Record opts
   -> Foreign
 
 -- | Wrap a raw TanStack redirect object (e.g. forwarded from `ServerFnError.RedirectError`).

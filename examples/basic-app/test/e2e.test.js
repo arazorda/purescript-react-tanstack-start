@@ -16,6 +16,7 @@ const repoRoot = path.resolve(appRoot, "../..");
 let serverHandler;
 let rpcHandlers;
 let toJSONAsync;
+let fromJSON;
 let fromCrossJSON;
 let DataMaybe;
 let DataEither;
@@ -38,7 +39,7 @@ beforeAll(async () => {
   const serovalPath = fs.globSync(
     path.join(repoRoot, "node_modules/.pnpm/seroval@*/node_modules/seroval/dist/index.js")
   )[0];
-  ({ toJSONAsync, fromCrossJSON } = await import(serovalPath));
+  ({ toJSONAsync, fromJSON, fromCrossJSON } = await import(serovalPath));
 
   DataMaybe = await import(path.join(repoRoot, "output/Data.Maybe/index.js"));
   DataEither = await import(path.join(repoRoot, "output/Data.Either/index.js"));
@@ -92,6 +93,13 @@ describe("Wire", () => {
     expect(Serializable.wireInt.wire.safeFromWire("not-an-int") instanceof DataEither.Left).toBe(true);
     expect(Serializable.wireInt.wire.safeFromWire(3.14) instanceof DataEither.Left).toBe(true);
 
+    for (const n of [-2147483648, 2147483647]) {
+      expect(Serializable.wireInt.wire.safeFromWire(n)).toEqual(new DataEither.Right(n));
+    }
+    for (const n of [-2147483649, 2147483648, NaN, Infinity, null, true, "1"]) {
+      expect(Serializable.wireInt.wire.safeFromWire(n)).toBeInstanceOf(DataEither.Left);
+    }
+
     // Reject __proto__ key in untrusted objects
     const protoPayload = JSON.parse('{"__proto__": {"polluted": true}}');
     expect(Serializable.wireObject(Serializable.wireString).wire.safeFromWire(protoPayload)).toBeInstanceOf(
@@ -123,6 +131,15 @@ describe("Wire", () => {
     expect(Serializable.wireUnit.wire.safeFromWire(undefined)).toBeInstanceOf(DataEither.Right);
     expect(Serializable.wireUnit.wire.safeFromWire(null)).toBeInstanceOf(DataEither.Right);
     expect(mmDict.wire.safeFromWire({ __ps: "J" })).toBeInstanceOf(DataEither.Left);
+    for (const invalid of [
+      "1900-02-29T12:00:00Z", "2024-04-31T12:00:00Z", "2024-01-01T24:00:00Z",
+      "2024-01-01T12:00:00+24:00", "2024-01-01T12:00:00+01:60",
+    ]) {
+      expect(Serializable.wireJSDate.wire.safeFromWire(invalid)).toBeInstanceOf(DataEither.Left);
+    }
+    for (const iso of ["2000-02-29T23:59:59.123+04:00", "-000001-03-01T00:00:00Z", "+010000-01-01T00:00:00Z"]) {
+      expect(Serializable.wireJSDate.wire.safeFromWire(iso)).toEqual(new DataEither.Right(new Date(iso)));
+    }
     const rawBytes = new Uint8Array([10, 20, 30, 255]);
     const encodedBytes = Serializable.wireUint8Array.wire.toWire(rawBytes);
     expect(typeof encodedBytes).toBe("string");
@@ -411,7 +428,7 @@ describe("purescript-react-tanstack-start E2E (production build)", () => {
       get: (ctx) => () =>
         ControlPromise.fromAff(
           EffectAff.bindAff.bind(Server.setResponseHeader("x-from-serverm")("yes"))(() =>
-            EffectAff.applicativeAff.pure(
+            EffectAff.monadEffectAff.liftEffect(
               Http.toWebResponse(
                 Http.withCookie("c2")("v2")(
                   Http.withCookie("c1")("v1")(
@@ -552,7 +569,7 @@ describe("purescript-react-tanstack-start E2E (production build)", () => {
           )
         )
       )
-    );
+    )();
     const setCookies = Http.webResponseSetCookies(multiCookieRes);
     expect(setCookies).toHaveLength(3);
     expect(setCookies[0]).toBe("browser_id=bid-1; Path=/; HttpOnly; Secure; SameSite=Lax");
@@ -863,7 +880,7 @@ describe("purescript-react-tanstack-start E2E (production build)", () => {
     expect(Http.customStatus(199)).toBeInstanceOf(DataMaybe.Nothing);
     const s205 = Http.customStatus(205);
     expect(s205).toBeInstanceOf(DataMaybe.Just);
-    const res205 = Http.toWebResponse(Http.textResponse(s205.value0)("ignored"));
+    const res205 = Http.toWebResponse(Http.textResponse(s205.value0)("ignored"))();
     expect(res205.status).toBe(205);
     expect(await res205.text()).toBe("");
 
@@ -915,7 +932,7 @@ describe("purescript-react-tanstack-start E2E (production build)", () => {
     const immutableNext = { response: Response.redirect("https://example.com/", 302) };
     await ControlPromise.fromAff(Middleware.setNextResultHeader("x-mutated")("ok")(immutableNext))();
     await ControlPromise.fromAff(Middleware.appendNextResultHeader("x-multi")("a")(immutableNext))();
-    expect(immutableNext.response.headers.get("x-mutated")).toBe("ok");
+    expect((await ControlPromise.fromAff(Middleware.nextResultHeader("x-mutated")(immutableNext))()).value0).toBe("ok");
     expect(immutableNext.response.headers.get("x-multi")).toBe("a");
 
     // 8. defineRouterOptionsPerRequest produces isolated per-request nonces and dehydrate/hydrate state
@@ -1395,14 +1412,16 @@ describe("purescript-react-tanstack-start E2E (production build)", () => {
   });
 
   it("reads an empty file input as no file", async () => {
-    const { readFormFile, readFormField } = await import("../../../output/TanStack.Start.FormData/index.js");
+    const { readFormFile, readFormField, snapshotFormData } = await import("../../../output/TanStack.Start.FormData/index.js");
     const { Nothing } = await import("../../../output/Data.Maybe/index.js");
     const fields = new FormData();
     fields.append("empty", new File([], ""));
     fields.append("photo", new File(["x"], "photo.png"));
-    expect(readFormFile("empty")(fields)).toBeInstanceOf(Nothing);
-    expect(readFormFile("photo")(fields).value0.name).toBe("photo.png");
-    expect(readFormField("photo")(fields)).toBeInstanceOf(Nothing);
+    const snapshot = snapshotFormData(fields)();
+    fields.delete("photo");
+    expect(readFormFile("empty")(snapshot)).toBeInstanceOf(Nothing);
+    expect(readFormFile("photo")(snapshot).value0.name).toBe("photo.png");
+    expect(readFormField("photo")(snapshot)).toBeInstanceOf(Nothing);
   });
 
   // src/Start.purs replaces TanStack Start's default middleware, which includes this check.
@@ -1946,5 +1965,131 @@ describe("locale rewrite", () => {
       context: canonicalRouter.options.context,
     });
     expect(Locale.localizedHref(locales)("ka")(loc2)).toBe("/?q=%221999%22&category=electronic");
+  });
+});
+describe("FFI contracts", () => {
+  const run = (action) => ControlPromise.fromAff(action)();
+
+  it("validates all public headers before writing any, including the 404 path", async () => {
+    const Server = await import("../../../output/TanStack.Start.Server/index.js");
+    const Aff = await import("../../../output/Effect.Aff/index.js");
+    const { createServerEntry } = await import("@tanstack/react-start/server");
+    const { notFound } = await import("@tanstack/react-router");
+    const spy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      for (const missing of [false, true]) {
+        for (const bad of [new DataTuple.Tuple("Bad Header", "v"), new DataTuple.Tuple("X-Tag", "a\nb")]) {
+          const headers = [new DataTuple.Tuple("Cache-Control", "public, s-maxage=60"), bad];
+          const res = await createServerEntry({
+            fetch: async () => {
+              const action = missing
+                ? Aff.monadEffectAff.liftEffect(() => { throw notFound(); })
+                : Aff.applicativeAff.pure("ok");
+              await Server.runPublicServerMToWirePromise(Serializable.wireString)(
+                () => missing ? [] : headers
+              )(missing ? headers : [])(action)();
+              return new Response("ok");
+            },
+          }).fetch(new Request("http://localhost/_serverFn/test", { headers: { "x-tsr-serverfn": "true" } }));
+          expect(res.status).toBe(500);
+          expect(res.headers.has("cache-control")).toBe(false);
+        }
+      }
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it("releases pending readers on fiber cancellation and callback failure", async () => {
+    const Aff = await import("../../../output/Effect.Aff/index.js");
+    for (const text of [false, true]) {
+      const cancel = vi.fn();
+      const onChunk = vi.fn(() => () => {});
+      const stream = new ReadableStream({ cancel });
+      const fiber = Aff.launchAff(text ? Serializable.readByteStreamText(stream)
+        : Serializable.readByteStreamChunks(stream)(onChunk))();
+      expect(stream.locked).toBe(true);
+      await run(Aff.killFiber(new Error("stop"))(fiber));
+      expect(stream.locked).toBe(false);
+      expect(cancel).toHaveBeenCalledOnce();
+      expect(onChunk).not.toHaveBeenCalled();
+    }
+    const cancel = vi.fn();
+    const stream = new ReadableStream({ start(c) { c.enqueue(new Uint8Array([1])); }, cancel });
+    await expect(run(Serializable.readByteStreamChunks(stream)(() => () => { throw new Error("callback"); })))
+      .rejects.toThrow("callback");
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(stream.locked).toBe(false);
+    const utf = new ReadableStream({ start(c) {
+      c.enqueue(new Uint8Array([0xc3]));
+      c.enqueue(new Uint8Array([0xa9]));
+      c.close();
+    } });
+    expect(await run(Serializable.readByteStreamText(utf))).toBe("é");
+    expect(utf.locked).toBe(false);
+  });
+
+  it("distinguishes missing tagged payloads from Unit, including JSON round trips", async () => {
+    const maybe = Serializable.wireMaybe(Serializable.wireUnit).wire;
+    const eitherDict = Serializable.wireEither(Serializable.wireUnit)(Serializable.wireMaybe(Serializable.wireString));
+    const either = eitherDict.wire;
+    for (const tag of ["L", "R"]) {
+      expect(either.safeFromWire({ __ps: tag })).toBeInstanceOf(DataEither.Left);
+      expect(either.safeFromWire({ __ps: tag, v: undefined })).toBeInstanceOf(DataEither.Right);
+    }
+    const nested = record({ items: Serializable.wireArray(eitherDict) });
+    expect(nested.wire.safeFromWire({ items: [{ __ps: "L", v: null }, { __ps: "R" }] }).value0)
+      .toContain(".items: [1]: Right: missing");
+    for (const [codec, val] of [[maybe, new DataMaybe.Just(undefined)], [either, new DataEither.Left(undefined)]]) {
+      const encoded = codec.toWire(val);
+      for (const raw of [encoded, JSON.parse(JSON.stringify(encoded)), fromJSON(await toJSONAsync(encoded))]) {
+        expect(codec.safeFromWire(raw)).toEqual(new DataEither.Right(val));
+        expect(codec.fromWire(raw)).toEqual(val);
+      }
+    }
+  });
+
+  it("defers stream cancellation to response creation and rejects unsupported JSON", async () => {
+    const H = await import("../../../output/TanStack.Start.Http/index.js");
+    const cancel = vi.fn();
+    const create = H.toWebResponse(H.streamResponse(H.StatusNoContent.value)("text/plain")(new ReadableStream({ cancel })));
+    expect(cancel).not.toHaveBeenCalled();
+    expect(create().body).toBeNull();
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(H.tryJsonRawResponse(H.StatusOK.value)({ ok: true })).toEqual(
+      new DataEither.Right(H.jsonRawResponse(H.StatusOK.value)({ ok: true }))
+    );
+    const cyclic = {};
+    cyclic.self = cyclic;
+    for (const value of [undefined, 1n, cyclic]) {
+      expect(H.tryJsonRawResponse(H.StatusOK.value)(value)).toBeInstanceOf(DataEither.Left);
+      expect(() => H.jsonRawResponse(H.StatusOK.value)(value)).toThrow();
+    }
+  });
+
+  it("uses the same cookie rules for API requests and Start helpers", async () => {
+    const H = await import("../../../output/TanStack.Start.Http/index.js");
+    const Server = await import("../../../output/TanStack.Start.Server/index.js");
+    const Testing = await import("../../../output/TanStack.Start.Testing/index.js");
+    const req = Testing.mkTestRequest({ ...Testing.defaultTestRequest, headers: {
+      cookie: 'a="quoted=val"; a=second; b=%22encoded%22; bad=%E0%A4%A; __proto__=ok',
+    } });
+    const scoped = (action) => run(Testing.runTestServerMWithRequest(req)(action));
+    expect(await scoped(Server.getCookies)).toEqual(H.apiRequestCookies(req));
+    for (const [key, value] of [["a", "quoted=val"], ["b", '"encoded"'], ["bad", "%E0%A4%A"], ["__proto__", "ok"]]) {
+      expect(await scoped(Server.getCookie(key))).toEqual(new DataMaybe.Just(value));
+      expect(H.apiRequestCookie(key)(req)).toEqual(new DataMaybe.Just(value));
+    }
+    for (const extra of [
+      { path: "/bad;path" }, { domain: new DataMaybe.Just("bad domain") },
+      { expires: new DataMaybe.Just(new Date("invalid")) },
+    ]) {
+      const options = { ...H.defaultSecureCookieOptions, ...extra };
+      expect(H.tryWithCookieOptions("sid")("v")(options)(H.emptyResponse(H.StatusOK.value)))
+        .toBeInstanceOf(DataEither.Left);
+      await expect(scoped(Server.setCookieWithOptions("sid")("v")(options))).rejects.toThrow();
+    }
+    await expect(scoped(Server.setCookie("bad(name)/@")("v"))).rejects.toThrow(/Invalid cookie name/);
+    await expect(scoped(Server.deleteCookie("bad(name)/@"))).rejects.toThrow(/Invalid cookie name/);
   });
 });

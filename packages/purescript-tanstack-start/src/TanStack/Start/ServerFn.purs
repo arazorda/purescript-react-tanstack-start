@@ -58,12 +58,14 @@ import Prelude
 
 import Control.Monad.Error.Class (try)
 import Control.Promise (Promise)
-import TanStack.Router.Promise (fromAff, toAffE)
 import Data.Either (Either(..))
-import Data.Function.Uncurried (Fn6, runFn6)
+import Data.Maybe (Maybe(..))
+import Data.Nullable (Nullable, toMaybe)
+import Data.String as String
 import Data.Tuple (Tuple)
 import Effect (Effect)
 import Effect.Aff (Aff)
+import Effect.Class (liftEffect)
 import Effect.Exception (Error)
 import Effect.Uncurried (EffectFn1, EffectFn2, EffectFn3, runEffectFn1, runEffectFn2, runEffectFn3)
 import Foreign (Foreign, unsafeToForeign)
@@ -73,8 +75,10 @@ import Prim.RowList (class RowToList, Cons, Nil, RowList)
 import Prim.TypeError (class Fail, Text)
 import React.Basic.Hooks (Hook, unsafeHook)
 import TanStack.Router.ClientM (ClientAffM, ClientM, unsafeRunClientAffM)
+import TanStack.Router.Promise (fromAff, toAffE)
 import TanStack.Router.Route (AbortSignal, RouteOutcome(..), rawRedirect)
 import TanStack.Router.Serializable (class Wire, WireValue, fromWire, toWire)
+import TanStack.Start.FormData (FormSnapshot, snapshotFormData)
 import TanStack.Start.Http (ApiResponse, WebResponse, toWebResponse)
 import TanStack.Start.Middleware (MiddlewareChain, notRewritten)
 import TanStack.Start.ServerM (PublicServerM, ServerM, hideErrors, unsafeRunServerM)
@@ -94,7 +98,7 @@ instance IsHttpMethod POST
 type InputValidator input = Foreign -> Either String input
 
 -- | Checks the fields of a form.
-type FormValidator input = FormData -> Either String input
+type FormValidator input = FormSnapshot -> Either String input
 
 -- | Why a call to a server function gave no output.
 data ServerFnError
@@ -289,7 +293,7 @@ callServerFnWith opts fn input = do
   result <- try (toAffE (runEffectFn3 invokeServerFn_ fn (encodeInput input) opts))
   pure case result of
     Right output -> Right (fromWire output)
-    Left err -> Left (runFn6 classifyError_ ValidationError HttpError ServerError RedirectError NotFoundError err)
+    Left err -> Left (classifyError err)
 
 -- | Call a server function, and cancel the request when the signal aborts. Loaders and
 -- | `beforeLoad` get a `signal` that aborts when the user goes somewhere else.
@@ -325,7 +329,7 @@ callRawServerFnWith opts fn input = do
   result <- try (toAffE (runEffectFn3 invokeRawServerFn_ fn (encodeInput input) opts))
   pure case result of
     Right res -> Right res
-    Left err -> Left (runFn6 classifyError_ ValidationError HttpError ServerError RedirectError NotFoundError err)
+    Left err -> Left (classifyError err)
 
 foreign import data UseServerFn :: Type -> Type
 
@@ -392,13 +396,15 @@ runValidatorOrThrow validator raw = case validator raw of
   Left msg -> throwValidationError_ msg
 
 -- | Internal bridge helper used by transformed `formValidator` calls (verifies `FormData` instance).
-runFormValidatorOrThrow :: forall input. FormValidator input -> Foreign -> input
+runFormValidatorOrThrow :: forall input. FormValidator input -> Foreign -> Effect input
 runFormValidatorOrThrow validator raw =
   case checkFormData_ Left Right raw of
     Left msg -> throwValidationError_ msg
-    Right fd -> case validator fd of
-      Right ok -> ok
-      Left msg -> throwValidationError_ msg
+    Right fd -> do
+      snapshot <- snapshotFormData fd
+      case validator snapshot of
+        Right ok -> pure ok
+        Left msg -> throwValidationError_ msg
 
 -- | Internal bridge helper encoding a `ServerM output` result via `Wire` into a `Promise WireValue`.
 runServerMToWirePromise :: forall a. Wire a => ServerM a -> Effect (Promise WireValue)
@@ -406,7 +412,7 @@ runServerMToWirePromise m = hideErrors <$> fromAff (map toWire (unsafeRunServerM
 
 -- | Internal bridge helper converting a `ServerM ApiResponse` into `Effect (Promise WebResponse)`.
 runServerMToWebResponse :: ServerM ApiResponse -> Effect (Promise WebResponse)
-runServerMToWebResponse m = hideErrors <$> fromAff (map toWebResponse (unsafeRunServerM m))
+runServerMToWebResponse m = hideErrors <$> fromAff (unsafeRunServerM m >>= liftEffect <<< toWebResponse)
 
 -- | Internal bridge helper converting a `ServerM a` into `Effect (Promise a)`.
 runServerMToPromise :: forall a. ServerM a -> Effect (Promise a)
@@ -429,13 +435,31 @@ foreign import checkFormData_
   -> Foreign
   -> Either String FormData
 
-foreign import throwValidationError_ :: forall a. String -> a
-foreign import classifyError_
-  :: Fn6
-       (String -> ServerFnError)
-       (Int -> String -> ServerFnError)
-       (String -> ServerFnError)
-       (Foreign -> ServerFnError)
-       ServerFnError
-       Error
-       ServerFnError
+validationPrefix :: String
+validationPrefix = "__PS_VALIDATION_ERROR__:"
+
+throwValidationError_ :: forall a. String -> a
+throwValidationError_ msg = throwTaggedError_ (validationPrefix <> msg)
+
+foreign import throwTaggedError_ :: forall a. String -> a
+
+-- The transport preserves the message prefix even if the JS symbol is lost.
+classifyError :: Error -> ServerFnError
+classifyError err =
+  let info = errorInfo_ err
+  in case toMaybe info.redirect, toMaybe info.http of
+    Just redirect, _ -> RedirectError redirect
+    _, _ | info.notFound -> NotFoundError
+    _, Just http -> HttpError http.status http.message
+    _, _ -> case String.stripPrefix (String.Pattern validationPrefix) info.message of
+      Just msg -> ValidationError msg
+      Nothing | info.validation -> ValidationError info.message
+      Nothing -> ServerError info.message
+
+foreign import errorInfo_ :: Error ->
+  { redirect :: Nullable Foreign
+  , notFound :: Boolean
+  , http :: Nullable { status :: Int, message :: String }
+  , validation :: Boolean
+  , message :: String
+  }

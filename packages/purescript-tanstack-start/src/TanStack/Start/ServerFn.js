@@ -31,47 +31,31 @@ function wrapRouterSignal(val) {
   return val;
 }
 
-async function runChecked(promise) {
-  try {
-    const res = await promise;
-    return wrapRouterSignal(res);
-  } catch (err) {
-    wrapRouterSignal(err);
-    throw err;
-  }
-}
-
 export function serverFnUrl(fn) {
   return fn && typeof fn.url === "string" ? fn.url : "";
 }
 
 export const rawServerFnUrl = serverFnUrl;
 
-export function invokeServerFn_(fn, data, opts) {
+async function invoke(fn, data, opts, raw) {
   const payload = { data };
-  if (opts && opts.signal !== undefined) payload.signal = opts.signal;
-  if (opts && opts.headers !== undefined) payload.headers = opts.headers;
-  return runChecked(fn(payload));
+  if (opts?.signal !== undefined) payload.signal = opts.signal;
+  if (opts?.headers !== undefined) payload.headers = opts.headers;
+  let res;
+  try {
+    res = await fn(payload);
+  } catch (err) {
+    wrapRouterSignal(err);
+    throw err;
+  }
+  if (raw && res instanceof Response && !isRedirect(res) && res.headers.get("x-tss-raw") !== "thrown") {
+    return res;
+  }
+  return wrapRouterSignal(res);
 }
 
-export function invokeRawServerFn_(fn, data, opts) {
-  const payload = { data };
-  if (opts && opts.signal !== undefined) payload.signal = opts.signal;
-  if (opts && opts.headers !== undefined) payload.headers = opts.headers;
-  return (async () => {
-    try {
-      const res = await fn(payload);
-      if (isRedirect(res) || isNotFound(res)) return wrapRouterSignal(res);
-      if (res instanceof Response && res.headers.get("x-tss-raw") === "thrown") {
-        return wrapRouterSignal(res);
-      }
-      return res;
-    } catch (err) {
-      wrapRouterSignal(err);
-      throw err;
-    }
-  })();
-}
+export const invokeServerFn_ = (fn, data, opts) => invoke(fn, data, opts, false);
+export const invokeRawServerFn_ = (fn, data, opts) => invoke(fn, data, opts, true);
 
 // Thin wrapper around `@tanstack/react-start`'s `useServerFn`:
 // Lets TanStack Start perform redirect navigation using its own router internals,
@@ -149,13 +133,12 @@ export function checkFormData_(mkLeft) {
       : mkLeft("Expected FormData");
 }
 
-const VALIDATION_PREFIX = "__PS_VALIDATION_ERROR__:";
 const VALIDATION_ERROR_TAG = Symbol.for("purescript-tanstack-start/validation-error");
 const PUBLIC_ERRORS_KEY = Symbol.for("purescript-tanstack-start/public-errors");
 const publicErrors = (globalThis[PUBLIC_ERRORS_KEY] ??= new WeakSet());
 
-export function throwValidationError_(msg) {
-  const err = new Error(VALIDATION_PREFIX + msg);
+export function throwTaggedError_(msg) {
+  const err = new Error(msg);
   err.name = "ValidationError";
   err[VALIDATION_ERROR_TAG] = true;
   err[Symbol.for("purescript-tanstack-start/public-error")] = true;
@@ -163,28 +146,12 @@ export function throwValidationError_(msg) {
   throw err;
 }
 
-export function classifyError_(mkValidation, mkHttp, mkServer, mkRedirect, notFoundErr, err) {
-  if (err && err[REDIRECT_TAG]) {
-    return mkRedirect(err[REDIRECT_TAG]);
-  }
-  if (err && err[NOT_FOUND_TAG]) {
-    return notFoundErr;
-  }
-  if (err && err[HTTP_ERROR_TAG]) {
-    return mkHttp(err[HTTP_ERROR_TAG].status)(err[HTTP_ERROR_TAG].message);
-  }
-  if (isRedirect(err)) {
-    return mkRedirect(err);
-  }
-  if (isNotFound(err)) {
-    return notFoundErr;
-  }
-  const msg = err && err.message ? String(err.message) : String(err);
-  if (msg.startsWith(VALIDATION_PREFIX)) {
-    return mkValidation(msg.slice(VALIDATION_PREFIX.length));
-  }
-  if (err && err[VALIDATION_ERROR_TAG]) {
-    return mkValidation(msg);
-  }
-  return mkServer(msg);
+export function errorInfo_(err) {
+  return {
+    redirect: err?.[REDIRECT_TAG] ?? (isRedirect(err) ? err : null),
+    notFound: Boolean(err?.[NOT_FOUND_TAG] || isNotFound(err)),
+    http: err?.[HTTP_ERROR_TAG] ?? null,
+    validation: Boolean(err?.[VALIDATION_ERROR_TAG]),
+    message: String(err?.message ?? err),
+  };
 }

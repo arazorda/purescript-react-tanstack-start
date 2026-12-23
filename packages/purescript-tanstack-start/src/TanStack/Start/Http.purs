@@ -18,12 +18,7 @@ module TanStack.Start.Http
   , apiRequestSearchParam
   , apiRequestSearchParams
   , apiRequestBodyStream
-  , SameSitePolicy(..)
-  , CookieOptions
-  , RawCookieOptions
-  , defaultSecureCookieOptions
-  , devCookieOptions
-  , encodeCookieOptions
+  , module Cookie
   , ApiResponseBody(..)
   , ApiResponse
   , WebResponse
@@ -40,6 +35,7 @@ module TanStack.Start.Http
   , rawTextStream
   , unwrapRawStream
   , jsonResponse
+  , tryJsonRawResponse
   , jsonRawResponse
   , textResponse
   , htmlResponse
@@ -62,23 +58,26 @@ module TanStack.Start.Http
 import Prelude
 
 import Control.Promise (Promise)
-import TanStack.Router.Promise (toAffE)
 import Data.Array as Array
 import Data.ArrayBuffer.Types (Uint8Array)
-import Data.Either (Either(..))
-import Data.Function.Uncurried (Fn2, Fn3, Fn5, runFn2, runFn3, runFn5)
-import Data.JSDate (JSDate)
+import Data.Either (Either(..), either)
+import Data.Function.Uncurried (Fn2, runFn2)
 import Data.Maybe (Maybe(..))
-import Data.Nullable (Nullable, toMaybe, toNullable)
+import Data.Nullable (Nullable, toMaybe)
 import Data.String as String
 import Data.Tuple (Tuple(..))
+import Effect (Effect)
 import Effect.Aff (Aff)
+import Effect.Exception.Unsafe (unsafeThrow)
 import Effect.Uncurried (EffectFn1, runEffectFn1)
 import Foreign (Foreign)
 import Foreign.Object (Object)
 import React.Basic.DOM (TrustedHtml)
+import TanStack.Router.Promise (toAffE)
 import TanStack.Router.Route (AbortSignal)
 import TanStack.Router.Serializable (class PlainJson, class Wire, ByteStream, toPlainJson, unchanged)
+import TanStack.Start.Cookie (CookieOptions, RawCookieOptions, SameSitePolicy(..), defaultSecureCookieOptions, devCookieOptions, encodeCookieOptions) as Cookie
+import TanStack.Start.Cookie (CookieOptions, defaultSecureCookieOptions, lookupCookie, parseCookies, serializeCookie)
 import Unsafe.Coerce (unsafeCoerce)
 
 -- | Validated custom HTTP status code (200–599, per the Fetch `Response` specification).
@@ -179,93 +178,36 @@ apiRequestHeaders = apiRequestHeaders_
 -- | Parse all cookies from the request's `Cookie` header.
 apiRequestCookies :: ApiRequest -> Object String
 apiRequestCookies req = case apiRequestHeader "cookie" req of
-  Nothing -> parseCookieHeader_ ""
-  Just raw -> parseCookieHeader_ raw
+  Nothing -> parseCookies ""
+  Just raw -> parseCookies raw
 
 -- | Look up a single cookie by name from the request's `Cookie` header.
 apiRequestCookie :: String -> ApiRequest -> Maybe String
 apiRequestCookie name req = case apiRequestHeader "cookie" req of
   Nothing -> Nothing
-  Just raw -> toMaybe (runFn2 lookupCookieHeader_ name raw)
+  Just raw -> lookupCookie name raw
 
 -- | Return whether the request arrived over HTTPS. Pass `{ xForwardedProto: true }` only
 -- | behind a trusted reverse proxy or CDN (matches `getRequestProtocol`).
 isSecureApiRequest :: { xForwardedProto :: Boolean } -> ApiRequest -> Boolean
-isSecureApiRequest opts req = runFn2 isSecureApiRequest_ opts req
-
--- | Exhaustive `SameSite` policy ADT making the browser-invalid combination
--- | `SameSite=None` without `Secure=true` unrepresentable.
-data SameSitePolicy
-  = SameSiteStrict
-  | SameSiteLax
-  | SameSiteNoneSecure
-
-derive instance Eq SameSitePolicy
-
-type CookieOptions =
-  { httpOnly :: Boolean
-  , secure :: Boolean
-  , sameSite :: SameSitePolicy
-  , path :: String
-  , domain :: Maybe String
-  , maxAge :: Maybe Int
-  , expires :: Maybe JSDate
-  , partitioned :: Boolean
-  }
-
--- | Secure cookie defaults (`httpOnly: true`, `secure: true`, `sameSite: SameSiteLax`, `path: "/"`).
-defaultSecureCookieOptions :: CookieOptions
-defaultSecureCookieOptions =
-  { httpOnly: true
-  , secure: true
-  , sameSite: SameSiteLax
-  , path: "/"
-  , domain: Nothing
-  , maxAge: Nothing
-  , expires: Nothing
-  , partitioned: false
-  }
-
--- | Cookie defaults for non-HTTPS local development (`secure: false`). Use `defaultSecureCookieOptions` in production.
-devCookieOptions :: CookieOptions
-devCookieOptions = defaultSecureCookieOptions { secure = false }
-
-type RawCookieOptions =
-  { httpOnly :: Boolean
-  , secure :: Boolean
-  , sameSite :: String
-  , path :: String
-  , domain :: Nullable String
-  , maxAge :: Nullable Int
-  , expires :: Nullable JSDate
-  , partitioned :: Boolean
-  }
-
-encodeCookieOptions :: CookieOptions -> RawCookieOptions
-encodeCookieOptions opts =
-  let
-    sameSiteStr = case opts.sameSite of
-      SameSiteStrict -> "strict"
-      SameSiteLax -> "lax"
-      SameSiteNoneSecure -> "none"
-    effectiveSecure = opts.secure || opts.partitioned || opts.sameSite == SameSiteNoneSecure
-  in
-    { httpOnly: opts.httpOnly
-    , secure: effectiveSecure
-    , sameSite: sameSiteStr
-    , path: opts.path
-    , domain: toNullable opts.domain
-    , maxAge: toNullable opts.maxAge
-    , expires: toNullable opts.expires
-    , partitioned: opts.partitioned
-    }
+isSecureApiRequest opts req =
+  case forwarded of
+    Just "https" -> true
+    Just "http" -> false
+    _ -> isHttpsUrl_ (apiRequestUrl req)
+  where
+  forwarded
+    | opts.xForwardedProto = do
+        header <- apiRequestHeader "x-forwarded-proto" req
+        String.toLower <<< String.trim <$> Array.head (String.split (String.Pattern ",") header)
+    | otherwise = Nothing
 
 apiRequestSignal :: ApiRequest -> AbortSignal
 apiRequestSignal = apiRequestSignal_
 
 -- | Read a query string parameter from the request URL (e.g. `?code=abc`).
 apiRequestSearchParam :: String -> ApiRequest -> Maybe String
-apiRequestSearchParam name req = toMaybe (runFn2 apiRequestSearchParam_ name req)
+apiRequestSearchParam name = Array.head <<< apiRequestSearchParams name
 
 -- | Read all values of a repeated query string parameter from the request URL (e.g. `?tag=a&tag=b`).
 apiRequestSearchParams :: String -> ApiRequest -> Array String
@@ -333,19 +275,21 @@ instance Wire RawStream where
 -- | Create a standard, tag-free JSON HTTP response for external REST consumers.
 -- | Unlike `Wire`, `PlainJson` serializes `Nothing` as `null` and `Just x` as `x`.
 jsonResponse :: forall a. PlainJson a => HttpStatus -> a -> ApiResponse
-jsonResponse status value =
-  { status
-  , headers: [ Tuple "content-type" "application/json; charset=utf-8" ]
-  , body: TextBody (jsonStringify_ (toPlainJson value))
-  }
+jsonResponse status = jsonRawResponse status <<< toPlainJson
 
--- | Create a JSON HTTP response from an already-encoded `Foreign` payload.
+-- | Check dynamic JSON payloads, including cycles and unsupported top-level values.
+tryJsonRawResponse :: HttpStatus -> Foreign -> Either String ApiResponse
+tryJsonRawResponse status value = do
+  text <- jsonStringify_ Left Right value
+  pure
+    { status
+    , headers: [ Tuple "content-type" "application/json; charset=utf-8" ]
+    , body: TextBody text
+    }
+
+-- | Throws on unsupported values. Use tryJsonRawResponse for dynamic input.
 jsonRawResponse :: HttpStatus -> Foreign -> ApiResponse
-jsonRawResponse status value =
-  { status
-  , headers: [ Tuple "content-type" "application/json; charset=utf-8" ]
-  , body: TextBody (jsonStringify_ value)
-  }
+jsonRawResponse status = either unsafeThrow identity <<< tryJsonRawResponse status
 
 -- | Create a plain-text HTTP response.
 textResponse :: HttpStatus -> String -> ApiResponse
@@ -431,7 +375,7 @@ withCookie name value = withCookieOptions name value defaultSecureCookieOptions
 -- | use `tryWithCookieOptions` when cookie inputs are dynamic.
 withCookieOptions :: String -> String -> CookieOptions -> ApiResponse -> ApiResponse
 withCookieOptions name value opts =
-  appendApiResponseHeader "set-cookie" (runFn3 serializeSetCookie_ name value (encodeCookieOptions opts))
+  appendApiResponseHeader "set-cookie" (either unsafeThrow identity (serializeCookie name value opts))
 
 -- | Total version of `withCookie` returning `Left` instead of throwing on invalid cookie inputs.
 tryWithCookie :: String -> String -> ApiResponse -> Either String ApiResponse
@@ -442,7 +386,7 @@ tryWithCookie name value = tryWithCookieOptions name value defaultSecureCookieOp
 tryWithCookieOptions :: String -> String -> CookieOptions -> ApiResponse -> Either String ApiResponse
 tryWithCookieOptions name value opts res =
   map (\header -> appendApiResponseHeader "set-cookie" header res)
-    (runFn5 trySerializeSetCookie_ Left Right name value (encodeCookieOptions opts))
+    (serializeCookie name value opts)
 
 -- | Append a `Set-Cookie` clearing header (`Max-Age=0`) using `defaultSecureCookieOptions`.
 clearCookie :: String -> ApiResponse -> ApiResponse
@@ -453,38 +397,35 @@ clearCookieWithOptions :: String -> CookieOptions -> ApiResponse -> ApiResponse
 clearCookieWithOptions name opts =
   withCookieOptions name "" (opts { maxAge = Just 0, expires = Nothing })
 
-toWebResponse :: ApiResponse -> WebResponse
-toWebResponse res = toWebResponse_
-  { status: statusCode res.status
-  , headers: map (\(Tuple k v) -> { name: k, value: v }) res.headers
-  , body: case res.body of
-      TextBody text -> unsafeCoerce text
-      BytesBody bytes -> unsafeCoerce bytes
-      StreamBody stream -> unsafeCoerce stream
-      EmptyBody -> nullBody_
-  }
+-- | Construct the Web response and cancel any stream discarded by a bodyless status.
+toWebResponse :: ApiResponse -> Effect WebResponse
+toWebResponse res = do
+  let
+    status = statusCode res.status
+    bodyless = status == 204 || status == 205 || status == 304
+  case res.body of
+    StreamBody stream | bodyless -> runEffectFn1 cancelStream_ stream
+    _ -> pure unit
+  runEffectFn1 toWebResponse_
+    { status
+    , headers: map (\(Tuple k v) -> { name: k, value: v }) res.headers
+    , body: if bodyless then nullBody_ else case res.body of
+        TextBody text -> unsafeCoerce text
+        BytesBody bytes -> unsafeCoerce bytes
+        StreamBody stream -> unsafeCoerce stream
+        EmptyBody -> nullBody_
+    }
 
+foreign import cancelStream_ :: EffectFn1 ByteStream Unit
 foreign import nullBody_ :: Foreign
-foreign import toWebResponse_ :: { status :: Int, headers :: Array { name :: String, value :: String }, body :: Foreign } -> WebResponse
-foreign import jsonStringify_ :: forall a. a -> String
+foreign import toWebResponse_ :: EffectFn1 { status :: Int, headers :: Array { name :: String, value :: String }, body :: Foreign } WebResponse
+foreign import jsonStringify_ :: (String -> Either String String) -> (String -> Either String String) -> Foreign -> Either String String
 foreign import apiRequestMethod_ :: ApiRequest -> String
 foreign import apiRequestUrl_ :: ApiRequest -> String
 foreign import apiRequestHeader_ :: Fn2 String ApiRequest (Nullable String)
 foreign import apiRequestHeaders_ :: ApiRequest -> Object String
-foreign import parseCookieHeader_ :: String -> Object String
-foreign import lookupCookieHeader_ :: Fn2 String String (Nullable String)
-foreign import isSecureApiRequest_ :: Fn2 { xForwardedProto :: Boolean } ApiRequest Boolean
-foreign import serializeSetCookie_ :: Fn3 String String RawCookieOptions String
-foreign import trySerializeSetCookie_
-  :: Fn5
-       (String -> Either String String)
-       (String -> Either String String)
-       String
-       String
-       RawCookieOptions
-       (Either String String)
+foreign import isHttpsUrl_ :: String -> Boolean
 foreign import apiRequestSignal_ :: ApiRequest -> AbortSignal
-foreign import apiRequestSearchParam_ :: Fn2 String ApiRequest (Nullable String)
 foreign import apiRequestSearchParams_ :: Fn2 String ApiRequest (Array String)
 foreign import apiRequestBodyStream_ :: ApiRequest -> Nullable ByteStream
 foreign import webResponseStatus_ :: WebResponse -> Int

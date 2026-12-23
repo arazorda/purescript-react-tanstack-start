@@ -81,7 +81,7 @@ import Prim.RowList (class RowToList)
 import React.Basic.Hooks (Hook, unsafeHook)
 import Record.Unsafe.Union (unsafeUnion)
 import TanStack.Router.Locale (Locales, Localization, RawLocalization, localeOf, localizationFromRaw)
-import TanStack.Router.Route (class ExclusiveSearchOption, LayoutHandle, Location, RootHandle, RouteApi, RouteHandle, decodeLoaderWire, layoutId, layoutParseSearch, rootParseSearch, routeApiId, routeApiParseSearch, routeId, routeParseSearch, routePath, routeSerializeSearch)
+import TanStack.Router.Route (class ExclusiveSearchOption, LayoutHandle, Location, RootHandle, RouteApi, RouteHandle, decodeLoaderWire, layoutId, layoutParseSearch, rootParseSearch, routeApiId, routeApiParseSearch, routeId, routeParseSearch, routePath, encodeRouteOptions)
 import TanStack.Router.Route (Location) as LocationReexport
 import TanStack.Router.Serializable (class Wire, WireValue, fromWire)
 
@@ -251,18 +251,10 @@ navigateWith
   -> Record opts
   -> Aff Unit
 navigateWith nav handle params opts =
-  toAffE $ runEffectFn3 navigateWith_
-    { parseSearch: routeParseSearch handle, serializeSearch: routeSerializeSearch handle }
-    nav
-    (unsafeUnion { to: routePath handle, params } opts)
+  toAffE $ runEffectFn2 navigateWith_ nav
+    (encodeRouteOptions "navigateWith" handle (unsafeUnion { to: routePath handle, params } opts))
 
-foreign import navigateWith_
-  :: forall search opts
-   . EffectFn3
-       { parseSearch :: Foreign -> search, serializeSearch :: search -> Foreign }
-       Navigate
-       opts
-       (Promise Unit)
+foreign import navigateWith_ :: EffectFn2 Navigate Foreign (Promise Unit)
 
 foreign import data UseLocation :: Type -> Type
 
@@ -465,10 +457,8 @@ preloadRouteWith
   -> Record opts
   -> Aff Unit
 preloadRouteWith router handle params opts =
-  toAffE $ runEffectFn3 preloadRouteWith_
-    { parseSearch: routeParseSearch handle, serializeSearch: routeSerializeSearch handle }
-    router
-    (unsafeUnion { to: routePath handle, params } opts)
+  toAffE $ runEffectFn2 preloadRouteWith_ router
+    (encodeRouteOptions "preloadRouteWith" handle (unsafeUnion { to: routePath handle, params } opts))
 
 -- | Clear the router's cached loader matches.
 clearCache :: RouterInstance -> Effect Unit
@@ -479,11 +469,5 @@ foreign import invalidateRouterWith_ :: forall opts. EffectFn2 RouterInstance op
 foreign import historyBack_ :: EffectFn1 RouterInstance Unit
 foreign import historyForward_ :: EffectFn1 RouterInstance Unit
 foreign import historyGo_ :: EffectFn2 RouterInstance Int Unit
-foreign import preloadRouteWith_
-  :: forall search opts
-   . EffectFn3
-       { parseSearch :: Foreign -> search, serializeSearch :: search -> Foreign }
-       RouterInstance
-       opts
-       (Promise Unit)
+foreign import preloadRouteWith_ :: EffectFn2 RouterInstance Foreign (Promise Unit)
 foreign import clearCache_ :: EffectFn1 RouterInstance Unit

@@ -794,7 +794,7 @@ export function transformPureScriptStart(code, id, options = {}) {
           span.end,
           `createServerFn({ method: "${method}" })` +
             (!isPublic && props.middleware ? `.middleware(${props.middleware})` : "") +
-            (validator ? `.validator((raw) => ${serverFnNs}.${check}(${validator})(raw))` : "") +
+            (validator ? `.validator((raw) => ${serverFnNs}.${check}(${validator})(raw)${isForm ? "()" : ""})` : "") +
             handlerExpr
         );
         transformed = true;

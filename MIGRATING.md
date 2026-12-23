@@ -1,5 +1,17 @@
 # Breaking changes
 
+## Forms, middleware and HTTP
+
+Upgrade the Vite plugin and PureScript packages together and rebuild the app. The plugin now takes a form snapshot before running a validator.
+
+- `FormValidator a` receives a `FormSnapshot`. Calls to `readFormField`, `readFormFields`, `readFormFile` and `readFormFiles` inside validators keep the same syntax. Outside a validator, bind `snapshot <- snapshotFormData form` in `Effect` and pass `snapshot` to the readers. Take another snapshot after editing the live form. Keep passing `FormData` to the server function.
+- In request middleware, use `value <- nextResultHeader "name" result` in `ServerM` so reads observe prior header changes.
+- `TanStack.Start.Http.toWebResponse` now returns `Effect WebResponse`. Bind the result in `Effect` or use `liftEffect`. API handlers still return `ApiResponse` and the framework runs the conversion.
+- Both cookie interfaces now strip surrounding quotes before percent decoding and keep the first duplicate. Server helpers enforce the same name and prefix checks as `withCookie`. Use `tryWithCookieOptions` to handle invalid inputs explicitly.
+- `tryJsonRawResponse` returns `Either String ApiResponse`. Use it with dynamic payloads. `jsonRawResponse` throws if serialization fails or produces no JSON.
+- Tagged `Just`, `Left` and `Right` values require an own `v` property in `safeFromWire`. Encoders use `null` for a tagged `Unit` payload so JSON preserves the property. Untagged `Unit` inputs still accept `undefined` and `null`.
+- Canceling the fiber running `readByteStreamChunks` or `readByteStreamText` now cancels the underlying reader and releases its lock.
+
 ## Vite config
 
 - Remove `tanstackStart()` from `vite.config.ts`. `purescriptTanStackStart()` adds it. Pass its options as `purescriptTanStackStart({ tanstackStart: { ... } })`.

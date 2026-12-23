@@ -18,21 +18,6 @@ import {
 // Decoding gives a new object. Give components the same one until the data changes.
 const useDecoded = (decode, from, raw) => useMemo(() => decode(raw), [from, raw]);
 
-function encodeNavOpts(encoders, opts) {
-  const out = { ...opts };
-  if ("search" in opts && "updateSearch" in opts) {
-    throw new Error("navigateWith: pass either `search` or `updateSearch`, not both.");
-  }
-  if ("search" in opts) {
-    out.search = encoders.serializeSearch(opts.search);
-  } else if ("updateSearch" in opts) {
-    const updater = opts.updateSearch;
-    delete out.updateSearch;
-    out.search = (prev) => encoders.serializeSearch(updater(encoders.parseSearch(prev)));
-  }
-  return out;
-}
-
 export function useParams_(from) {
   return useParams({ from });
 }
@@ -69,8 +54,8 @@ export function useNavigate_() {
   return useNavigate();
 }
 
-export function navigateWith_(encoders, nav, opts) {
-  return nav(encodeNavOpts(encoders, opts));
+export function navigateWith_(nav, opts) {
+  return nav(opts);
 }
 
 export function useLocation_() {
@@ -192,8 +177,8 @@ export function historyGo_(router, n) {
   router.history.go(n);
 }
 
-export function preloadRouteWith_(encoders, router, opts) {
-  return router.preloadRoute(encodeNavOpts(encoders, opts)).then(() => undefined);
+export function preloadRouteWith_(router, opts) {
+  return router.preloadRoute(opts).then(() => undefined);
 }
 
 export function clearCache_(router) {

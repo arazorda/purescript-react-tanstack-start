@@ -255,7 +255,7 @@ reqMw = createRequestMiddleware
             RouterHandler -> "router"
       res <- next { reqId: "r-1" }
       let _ = nextResultStatus res
-      let _ = nextResultHeader "x-test" res
+      _ <- nextResultHeader "x-test" res
       setNextResultHeader "x-after" "1" res
       appendNextResultHeader "vary" "Accept" res
       continue (pure res)
@@ -371,6 +371,20 @@ cookieChecks req =
   }
 readSetCookies :: WebResponse -> Array String
 readSetCookies = webResponseSetCookies`);
+
+  compile("FormSnapshots", `
+import Data.Maybe (Maybe)
+import Effect (Effect)
+import TanStack.Start (FormData, FormSnapshot, readFormField, snapshotFormData)
+readTitle :: FormSnapshot -> Maybe String
+readTitle = readFormField "title"
+snapshotTitle :: FormData -> Effect (Maybe String)
+snapshotTitle fd = readTitle <$> snapshotFormData fd`);
+  compile("LiveFormRejectsPureRead", `
+import Data.Maybe (Maybe)
+import TanStack.Start (FormData, readFormField)
+bad :: FormData -> Maybe String
+bad = readFormField "title"`, /FormSnapshot/);
 
   compile("PublicGetRejectsCookieRead", `
 import Data.Maybe (Maybe)

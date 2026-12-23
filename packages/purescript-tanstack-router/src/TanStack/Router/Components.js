@@ -61,20 +61,10 @@ function expandAriaData(obj, reuseIfClean) {
   return out;
 }
 
-export function linkProps_(encoders, props) {
+export function linkProps_(preload, props) {
   const encoded = expandAriaData(props, false);
-  if ("search" in props && "updateSearch" in props) {
-    throw new Error("linkWith: pass either `search` or `updateSearch`, not both.");
-  }
-  if ("search" in props) {
-    encoded.search = encoders.serializeSearch(props.search);
-  } else if ("updateSearch" in props) {
-    const updater = props.updateSearch;
-    delete encoded.updateSearch;
-    encoded.search = (prev) => encoders.serializeSearch(updater(encoders.parseSearch(prev)));
-  }
   if ("preload" in props) {
-    encoded.preload = encoders.preload(props.preload);
+    encoded.preload = preload(props.preload);
   }
   if ("activeProps" in props && props.activeProps) {
     encoded.activeProps = expandAriaData(props.activeProps, true);

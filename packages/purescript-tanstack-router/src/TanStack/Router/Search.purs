@@ -31,14 +31,18 @@ module TanStack.Router.Search
 
 import Prelude
 
+import Control.Alt ((<|>))
 import Data.Array as Array
 import Data.Either (hush)
 import Data.Int as Int
 import Data.List (List)
 import Data.List as List
 import Data.Maybe (Maybe(..), fromMaybe)
+import Data.Number as Number
 import Data.String (trim)
 import Data.Symbol (class IsSymbol, reflectSymbol)
+import Data.Traversable (traverse)
+import Foreign as Foreign
 import Foreign (Foreign)
 import Prim.Row as Row
 import Prim.RowList (class RowToList, Cons, Nil, RowList)
@@ -59,17 +63,32 @@ newtype FieldCodec a = FieldCodec
   , serialize :: a -> Maybe Foreign
   }
 
+rawString :: Foreign -> Maybe String
+rawString = hush <<< safeFromWire
+
+-- TanStack parses JSON scalars in query strings. Use JS number formatting
+-- so an integer such as 1999 remains "1999" instead of "1999.0".
+stringScalar :: Foreign -> Maybe String
+stringScalar raw = case Foreign.typeOf raw of
+  "string" -> rawString raw
+  "number" -> numberString_ <$> hush (safeFromWire raw)
+  "boolean" -> show <$> (hush (safeFromWire raw) :: Maybe Boolean)
+  _ -> Nothing
+
+isMissing :: Foreign -> Boolean
+isMissing raw = Foreign.isNull raw || Foreign.isUndefined raw
+
 -- | Any non-null string search parameter.
 stringParam :: SearchParam String
 stringParam = SearchParam
-  { parse: readStringParam_ Nothing Just
+  { parse: stringScalar
   , serialize: Just <<< unsafeCoerce
   }
 
 -- | String search parameter that trims whitespace and treats empty strings as missing.
 trimmedStringParam :: SearchParam String
 trimmedStringParam = SearchParam
-  { parse: \raw -> case readStringParam_ Nothing Just raw of
+  { parse: \raw -> case stringScalar raw of
       Just s ->
         let
           t = trim s
@@ -86,25 +105,28 @@ trimmedStringParam = SearchParam
 -- | Integer search parameter (accepts both numbers and numeric strings such as `"2"`).
 intParam :: SearchParam Int
 intParam = SearchParam
-  { parse: \raw -> case readIntParam_ Nothing Just raw of
+  { parse: \raw -> case hush (safeFromWire raw) of
       Just n -> Just n
-      Nothing -> readRawString_ Nothing Just raw >>= (Int.fromString <<< trim)
+      Nothing -> rawString raw >>= (Int.fromString <<< trim)
   , serialize: Just <<< unsafeCoerce
   }
 
 -- | Finite floating-point search parameter (accepts numbers and strict numeric strings).
 numberParam :: SearchParam Number
 numberParam = SearchParam
-  { parse: readNumberParam_ Nothing Just
-  , serialize: \n -> if isFiniteNumber_ n then Just (unsafeCoerce n) else Nothing
+  { parse: \raw -> hush (safeFromWire raw) <|> do
+      str <- trim <$> rawString raw
+      let n = parseNumber_ str
+      if str /= "" && Number.isFinite n then Just n else Nothing
+  , serialize: \n -> if Number.isFinite n then Just (unsafeCoerce n) else Nothing
   }
 
 -- | Boolean search parameter (accepts booleans as well as `"true"` / `"false"`).
 booleanParam :: SearchParam Boolean
 booleanParam = SearchParam
-  { parse: \raw -> case readBooleanParam_ Nothing Just raw of
+  { parse: \raw -> case hush (safeFromWire raw) of
       Just b -> Just b
-      Nothing -> case readRawString_ Nothing Just raw of
+      Nothing -> case rawString raw of
         Just "true" -> Just true
         Just "false" -> Just false
         _ -> Nothing
@@ -114,7 +136,9 @@ booleanParam = SearchParam
 -- | Array of strings search parameter (coerces a single string to a 1-element array).
 stringArrayParam :: SearchParam (Array String)
 stringArrayParam = SearchParam
-  { parse: readStringArrayParam_ Nothing Just
+  { parse: \raw ->
+      if Foreign.isArray raw then traverse stringScalar (Foreign.unsafeFromForeign raw)
+      else Array.singleton <$> stringScalar raw
   , serialize: Just <<< unsafeCoerce
   }
 
@@ -137,7 +161,7 @@ viaParam encode decode (SearchParam p) = SearchParam
 -- | An optional search parameter: missing or invalid values become `Nothing`, and `Nothing` is omitted from the URL.
 optionalParam :: forall a. SearchParam a -> FieldCodec (Maybe a)
 optionalParam (SearchParam p) = FieldCodec
-  { parse: \raw -> if isMissing_ raw then Nothing else p.parse raw
+  { parse: \raw -> if isMissing raw then Nothing else p.parse raw
   , serialize: (_ >>= p.serialize)
   }
 
@@ -145,7 +169,7 @@ optionalParam (SearchParam p) = FieldCodec
 -- | and values equal to `defaultVal` are omitted from the URL to keep URLs clean.
 defaultedParam :: forall a. Eq a => a -> SearchParam a -> FieldCodec a
 defaultedParam defaultVal (SearchParam p) = FieldCodec
-  { parse: \raw -> if isMissing_ raw then defaultVal else fromMaybe defaultVal (p.parse raw)
+  { parse: \raw -> if isMissing raw then defaultVal else fromMaybe defaultVal (p.parse raw)
   , serialize: \v -> if v == defaultVal then Nothing else p.serialize v
   }
 
@@ -194,27 +218,15 @@ recordSearchCodec spec =
     entries = searchRecordEntries (Proxy :: Proxy rl) (unsafeCoerce spec)
   in
     { parse: parseRecord_ entries
-    , serialize: serializeRecord_ (isJust_) (fromJust_) entries
+    , serialize: \rec -> fromEntries_ (Array.mapMaybe (serializeField rec) entries)
     }
   where
-  isJust_ :: forall a. Maybe a -> Boolean
-  isJust_ = case _ of
-    Just _ -> true
-    Nothing -> false
+  serializeField rec { key, serialize } = do
+    value <- serialize (getField_ key (Foreign.unsafeToForeign rec))
+    pure { key, value }
 
-  fromJust_ :: forall a. Maybe a -> a
-  fromJust_ = case _ of
-    Just a -> a
-    Nothing -> unsafeCoerce unit
-
-foreign import isFiniteNumber_ :: Number -> Boolean
-foreign import isMissing_ :: Foreign -> Boolean
 foreign import getField_ :: forall a. String -> Foreign -> a
-foreign import readRawString_ :: Maybe String -> (String -> Maybe String) -> Foreign -> Maybe String
-foreign import readStringParam_ :: Maybe String -> (String -> Maybe String) -> Foreign -> Maybe String
-foreign import readIntParam_ :: Maybe Int -> (Int -> Maybe Int) -> Foreign -> Maybe Int
-foreign import readNumberParam_ :: Maybe Number -> (Number -> Maybe Number) -> Foreign -> Maybe Number
-foreign import readBooleanParam_ :: Maybe Boolean -> (Boolean -> Maybe Boolean) -> Foreign -> Maybe Boolean
-foreign import readStringArrayParam_ :: Maybe (Array String) -> (Array String -> Maybe (Array String)) -> Foreign -> Maybe (Array String)
+foreign import numberString_ :: Number -> String
+foreign import parseNumber_ :: String -> Number
 foreign import parseRecord_ :: forall r. Array SearchEntry -> Foreign -> Record r
-foreign import serializeRecord_ :: forall r. (Maybe Foreign -> Boolean) -> (Maybe Foreign -> Foreign) -> Array SearchEntry -> Record r -> Foreign
+foreign import fromEntries_ :: Array { key :: String, value :: Foreign } -> Foreign
