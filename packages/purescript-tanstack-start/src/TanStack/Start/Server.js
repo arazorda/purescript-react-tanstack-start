@@ -185,21 +185,6 @@ export function readApiRequestFormData_(mkLeft, mkRight, req) {
     .catch((err) => mkLeft(err && err.message ? String(err.message) : "Invalid FormData body"));
 }
 
-const isPublicError = Symbol.for("purescript-tanstack-start/public-error");
-const PUBLIC_ERRORS_KEY = Symbol.for("purescript-tanstack-start/public-errors");
-const publicErrors = (globalThis[PUBLIC_ERRORS_KEY] ??= new WeakSet());
-
-function isMarkedPublic(error) {
-  return Boolean(error && (publicErrors.has(error) || error[isPublicError]));
-}
-
-function markPublic(error) {
-  if (error && (typeof error === "object" || typeof error === "function")) {
-    publicErrors.add(error);
-  }
-  return error;
-}
-
 function assertPublicCacheHeaders(headers) {
   for (let i = 0; i < headers.length; i++) {
     if (String(headers[i].name).trim().toLowerCase() === "set-cookie") {
@@ -261,13 +246,10 @@ export function runPublicServerMToWirePromise_(
         }
         throw error;
       }
-      if (!(error instanceof Error) || isMarkedPublic(error)) throw error;
-      console.error(error);
-      if (isServerFnRpcRequest()) {
+      if (error instanceof Error && isServerFnRpcRequest()) {
         setResponseStatus(500);
       }
-      if (import.meta.env?.DEV) throw markPublic(error);
-      throw markPublic(new Error("Server error. The server log has the details."));
+      throw error;
     }
   })();
 }

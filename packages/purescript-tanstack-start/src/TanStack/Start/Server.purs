@@ -67,7 +67,7 @@ import TanStack.Router.Serializable (class Wire, WireValue, safeFromWire, toWire
 import TanStack.Start.Http (ApiRequest, ApiResponse, ApiResponseBody(..), CookieOptions, CustomStatusCode, HttpStatus(..), RawStream, SameSitePolicy(..), WebResponse, apiRequestBodyStream, apiRequestCookie, apiRequestCookies, apiRequestHeader, apiRequestHeaders, apiRequestMethod, apiRequestSearchParam, apiRequestSignal, apiRequestUrl, appendApiResponseHeader, bytesResponse, clearCookie, clearCookieWithOptions, customStatus, customStatusCode, defaultSecureCookieOptions, devCookieOptions, emptyResponse, htmlResponse, isSecureApiRequest, jsonRawResponse, jsonResponse, rawStream, rawTextStream, readWebResponseBytes, readWebResponseText, redirectResponse, sseResponse, statusCode, streamResponse, textResponse, toWebResponse, unwrapRawStream, webResponseBodyStream, webResponseHeader, webResponseHeaders, webResponseOk, webResponseSetCookies, webResponseStatus, withCookie, withCookieOptions, withResponseHeader) as Http
 import TanStack.Start.Http (ApiRequest, ApiResponse, CookieOptions, HttpStatus, RawCookieOptions, WebResponse, defaultSecureCookieOptions, encodeCookieOptions, statusCode, toWebResponse)
 import TanStack.Start.Middleware (RequestMiddlewareChain, noRequestMiddleware, toRawRequestMiddlewareArray)
-import TanStack.Start.ServerM (class MonadServer, PublicServerM, ServerM, unsafeMkServerM, unsafeRunPublicServerM, unsafeRunServerM)
+import TanStack.Start.ServerM (class MonadServer, PublicServerM, ServerM, hideErrors, unsafeMkServerM, unsafeRunPublicServerM, unsafeRunServerM)
 import Unsafe.Coerce (unsafeCoerce)
 import Web.XHR.FormData (FormData)
 
@@ -283,7 +283,7 @@ runPublicServerMToWirePromise
   -> PublicServerM a
   -> Effect (Promise WireValue)
 runPublicServerMToWirePromise cacheHeaders notFoundCacheHeaders action =
-  runEffectFn4 runPublicServerMToWirePromise_
+  hideErrors <$> runEffectFn4 runPublicServerMToWirePromise_
     (\value -> map toHeaderEntry (cacheHeaders value))
     (map toHeaderEntry notFoundCacheHeaders)
     toWire

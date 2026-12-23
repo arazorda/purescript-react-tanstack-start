@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { stripPureScriptCommentsAndStrings } from "./purs-lexer.js";
 
 /**
  * Walk upward from `from` to find the nearest Spago workspace root (`spago.yaml`
@@ -96,31 +97,8 @@ function walkPursFiles(dir, prefix = []) {
 
 // Keep tokens in comments and string literals out of convention detection.
 // Preserve newlines for top-level bindings and handle nested block comments.
-function routeSource(source) {
-  const token =
-    /--+(?![!#$%&*+./<=>?@\\^|~:-])[^\n]*|\{-|"""[\s\S]*?"{3,}|"(?:\\[\s\S]|[^"\\\n])*"|(?<![\w'])'(?:\\.|[^'\\\n])'/g;
-  let result = "";
-  let start = 0;
-  for (let match; (match = token.exec(source)); ) {
-    result += source.slice(start, match.index);
-    if (match[0] === "{-") {
-      const block = /\{-|-\}/g;
-      block.lastIndex = token.lastIndex;
-      let depth = 1;
-      while (depth) {
-        const delimiter = block.exec(source);
-        if (!delimiter) throw new Error("Unterminated PureScript comment");
-        depth += delimiter[0] === "{-" ? 1 : -1;
-      }
-      token.lastIndex = block.lastIndex;
-      result += source.slice(match.index, token.lastIndex).replace(/[^\n]/g, " ");
-    } else {
-      result += match[0].startsWith("--") ? " " : "0";
-    }
-    start = token.lastIndex;
-  }
-  return result + source.slice(start);
-}
+const routeSource = (source) =>
+  stripPureScriptCommentsAndStrings(source, { literalPlaceholder: "0", throwOnUnterminated: true });
 
 /**
  * Validate statically that a PureScript route module binds its own generated handle
@@ -164,32 +142,8 @@ export function validateRouteHandleBinding(srcText, route) {
 
 // Strip line comments, nested block comments, and multiline triple-quoted strings while keeping
 // single-line double-quoted string literals intact (so `--` inside `routePattern = "/a--b"` works).
-function stripCommentsKeepStrings(source) {
-  const token = /--+(?![!#$%&*+./<=>?@\\^|~:-])[^\n]*|\{-|"""[\s\S]*?"{3,}|"(?:\\.|[^"\\\n])*"/g;
-  let result = "";
-  let start = 0;
-  for (let match; (match = token.exec(source)); ) {
-    result += source.slice(start, match.index);
-    if (match[0] === "{-") {
-      const block = /\{-|-\}/g;
-      block.lastIndex = token.lastIndex;
-      let depth = 1;
-      while (depth > 0) {
-        const delimiter = block.exec(source);
-        if (!delimiter) throw new Error("Unterminated PureScript comment");
-        depth += delimiter[0] === "{-" ? 1 : -1;
-      }
-      token.lastIndex = block.lastIndex;
-      result += source.slice(match.index, token.lastIndex).replace(/[^\n]/g, " ");
-    } else if (match[0].startsWith('"""') || match[0].startsWith("--")) {
-      result += match[0].replace(/[^\n]/g, " ");
-    } else {
-      result += match[0];
-    }
-    start = token.lastIndex;
-  }
-  return result + source.slice(start);
-}
+const stripCommentsKeepStrings = (source) =>
+  stripPureScriptCommentsAndStrings(source, { keepStrings: true, throwOnUnterminated: true });
 
 function extractRoutePattern(rawSrc, filePath) {
   const cleaned = stripCommentsKeepStrings(rawSrc);
