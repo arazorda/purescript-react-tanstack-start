@@ -164,7 +164,7 @@ mkMode = component "Mode" \\initial -> React.do
   assert.match(refreshed, /const React_Basic_Hooks = \$refresh\.track\("Refreshed", \$hooks\)/);
   assert.match(refreshed, /setHooks\("Refreshed", "[^"]*component[^"]*useState[^"]*", \["React\.Basic\.Hooks"\]\)/);
   const shim = refreshShim(fs.readFileSync(path.join(tmp, "routes/_private/home.tsx"), "utf8"), "home.tsx").code;
-  assert.match(shim, /createElement\(\$refresh\.own\("home\.tsx:component", __psRoute\.component\)/);
+  assert.match(shim, /createElement\(\$refresh\.own\("home\.tsx:component", __ps(?:Route|View)\.component\)/);
   console.log("✓ refreshed");
 
   compile("OwnTypes", `

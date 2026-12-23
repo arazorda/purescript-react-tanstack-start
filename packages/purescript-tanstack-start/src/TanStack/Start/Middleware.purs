@@ -49,7 +49,8 @@ module TanStack.Start.Middleware
 
 import Prelude
 
-import Control.Promise (Promise, fromAff, toAff')
+import Control.Promise (Promise)
+import TanStack.Router.Promise (fromAff, toAff')
 import Data.Function.Uncurried (Fn2, runFn2)
 import Data.Maybe (Maybe)
 import Data.Nullable (Nullable, toMaybe)

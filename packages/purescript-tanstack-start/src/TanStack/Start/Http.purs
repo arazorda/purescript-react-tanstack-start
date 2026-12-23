@@ -61,7 +61,8 @@ module TanStack.Start.Http
 
 import Prelude
 
-import Control.Promise (Promise, toAffE)
+import Control.Promise (Promise)
+import TanStack.Router.Promise (toAffE)
 import Data.Array as Array
 import Data.ArrayBuffer.Types (Uint8Array)
 import Data.Either (Either(..))

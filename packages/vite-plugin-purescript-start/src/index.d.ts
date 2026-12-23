@@ -28,6 +28,12 @@ export interface PureScriptTanStackStartOptions {
    * When omitted, auto-discovers `styles.css` and `app.css` in `pursSrcDir`. Pass `[]` to disable.
    */
   stylesheets?: string[];
+  /**
+   * Split React, TanStack Router/Start, and Seroval into a separate `framework-*.js` vendor chunk
+   * on client builds for long-term browser caching across app deploys. Defaults to `true`.
+   * Automatically skipped if custom `rolldownOptions.output.codeSplitting` / `manualChunks` is configured.
+   */
+  vendorChunk?: boolean;
   /** Options forwarded to `@tanstack/react-start`'s `tanstackStart()` Vite plugin. */
   tanstackStart?: Omit<TanStackStartOptions, "srcDirectory">;
 }
@@ -79,6 +85,7 @@ export interface SyncPureScriptRoutesOptions {
   stylesheets?: string[];
   projectRoot?: string;
   pursOnly?: boolean;
+  splitLoader?: boolean;
 }
 
 export function purescriptTanStackStart(
@@ -112,6 +119,26 @@ export function transformPureScriptStart(
   id: string,
   options?: TransformPureScriptStartOptions
 ): { code: string; map: unknown } | null;
+
+export interface SplitPureScriptRouteModuleOptions {
+  part: "meta" | "view" | "loader";
+  splitNotFound?: boolean;
+  splitError?: boolean;
+  splitLoader?: boolean;
+  metaImportSpecifier?: string;
+}
+
+export function splitPureScriptRouteModule(
+  code: string,
+  id: string,
+  options?: SplitPureScriptRouteModuleOptions
+): { code: string; map: null } | null;
+
+export function annotateClientPureStartCalls(
+  code: string
+): { code: string; map: unknown } | null;
+
+export function isPureCompiledPureScriptModule(code: string): boolean;
 
 export function importProtection(
   folders: string[]

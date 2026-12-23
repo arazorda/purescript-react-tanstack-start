@@ -75,8 +75,67 @@ export function errorMessage(err) {
   return String(err);
 }
 
+function adaptBeforeLoad(fn) {
+  return (ctx) =>
+    fn({
+      params: ctx.params ?? {},
+      search: ctx.search,
+      context: ctx.context ?? {},
+      location: ctx.location,
+      signal: ctx.abortController ? ctx.abortController.signal : undefined,
+      preload: Boolean(ctx.preload),
+      cause: ctx.cause ?? "enter",
+      raw: ctx,
+    })();
+}
+
+function adaptLoaderDeps(fn) {
+  return ({ search }) => fn(search);
+}
+
+function adaptLoader(fn) {
+  return (ctx) =>
+    fn({
+      params: ctx.params ?? {},
+      deps: ctx.deps,
+      context: ctx.context ?? {},
+      location: ctx.location,
+      signal: ctx.abortController ? ctx.abortController.signal : undefined,
+      preload: Boolean(ctx.preload),
+      cause: ctx.cause ?? "enter",
+      raw: ctx,
+    })();
+}
+
+function adaptHead(fn) {
+  return (ctx) =>
+    fn({
+      params: ctx.params ?? {},
+      loaderData: ctx.loaderData === undefined ? null : ctx.loaderData,
+      context: ctx.match && ctx.match.context ? ctx.match.context : {},
+      raw: ctx,
+    })();
+}
+
+function adaptHeaders(fn) {
+  return (ctx) =>
+    fn({
+      params: ctx.params ?? {},
+      loaderData: ctx.loaderData === undefined ? null : ctx.loaderData,
+      context: ctx.match && ctx.match.context ? ctx.match.context : {},
+      raw: ctx,
+    });
+}
+
 export function makeRouteOptions_(spec) {
-  return spec;
+  return {
+    ...spec,
+    beforeLoad: spec.beforeLoad ? adaptBeforeLoad(spec.beforeLoad) : null,
+    loaderDeps: spec.loaderDeps ? adaptLoaderDeps(spec.loaderDeps) : null,
+    loader: spec.loader ? adaptLoader(spec.loader) : null,
+    head: spec.head ? adaptHead(spec.head) : null,
+    headers: spec.headers ? adaptHeaders(spec.headers) : null,
+  };
 }
 
 export function makeRouteView_(view) {

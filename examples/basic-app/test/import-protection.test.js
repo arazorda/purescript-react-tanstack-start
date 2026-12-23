@@ -65,3 +65,37 @@ it("allows purs-backend-es hoisted MonadServer helpers inside createPublicGetFn/
     expect(code).not.toContain("Server.Database");
   }
 });
+
+it("still fails client import protection when a Server.* module leaks into an auto-split single-file route's view", async () => {
+  const write = (file, text) => {
+    fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
+    fs.writeFileSync(path.join(root, file), text);
+  };
+  write("src/Routes/Root.purs", "route = defineRootRoute Routes.root {}");
+  write(
+    "src/Routes/Index.purs",
+    "route = defineRoute Routes.index defaultRoute { component = c, head = Just h }"
+  );
+  write("output-es/TanStack.Router.Route/index.js", "export const defaultRoute = {}; export const defineRoute = () => (cfg) => cfg;");
+  write("output-es/Generated.Routes/index.js", "export const index = {};");
+  write("output-es/Server.Db/index.js", 'export const secret = "LEAKED_DB_SECRET";');
+  write("output-es/Routes.Root/index.js", "export const route = { component: () => () => null };");
+  write(
+    "output-es/Routes.Index/index.js",
+    [
+      'import * as Server$dDb from "../Server.Db/index.js";',
+      'import * as Generated$dRoutes from "../Generated.Routes/index.js";',
+      'import * as TanStack$dRouter$dRoute from "../TanStack.Router.Route/index.js";',
+      'const route = TanStack$dRouter$dRoute.defineRoute(Generated$dRoutes.index)({',
+      '  ...TanStack$dRouter$dRoute.defaultRoute,',
+      '  head: () => () => ({ meta: [] }),',
+      '  component: () => () => Server$dDb.secret,',
+      '});',
+      'export { route };',
+    ].join("\n")
+  );
+
+  await expect(
+    build({ root, configFile: false, logLevel: "silent", plugins: [purescriptTanStackStart({ pursOutputDir: "output-es", autoBuild: false })] })
+  ).rejects.toThrow(/Server\.Db/);
+});

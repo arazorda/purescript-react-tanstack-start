@@ -21,7 +21,8 @@ module TanStack.Start.Testing
 
 import Prelude
 
-import Control.Promise (Promise, fromAff, toAffE)
+import Control.Promise (Promise)
+import TanStack.Router.Promise (fromAff, toAffE)
 import Data.ArrayBuffer.Types (Uint8Array)
 import Data.Maybe (Maybe(..))
 import Data.Nullable (Nullable, toNullable)

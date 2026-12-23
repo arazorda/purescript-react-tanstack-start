@@ -818,7 +818,7 @@ export function transformPureScriptStart(code, id, options = {}) {
         ms.overwrite(
           span.start,
           span.end,
-          `((__fn) => (a) => __tss_toAffE(() => __fn(a)))(createServerOnlyFn((a) => ${serverFnNs}.runServerMToPromise((${fnSrc})(a))()))`
+          `/* #__PURE__ */ ((__fn) => (a) => __tss_toAffE(() => __fn(a)))(createServerOnlyFn((a) => ${serverFnNs}.runServerMToPromise((${fnSrc})(a))()))`
         );
         transformed = true;
         return false;
@@ -839,7 +839,7 @@ export function transformPureScriptStart(code, id, options = {}) {
         ms.overwrite(
           span.start,
           span.end,
-          `((__fn) => (a) => () => __fn(a))(createClientOnlyFn((a) => (${fnSrc})(a)()))`
+          `/* #__PURE__ */ ((__fn) => (a) => () => __fn(a))(createClientOnlyFn((a) => (${fnSrc})(a)()))`
         );
         transformed = true;
         return false;
@@ -863,7 +863,7 @@ export function transformPureScriptStart(code, id, options = {}) {
         ms.overwrite(
           span.start,
           span.end,
-          `((__fn) => (a) => __tss_toAffE(() => __fn(a)))(createIsomorphicFn().server((a) => ${serverFnNs}.runServerMToPromise((${props.server})(a))()).client((a) => ${serverFnNs}.runClientAffMToPromise((${props.client})(a))()))`
+          `/* #__PURE__ */ ((__fn) => (a) => __tss_toAffE(() => __fn(a)))(createIsomorphicFn().server((a) => ${serverFnNs}.runServerMToPromise((${props.server})(a))()).client((a) => ${serverFnNs}.runClientAffMToPromise((${props.client})(a))()))`
         );
         transformed = true;
         return false;
@@ -983,7 +983,7 @@ export function transformPureScriptStart(code, id, options = {}) {
     const baseSpec = serverFnImportSpec || middlewareImportSpec;
     const promiseSpec = baseSpec.replace(
       /TanStack\.Start\.(ServerFn|Middleware)\/index\.js$/,
-      "Control.Promise/index.js"
+      "TanStack.Router.Promise/index.js"
     );
     imports.push(`import { toAffE as __tss_toAffE } from "${promiseSpec}";`);
   }
@@ -999,6 +999,130 @@ export function transformPureScriptStart(code, id, options = {}) {
     ms.prepend(`${imports.join("\n")}\n`);
   }
 
+  return {
+    code: ms.toString(),
+    map: ms.generateMap({ hires: true }),
+  };
+}
+
+const UNSAFE_TOP_LEVEL_RE =
+  /\b(?:unsafePerformEffect|Effect(?:\$d|_|\.)Unsafe|createContext|createServerRef)\b/;
+
+/**
+ * Whether a compiled PureScript `index.js` module is safe to mark with
+ * `moduleSideEffects: false` in client production builds so Rollup/Rolldown
+ * can drop unused PureScript modules and re-export barrels.
+ *
+ * Excludes `foreign*.js` (caller checks `basename === "index.js"`) and any
+ * module referencing `unsafePerformEffect` / `Effect.Unsafe` / `createContext` /
+ * `createServerRef`.
+ */
+export function isPureCompiledPureScriptModule(code) {
+  return !UNSAFE_TOP_LEVEL_RE.test(code);
+}
+
+const PURE_START_FACTORY_RE =
+  /\b(?:createServerFn|createMiddleware|createServerOnlyFn|createClientOnlyFn|createIsomorphicFn)\b/;
+
+function getChainRootIdentifier(node) {
+  let current = node;
+  while (current) {
+    if (current.type === "CallExpression") {
+      current = current.callee;
+      continue;
+    }
+    if (current.type === "MemberExpression") {
+      current = current.object;
+      continue;
+    }
+    break;
+  }
+  return current?.type === "Identifier" ? current.name : null;
+}
+
+/**
+ * Post-transform for client production builds (runs AFTER `@tanstack/start-plugin-core`).
+ *
+ * Wraps compiled client `createServerFn(...)...handler(createClientRpc(...))`,
+ * `createMiddleware(...)`, `createServerOnlyFn(...)`, `createClientOnlyFn(...)`,
+ * and `createIsomorphicFn(...)` top-level variable initializers in
+ * `/* #__PURE__ *\/ (() => (...))()` so Rollup/Rolldown can tree-shake unused
+ * server functions and middleware out of client bundles.
+ */
+export function annotateClientPureStartCalls(code) {
+  if (!PURE_START_FACTORY_RE.test(code) || !code.includes("@tanstack/react-start")) {
+    return null;
+  }
+
+  let ast;
+  try {
+    ast = parse(code, { sourceType: "module", plugins: ["importMeta"] });
+  } catch {
+    return null;
+  }
+
+  const startFactories = new Set();
+  for (const stmt of ast.program.body) {
+    if (stmt.type !== "ImportDeclaration") continue;
+    if (stmt.source.value !== "@tanstack/react-start") continue;
+    for (const spec of stmt.specifiers) {
+      if (spec.type !== "ImportSpecifier") continue;
+      const imported =
+        spec.imported.type === "Identifier" ? spec.imported.name : spec.imported.value;
+      if (
+        imported === "createServerFn" ||
+        imported === "createMiddleware" ||
+        imported === "createServerOnlyFn" ||
+        imported === "createClientOnlyFn" ||
+        imported === "createIsomorphicFn"
+      ) {
+        startFactories.add(spec.local.name);
+      }
+    }
+  }
+
+  if (startFactories.size === 0) return null;
+
+  const isPureStartInit = (init) => {
+    if (!init || init.type !== "CallExpression") return false;
+    const rootId = getChainRootIdentifier(init);
+    if (rootId && startFactories.has(rootId)) return true;
+    // Also match our 1-arg wrapper IIFE `((__fn) => ...)(createServerOnlyFn/ClientOnlyFn/IsomorphicFn(...))`
+    if (
+      init.callee.type === "ArrowFunctionExpression" &&
+      init.arguments.length === 1 &&
+      init.arguments[0].type === "CallExpression"
+    ) {
+      const innerRoot = getChainRootIdentifier(init.arguments[0]);
+      if (innerRoot && startFactories.has(innerRoot)) return true;
+    }
+    return false;
+  };
+
+  const ms = new MagicString(code);
+  let changed = false;
+
+  for (const stmt of ast.program.body) {
+    const varDecl =
+      stmt.type === "VariableDeclaration"
+        ? stmt
+        : stmt.type === "ExportNamedDeclaration" && stmt.declaration?.type === "VariableDeclaration"
+          ? stmt.declaration
+          : null;
+    if (!varDecl) continue;
+
+    for (const decl of varDecl.declarations) {
+      if (!decl.init || !isPureStartInit(decl.init)) continue;
+      ms.overwrite(
+        decl.init.start,
+        decl.init.end,
+        `/* #__PURE__ */ (() => (${code.slice(decl.init.start, decl.init.end)}))()`
+      );
+      changed = true;
+    }
+  }
+
+  if (!changed) return null;
   return {
     code: ms.toString(),
     map: ms.generateMap({ hires: true }),

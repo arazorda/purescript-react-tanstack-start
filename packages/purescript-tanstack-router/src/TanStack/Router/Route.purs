@@ -114,7 +114,7 @@ module TanStack.Router.Route
 
 import Prelude
 
-import Control.Promise (fromAff)
+import TanStack.Router.Promise (fromAff)
 import Data.Maybe (Maybe(..), maybe)
 import Data.Nullable (Nullable, toMaybe, toNullable)
 import Effect (Effect)

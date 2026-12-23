@@ -952,30 +952,93 @@ describe("purescript-react-tanstack-start E2E (production build)", () => {
     }
   });
 
-  it("genuinely code-splits route UIs (AboutPage, PostPage & ClientWidget absent from main index-*.js, present in lazy chunks)", () => {
+  it("genuinely code-splits route UIs (including single-file routes with loader/beforeLoad/headers) into lazy chunks", () => {
     const clientAssetsDir = path.join(appRoot, "dist/client/assets");
     const files = fs.readdirSync(clientAssetsDir).filter((f) => f.endsWith(".js"));
     const mainFile = files.find((f) => f.startsWith("index-"));
     const aboutFile = files.find((f) => f.startsWith("about-"));
     const postFile = files.find((f) => f.startsWith("_postId-"));
     const widgetFile = files.find((f) => f.startsWith("client-widget-"));
+    const indexRouteFile = files.find((f) => f.startsWith("routes-"));
+    const authLayoutFile = files.find((f) => f.startsWith("_authenticated-"));
+    const dashboardFile = files.find((f) => f.startsWith("dashboard-"));
 
     expect(mainFile).toBeTruthy();
     expect(aboutFile).toBeTruthy();
     expect(postFile).toBeTruthy();
     expect(widgetFile).toBeTruthy();
+    expect(indexRouteFile).toBeTruthy();
+    expect(authLayoutFile).toBeTruthy();
+    expect(dashboardFile).toBeTruthy();
 
     const mainCode = fs.readFileSync(path.join(clientAssetsDir, mainFile), "utf8");
     const aboutCode = fs.readFileSync(path.join(clientAssetsDir, aboutFile), "utf8");
     const postCode = fs.readFileSync(path.join(clientAssetsDir, postFile), "utf8");
     const widgetCode = fs.readFileSync(path.join(clientAssetsDir, widgetFile), "utf8");
+    const indexRouteCode = fs.readFileSync(path.join(clientAssetsDir, indexRouteFile), "utf8");
+    const authLayoutCode = fs.readFileSync(path.join(clientAssetsDir, authLayoutFile), "utf8");
+    const dashboardCode = fs.readFileSync(path.join(clientAssetsDir, dashboardFile), "utf8");
 
     expect(mainCode).not.toContain("About PureScript + TanStack Start");
     expect(mainCode).not.toContain("Route param postId:");
     expect(mainCode).not.toContain("Client-Only Selective SSR Route");
+    expect(mainCode).not.toContain("New note title...");
+    expect(mainCode).not.toContain("Pathless Layout Context");
+    expect(mainCode).not.toContain("Dashboard for ");
+
     expect(aboutCode).toContain("About PureScript + TanStack Start");
     expect(postCode).toContain("Route param postId:");
     expect(widgetCode).toContain("Client-Only Selective SSR Route");
+    expect(indexRouteCode).toContain("New note title...");
+    expect(authLayoutCode).toContain("Pathless Layout Context");
+    expect(dashboardCode).toContain("Dashboard for ");
+  });
+
+  it("tree-shakes unused server functions out of client bundles", () => {
+    const clientAssetsDir = path.join(appRoot, "dist/client/assets");
+    const clientCode = fs
+      .readdirSync(clientAssetsDir)
+      .filter((f) => f.endsWith(".js"))
+      .map((f) => fs.readFileSync(path.join(clientAssetsDir, f), "utf8"))
+      .join("\n");
+
+    const serverAssetsDir = path.join(appRoot, "dist/server/assets");
+    const fnChunk = fs
+      .readdirSync(serverAssetsDir)
+      .find((f) => f.startsWith("Functions.Notes-") && f.endsWith(".js"));
+    const serverFnCode = fs.readFileSync(path.join(serverAssetsDir, fnChunk), "utf8");
+    const idByName = new Map(
+      [...serverFnCode.matchAll(/id:\s*"([^"]+)",\s*name:\s*"([^"]+)"/g)].map(([, id, name]) => [name, id])
+    );
+
+    // Unused server functions (never imported by any client route) must be tree-shaken
+    for (const unused of [
+      "streamNoteLines",
+      "redirectToAboutFn",
+      "readServerEnvDemo",
+      "getPublicPostById",
+      "getPublicFailingFn",
+      "exportNotesJsonRaw",
+      "exportNotesCsv",
+      "addNote",
+    ]) {
+      const id = idByName.get(unused);
+      expect(id, `expected serverFn ${unused} in server manifest`).toBeTruthy();
+      expect(clientCode, `unused serverFn ${unused} should be tree-shaken from client`).not.toContain(id);
+    }
+
+    // Used server functions must remain present in client bundle
+    for (const used of ["getNotes", "getPostById", "getCurrentSession", "setDemoSessionCookie", "addNoteForm"]) {
+      const id = idByName.get(used);
+      expect(id, `expected serverFn ${used} in server manifest`).toBeTruthy();
+      expect(clientCode, `used serverFn ${used} should remain in client`).toContain(id);
+    }
+
+    // Separate cached framework vendor chunk (React + TanStack + Seroval) & stripped server-only headers
+    const files = fs.readdirSync(clientAssetsDir).filter((f) => f.endsWith(".js"));
+    expect(files.some((f) => f.startsWith("framework-"))).toBe(true);
+    expect(clientCode).not.toContain("private, no-store");
+    expect(clientCode).not.toContain("TypeMismatch");
   });
 
   it("auto-discovers src/styles.css via Vite ?url and injects a zero-FOUC stylesheet link in SSR <head>", async () => {

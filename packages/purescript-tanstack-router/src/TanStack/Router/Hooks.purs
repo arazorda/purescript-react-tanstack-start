@@ -67,7 +67,8 @@ module TanStack.Router.Hooks
 
 import Prelude
 
-import Control.Promise (Promise, toAffE)
+import Control.Promise (Promise)
+import TanStack.Router.Promise (toAffE)
 import Data.Function.Uncurried (Fn2, runFn2)
 import Data.Maybe (Maybe(..))
 import Data.Nullable (Nullable, toMaybe)

@@ -7,6 +7,13 @@ import { stripPureScriptCommentsAndStrings } from "./purs-lexer.js";
 const unchecked =
   /\bforeign\s+import\s+(?!data\b)\w+|\bTanStack\.(?:Router|Start)\.[A-Z][\w.]*|\bunsafe[A-Z]\w*|\bdefineStart(?:With)?\b/g;
 
+// Under purs-backend-es, `handler preventDefault \_ -> ...` / `handler stopPropagation \_ -> ...`
+// (and `const` callbacks) get beta-reduced and silently delete `preventDefault(x)` /
+// `stopPropagation(x)` because `EventFn` hides `unsafePerformEffect` behind a pure return value
+// that `_` discards.
+const droppedEventEffect =
+  /\b(?:[A-Z][\w']*\.)*handler\s+(?:\([^()]*\b(?:preventDefault|stopPropagation)\b[^()]*\)|(?:[A-Z][\w']*\.)*(?:preventDefault|stopPropagation))\s+(?:\$\s*)?(?:\(\s*)?(?:\\_\s*->|const\b)/g;
+
 const stripTextAndComments = (source) => stripPureScriptCommentsAndStrings(source);
 
 // In PureScript, `.field` after a lowercase identifier or closing delimiter (`cfg.unsafeMode`,
@@ -52,7 +59,16 @@ export function checkSources(folder, { generated, allow = [] }) {
       if (text.startsWith("defineStart")) {
         if (isStartEntry || isRecordFieldAccess(source, index)) continue;
       }
-      problems.push({ file, line: source.slice(0, index).split("\n").length, text });
+      problems.push({ file, line: source.slice(0, index).split("\n").length, text, kind: "unchecked" });
+    }
+    for (const { 0: text, index } of source.matchAll(droppedEventEffect)) {
+      if (isRecordFieldAccess(source, index)) continue;
+      problems.push({
+        file,
+        line: source.slice(0, index).split("\n").length,
+        text: text.replace(/\s+/g, " "),
+        kind: "droppedEventEffect",
+      });
     }
   }
   if (problems.length === 0) return;
@@ -61,6 +77,8 @@ export function checkSources(folder, { generated, allow = [] }) {
   const help = [
     problems.some(({ text }) => text.startsWith("TanStack.")) && "Import TanStack.Router and TanStack.Start instead of the modules under them.",
     problems.some(({ text }) => text.startsWith("defineStart")) && "Call defineStart / defineStartWith only in src/Start.purs so StartContext matches the active global middleware.",
+    problems.some(({ kind }) => kind === "droppedEventEffect") &&
+      "purs-backend-es drops React.Basic.DOM.Events.preventDefault / stopPropagation when the handler discards its argument (`\\_ ->` or `const`). Use `handler nativeEvent \\e -> do Web.Event.Event.preventDefault e ...` (or `TanStack.Start.formSubmit` for forms).",
     'Once you have reviewed a module, list it in the plugin\'s options: strict: { allow: ["My.Module", "Interop.*"] }.',
   ];
   const error = new Error(`Found code that the types can't check:\n${list}\n${help.filter(Boolean).join("\n")}`);

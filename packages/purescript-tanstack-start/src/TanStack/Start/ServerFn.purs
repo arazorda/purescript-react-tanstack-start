@@ -57,7 +57,8 @@ module TanStack.Start.ServerFn
 import Prelude
 
 import Control.Monad.Error.Class (try)
-import Control.Promise (Promise, fromAff, toAffE)
+import Control.Promise (Promise)
+import TanStack.Router.Promise (fromAff, toAffE)
 import Data.Either (Either(..))
 import Data.Function.Uncurried (Fn6, runFn6)
 import Data.Tuple (Tuple)

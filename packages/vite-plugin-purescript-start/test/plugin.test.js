@@ -12,7 +12,14 @@ import { runCli } from "../src/cli.js";
 import { checkSources } from "../src/strict.js";
 import { transformPureScriptStart } from "../src/transform.js";
 import { createServer } from "vite";
-import { importProtection, mergeImportProtection, purescriptTanStackStart } from "../src/index.js";
+import {
+  annotateClientPureStartCalls,
+  importProtection,
+  isPureCompiledPureScriptModule,
+  mergeImportProtection,
+  purescriptTanStackStart,
+  splitPureScriptRouteModule,
+} from "../src/index.js";
 
 describe("convention-based PureScript routes", () => {
   it("maps PureScript segment conventions (including Layout<Name>) to TanStack Router paths and IDs", () => {
@@ -131,7 +138,8 @@ describe("convention-based PureScript routes", () => {
       expect(customRouter).toContain("Router/index.js");
       expect(customRouter).toContain("notFoundMode: __opts.notFoundMode");
       expect(customRouter).toContain('typeof __psRouterOpts === "function"');
-      expect(customRouter).toContain('typeof window === "undefined" && __opts.ssrNonce');
+      expect(customRouter).toContain("import.meta.env.SSR && __opts.dehydrate");
+      expect(customRouter).toContain("import.meta.env.SSR && __opts.ssrNonce");
 
       expect(customRouter).toContain('["/about",false],["/",false],["/dashboard",false],["/api/health",true],["/posts/$postId",false]');
 
@@ -695,6 +703,260 @@ describe("route generation regressions", () => {
       expect(fs.readFileSync(manual, "utf8")).toBe("manual route");
     });
   });
+
+  it("prunes unused route hooks/components and emits ?purs-route=meta/view split imports for single-file routes", () => {
+    fixture(({ root, src, route, sync, shims }) => {
+      // Head-only single-file route: splits meta/view and emits ONLY head + component
+      route(
+        "Pricing",
+        `module Routes.Pricing where
+route = defineRoute Routes.pricing defaultRoute
+  { component = mkPage
+  , head = Just \\_ -> pure emptyHeadMeta
+  }
+`
+      );
+      // Route with static Just notFoundComponent + errorComponent + pendingComponent + postfix middleware
+      route(
+        "Account",
+        `module Routes.Account where
+route = defineRoute (restrictSSR SSRDataOnly Routes.account) defaultRoute
+  { component = mkPage
+  , loader = Just \\_ -> pure (Ok unit)
+  , pendingComponent = Just mkPending
+  , notFoundComponent = Just mkNotFound
+  , errorComponent = Just mkError
+  } # withServerMiddleware (singleRequestMiddleware mw)
+`
+      );
+      // Dynamic Maybe notFoundComponent stays spread-guarded on __psRoute (not split=nf)
+      route(
+        "DynamicNf",
+        `module Routes.DynamicNf where
+route = defineRoute Routes.dynamicNf defaultRoute
+  { component = mkPage
+  , loader = Just \\_ -> pure (Ok unit)
+  , notFoundComponent = maybeNf
+  }
+`
+      );
+      // Indirect helper route falls back conservatively to all hooks
+      route("Indirect", "module Routes.Indirect where\nroute = makeCustomRoute Routes.indirect\n");
+
+      sync();
+
+      const pricingShim = fs.readFileSync(path.join(shims, "pricing.tsx"), "utf8");
+      expect(pricingShim).toContain('Routes.Pricing/index.js?purs-route=meta"');
+      expect(pricingShim).toContain('Routes.Pricing/index.js?purs-route=view"');
+      expect(pricingShim).toContain("React.createElement(__psView.component(), null)");
+      expect(pricingShim).toContain("head: __psRoute.head,");
+      expect(pricingShim).not.toContain("__psRoute.loader");
+      expect(pricingShim).not.toContain("__psRoute.beforeLoad");
+      expect(pricingShim).not.toContain("__psRoute.headers");
+      expect(pricingShim).not.toContain("PendingComponent");
+      expect(pricingShim).not.toContain("NotFoundComponent");
+      expect(pricingShim).not.toContain("ErrorComponent");
+
+      const accountShim = fs.readFileSync(path.join(shims, "account.tsx"), "utf8");
+      expect(accountShim).toContain('Routes.Account/index.js?purs-route=meta&split=nf,err"');
+      expect(accountShim).toContain('Routes.Account/index.js?purs-route=view&split=nf,err"');
+      expect(accountShim).toContain('ssr: "data-only",');
+      expect(accountShim).toContain("notFoundComponent: NotFoundComponent,");
+      expect(accountShim).toContain("errorComponent: ErrorComponent,");
+      expect(accountShim).toContain("__psView.notFoundComponent");
+      expect(accountShim).toContain("__psView.errorComponent");
+      // pendingComponent stays on __psRoute so defaultCodeSplitGroupings never pulls __psView into entry
+      expect(accountShim).toContain("pendingComponent: PendingComponent,");
+      expect(accountShim).toContain("__psRoute.pendingComponent");
+      expect(accountShim).toContain("__psRoute.serverMiddleware");
+
+      const dynShim = fs.readFileSync(path.join(shims, "dynamic-nf.tsx"), "utf8");
+      expect(dynShim).toContain('Routes.DynamicNf/index.js?purs-route=meta"');
+      expect(dynShim).toContain("...(__psRoute.notFoundComponent ? { notFoundComponent: NotFoundComponent } : {}),");
+      expect(dynShim).toContain("__psRoute.notFoundComponent");
+
+      const indirectShim = fs.readFileSync(path.join(shims, "indirect.tsx"), "utf8");
+      expect(indirectShim).toContain("__psRoute.loader");
+      expect(indirectShim).toContain("__psRoute.beforeLoad");
+      expect(indirectShim).toContain("__psRoute.head");
+      expect(indirectShim).toContain("__psRoute.headers");
+      expect(indirectShim).toContain("PendingComponent");
+
+      // Opt-in splitLoader emits ?purs-route=loader and RouteLoader for routes with static Just loader
+      syncPureScriptRoutes({
+        pursSrcDir: src,
+        pursOutputDir: path.join(root, "output"),
+        shimRoutesDir: shims,
+        splitLoader: true,
+      });
+      const accountSplitLoaderShim = fs.readFileSync(path.join(shims, "account.tsx"), "utf8");
+      expect(accountSplitLoaderShim).toContain('Routes.Account/index.js?purs-route=meta&split=nf,err,loader"');
+      expect(accountSplitLoaderShim).toContain('Routes.Account/index.js?purs-route=view&split=nf,err,loader"');
+      expect(accountSplitLoaderShim).toContain('Routes.Account/index.js?purs-route=loader&split=nf,err,loader"');
+      expect(accountSplitLoaderShim).toContain("function RouteLoader(ctx)");
+      expect(accountSplitLoaderShim).toContain("loader: RouteLoader,");
+    });
+  });
+});
+
+describe("single-file route AST splitting & client tree-shaking", () => {
+  it("splits purs-backend-es route into minimal meta and view modules without duplicating shared bindings", () => {
+    const src = `
+import * as Data$dMaybe from "../Data.Maybe/index.js";
+import * as Foreign$dObject from "../Foreign.Object/index.js";
+import * as Generated$dRoutes from "../Generated.Routes/index.js";
+import * as Heavy$dCharts from "../Heavy.Charts/index.js";
+import * as Loader$dApi from "../Functions.Stats/index.js";
+import * as Server$dMeta from "../Functions.Meta/index.js";
+import * as TanStack$dRouter$dRoute from "../TanStack.Router.Route/index.js";
+import * as TanStack$dRouter$dSerializable from "../TanStack.Router.Serializable/index.js";
+const sharedWire = /* #__PURE__ */ TanStack$dRouter$dSerializable.wireRecord()();
+const metaOnlyHelper = () => Server$dMeta.loadTitle();
+const loaderOnlyHelper = () => Loader$dApi.fetchStats();
+const viewOnlyChart = () => Heavy$dCharts.renderChart();
+const component = api => () => viewOnlyChart(api);
+const route = /* #__PURE__ */ TanStack$dRouter$dRoute.defineRoute(sharedWire)(TanStack$dRouter$dSerializable.wireUnit)(sharedWire)(Generated$dRoutes.stats)({
+  ...TanStack$dRouter$dRoute.defaultRoute,
+  component,
+  loader: Data$dMaybe.$Maybe("Just", loaderOnlyHelper),
+  head: Data$dMaybe.$Maybe("Just", metaOnlyHelper),
+  headers: Data$dMaybe.$Maybe("Just", () => Foreign$dObject.singleton("Cache-Control")("private, no-store"))
+});
+export { component, loaderOnlyHelper, metaOnlyHelper, route, sharedWire, viewOnlyChart };
+`;
+
+    const meta = splitPureScriptRouteModule(src, "/app/output-es/Routes.Stats/index.js?purs-route=meta", {
+      part: "meta",
+    });
+    const view = splitPureScriptRouteModule(src, "/app/output-es/Routes.Stats/index.js?purs-route=view", {
+      part: "view",
+    });
+
+    expect(meta).not.toBeNull();
+    expect(view).not.toBeNull();
+
+    // Meta drops UI-only bindings & imports AND server-only `headers` (+ Foreign.Object), exports sharedWire once
+    expect(meta.code).not.toContain("Heavy.Charts");
+    expect(meta.code).not.toContain("viewOnlyChart");
+    expect(meta.code).not.toContain("Foreign.Object");
+    expect(meta.code).not.toContain("private, no-store");
+    expect(meta.code).toContain("component: () => () => null");
+    expect(meta.code).toContain("metaOnlyHelper");
+    expect(meta.code).toContain("export { route, sharedWire as __psShared_sharedWire };");
+
+    // View imports sharedWire from meta, drops meta-only & server-only bindings & imports, and exports view
+    expect(view.code).toContain('import { __psShared_sharedWire as sharedWire } from "./index.js?purs-route=meta";');
+    expect(view.code).toContain("Heavy.Charts");
+    expect(view.code).toContain("viewOnlyChart");
+    expect(view.code).not.toContain("Functions.Meta");
+    expect(view.code).not.toContain("metaOnlyHelper");
+    expect(view.code).not.toContain("Foreign.Object");
+    expect(view.code).toContain("export { __psView as view };");
+
+    // Opt-in splitLoader separates `loader` into its own `?purs-route=loader` chunk
+    const metaSplitLdr = splitPureScriptRouteModule(
+      src,
+      "/app/output-es/Routes.Stats/index.js?purs-route=meta&split=loader",
+      { part: "meta", splitLoader: true }
+    );
+    const loaderSplit = splitPureScriptRouteModule(
+      src,
+      "/app/output-es/Routes.Stats/index.js?purs-route=loader&split=loader",
+      { part: "loader", splitLoader: true }
+    );
+    expect(metaSplitLdr.code).not.toContain("Functions.Stats");
+    expect(metaSplitLdr.code).not.toContain("loaderOnlyHelper");
+    expect(loaderSplit.code).toContain('import { __psShared_sharedWire as sharedWire } from "./index.js?purs-route=meta&split=loader";');
+    expect(loaderSplit.code).toContain("Functions.Stats");
+    expect(loaderSplit.code).toContain("loaderOnlyHelper");
+    expect(loaderSplit.code).not.toContain("Heavy.Charts");
+    expect(loaderSplit.code).not.toContain("Functions.Meta");
+    expect(loaderSplit.code).toContain("export { __psLoader as loader };");
+  });
+
+  it("splits plain purs routes with IIFE + withServerMiddleware + layout routes + hoisted createServerFn partials", () => {
+    const src = `
+import * as Data_Maybe from "../Data.Maybe/index.js";
+import * as Generated_Routes from "../Generated.Routes/index.js";
+import * as React_Basic_DOM from "../React.Basic.DOM/index.js";
+import * as Server_Secret from "../Server.Secret/index.js";
+import * as TanStack_Router_Route from "../TanStack.Router.Route/index.js";
+import * as TanStack_Start_Middleware from "../TanStack.Start.Middleware/index.js";
+import * as TanStack_Start_ServerFn from "../TanStack.Start.ServerFn/index.js";
+var createServerFn = TanStack_Start_ServerFn.createServerFn(TanStack_Start_ServerFn.isHttpMethodGET);
+var metaFn = createServerFn(wireStr)(TanStack_Start_ServerFn.GET)({ handler: Server_Secret.readMeta });
+var viewFn = createServerFn(wireStr)(TanStack_Start_ServerFn.GET)({ handler: Server_Secret.readView });
+var mw = TanStack_Start_Middleware.createRequestMiddleware({ server: Server_Secret.check });
+var mkNotFound = function () { return React_Basic_DOM.text("404"); };
+var route = /* #__PURE__ */ (function () {
+  return TanStack_Start_Middleware.withServerMiddleware(mw)(
+    TanStack_Router_Route.defineLayoutRoute(Generated_Routes.layoutApp)({
+      beforeLoad: metaFn,
+      component: function (api) { return function () { return viewFn(React_Basic_DOM.text("Hi")); }; },
+      notFoundComponent: new Data_Maybe.Just(mkNotFound)
+    })
+  );
+})();
+export { route };
+`;
+
+    const meta = splitPureScriptRouteModule(src, "/app/output/Routes.LayoutApp/index.js?purs-route=meta&split=nf", {
+      part: "meta",
+      splitNotFound: true,
+    });
+    const view = splitPureScriptRouteModule(src, "/app/output/Routes.LayoutApp/index.js?purs-route=view&split=nf", {
+      part: "view",
+      splitNotFound: true,
+    });
+
+    expect(meta).not.toBeNull();
+    expect(view).not.toBeNull();
+
+    // Hoisted createServerFn partial stays local to each side (never exported as __psShared_)
+    expect(meta.code).toContain("var createServerFn =");
+    expect(meta.code).not.toContain("__psShared_createServerFn");
+    expect(meta.code).toContain("withServerMiddleware");
+    expect(meta.code).not.toContain("React.Basic.DOM");
+    expect(meta.code).not.toContain("mkNotFound");
+    expect(meta.code).toContain("notFoundComponent: TanStack_Router_Route.defaultLayoutRoute.notFoundComponent");
+
+    expect(view.code).toContain("var createServerFn =");
+    expect(view.code).toContain("...TanStack_Router_Route.defaultLayoutRoute");
+    expect(view.code).toContain("mkNotFound");
+    expect(view.code).not.toContain("withServerMiddleware");
+    expect(view.code).not.toContain("metaFn");
+    expect(view.code).not.toContain("var mw =");
+
+    // Non-literal / indirect route returns null so caller falls back safely
+    expect(
+      splitPureScriptRouteModule(
+        'import * as R from "../TanStack.Router.Route/index.js";\nexport const route = customHelper(R.defaultRoute);',
+        "/app/output/Routes.Indirect/index.js?purs-route=meta",
+        { part: "meta" }
+      )
+    ).toBeNull();
+  });
+
+  it("annotates compiled client Start factories with /* #__PURE__ */ and classifies pure PureScript modules", () => {
+    const compiledClient = `
+import { createClientRpc } from "@tanstack/react-start/client-rpc";
+import { createServerFn, createMiddleware } from "@tanstack/react-start";
+const mw = createMiddleware({ type: "function" });
+const getItems = createServerFn({ method: "GET" }).middleware([mw]).handler(createClientRpc("id-1"));
+const sideEffect = globalThis.registerSomething();
+export { getItems, mw, sideEffect };
+`;
+    const out = annotateClientPureStartCalls(compiledClient);
+    expect(out).not.toBeNull();
+    expect(out.code).toContain('const mw = /* #__PURE__ */ (() => (createMiddleware({ type: "function" })))();');
+    expect(out.code).toContain('const getItems = /* #__PURE__ */ (() => (createServerFn({ method: "GET" }).middleware([mw]).handler(createClientRpc("id-1"))))();');
+    expect(out.code).toContain("const sideEffect = globalThis.registerSomething();");
+
+    expect(isPureCompiledPureScriptModule("export const x = 1;")).toBe(true);
+    expect(isPureCompiledPureScriptModule("import * as Effect$dUnsafe from '../Effect.Unsafe/index.js';")).toBe(false);
+    expect(isPureCompiledPureScriptModule("const c = unsafePerformEffect(foo);")).toBe(false);
+    expect(isPureCompiledPureScriptModule("const ctx = createContext(null);")).toBe(false);
+  });
 });
 
 describe("strict", () => {
@@ -763,6 +1025,32 @@ describe("strict", () => {
       expect(() => checkSources(startDir, {})).not.toThrow();
     } finally {
       fs.rmSync(startDir, { recursive: true, force: true });
+    }
+  });
+
+  it("catches React.Basic.DOM.Events preventDefault/stopPropagation dropped by purs-backend-es", () => {
+    for (const bad of [
+      "onSubmit = handler preventDefault \\_ -> submit",
+      "onClick = handler stopPropagation \\_ -> click",
+      "onSubmit = E.handler DE.preventDefault $ \\_ -> submit",
+      "onSubmit = handler preventDefault (const submit)",
+      "onClick = handler (DE.preventDefault >>> DE.stopPropagation) \\_ -> click",
+      "onSubmit = handler\n  preventDefault\n  \\_ -> submit",
+    ]) {
+      const source = `module My.Form where\n${bad}\n`;
+      expect(() => check(source)).toThrow(/purs-backend-es drops React\.Basic\.DOM\.Events\.preventDefault/);
+      expect(() => check(source, { allow: ["My.Form"] })).not.toThrow();
+    }
+
+    // Safe patterns MUST NOT be flagged
+    for (const ok of [
+      "onSubmit = handler nativeEvent \\e -> do Event.preventDefault e\n  submit",
+      "onChange = handler (preventDefault >>> targetValue) \\v -> setVal v",
+      "-- handler preventDefault \\_ -> submit",
+      'doc = "handler preventDefault \\_ -> submit"',
+      "custom = obj.handler preventDefault \\_ -> submit",
+    ]) {
+      expect(() => check(`module My.Form where\n${ok}\n`)).not.toThrow();
     }
   });
 });

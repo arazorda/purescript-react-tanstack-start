@@ -37,7 +37,8 @@ module TanStack.Router.Serializable
 import Prelude
 
 import Control.Lazy (class Lazy)
-import Control.Promise (Promise, fromAff, toAffE)
+import Control.Promise (Promise)
+import TanStack.Router.Promise (fromAff, toAffE)
 import Data.Array as Array
 import Data.Array.NonEmpty (NonEmptyArray)
 import Data.Array.NonEmpty as NEA

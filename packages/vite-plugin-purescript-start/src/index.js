@@ -10,7 +10,13 @@ import {
   syncPureScriptRoutes,
   validateRouteHandleBinding,
 } from "./routes.js";
-import { transformPureScriptStart } from "./transform.js";
+import {
+  annotateClientPureStartCalls,
+  isPureCompiledPureScriptModule,
+  transformPureScriptStart,
+} from "./transform.js";
+import { splitPureScriptRouteModule } from "./route-split.js";
+import { normalizePath } from "vite";
 import { tanstackStart as tanstackStartPlugin } from "@tanstack/react-start/plugin/vite";
 
 export {
@@ -18,6 +24,9 @@ export {
   syncPureScriptRoutes,
   validateRouteHandleBinding,
   transformPureScriptStart,
+  splitPureScriptRouteModule,
+  annotateClientPureStartCalls,
+  isPureCompiledPureScriptModule,
 };
 
 const folderPattern = (folder) => {
@@ -72,6 +81,16 @@ const isSkipBuildEnv = () => {
  * `strict` stops code that the types can't check: `unsafe` functions, `foreign import`, and
  * the internal modules of this library. `strict: { allow: ["My.Module"] }` skips a module.
  */
+// Pure framework runtime packages that do NOT import `#tanstack-router-entry`
+// (excluding `@tanstack/react-start` and `@tanstack/start-*` which depend on app entry modules).
+const FRAMEWORK_VENDOR_RE =
+  /[\\/]node_modules[\\/](?:react|react-dom|scheduler|use-sync-external-store|@tanstack[\\/](?:react-router|router-core|history)|seroval|seroval-plugins)[\\/]/;
+
+function hasLoaderCodeSplitting(tanstackStart) {
+  const defaultBehavior = tanstackStart?.router?.codeSplittingOptions?.defaultBehavior;
+  return Array.isArray(defaultBehavior) && defaultBehavior.some((group) => Array.isArray(group) && group.includes("loader"));
+}
+
 export function purescriptTanStackStart(options = {}) {
   const {
     pursSrcDir = "src",
@@ -82,8 +101,10 @@ export function purescriptTanStackStart(options = {}) {
     buildCommand,
     strict = true,
     stylesheets,
+    vendorChunk = true,
     tanstackStart = {},
   } = options;
+  const splitLoader = hasLoaderCodeSplitting(tanstackStart);
 
   if (buildCommand !== undefined && (typeof buildCommand !== "string" || !buildCommand.trim())) {
     throw new Error("[vite-plugin-purescript-start] buildCommand must be a non-empty string");
@@ -121,6 +142,7 @@ export function purescriptTanStackStart(options = {}) {
       stylesheets,
       projectRoot: paths.root,
       pursOnly,
+      splitLoader,
     });
 
   const check = () => {
@@ -141,6 +163,34 @@ export function purescriptTanStackStart(options = {}) {
   };
 
   const dev = createDevServer({ paths: () => paths, spagoPackage, autoBuild, sync, check });
+  const transformedClientStartFiles = new Set();
+
+  const isWithinOutput = (file) => {
+    if (!paths?.output) return false;
+    const normOutput = normalizePath(paths.output);
+    return normalizePath(file).startsWith(`${normOutput}/`);
+  };
+
+  const isClientEnv = (env, id) =>
+    !id.includes("tss-serverfn-split") &&
+    (env?.config?.consumer === "client" || env?.name === "client");
+
+  const parseRouteSplitQuery = (id) => {
+    const qIdx = id.indexOf("?");
+    if (qIdx === -1) return null;
+    const params = new URLSearchParams(id.slice(qIdx + 1));
+    const part = params.get("purs-route");
+    if (part !== "meta" && part !== "view" && part !== "loader") return null;
+    const splitRaw = params.get("split") || "";
+    const splitParts = new Set(splitRaw.split(",").filter(Boolean));
+    return {
+      baseFile: id.slice(0, qIdx),
+      part,
+      splitNotFound: splitParts.has("nf"),
+      splitError: splitParts.has("err"),
+      splitLoader: splitParts.has("loader"),
+    };
+  };
 
   const plugin = {
     name: "vite-plugin-purescript-start",
@@ -153,6 +203,32 @@ export function purescriptTanStackStart(options = {}) {
       sync();
       check();
       build();
+    },
+
+    configEnvironment(name, envConfig) {
+      if (!vendorChunk || name !== "client") return;
+      const out = envConfig?.build?.rolldownOptions?.output ?? envConfig?.build?.rollupOptions?.output;
+      const hasCustomChunking =
+        Array.isArray(out) ||
+        Boolean(out?.codeSplitting !== undefined || out?.manualChunks || out?.advancedChunks);
+      if (hasCustomChunking) return;
+      return {
+        build: {
+          rolldownOptions: {
+            output: {
+              codeSplitting: {
+                groups: [
+                  {
+                    name: "framework",
+                    test: FRAMEWORK_VENDOR_RE,
+                    priority: 20,
+                  },
+                ],
+              },
+            },
+          },
+        },
+      };
     },
 
     configureServer(server) {
@@ -179,17 +255,80 @@ export function purescriptTanStackStart(options = {}) {
 
     hotUpdate: (update) => dev.hotUpdate(update),
 
+    load(id) {
+      const routeSplit = parseRouteSplitQuery(id);
+      if (!routeSplit) return null;
+      const { baseFile, part, splitNotFound, splitError, splitLoader: partSplitLoader } = routeSplit;
+      const fallbackExport =
+        part === "meta"
+          ? `export { route } from ${JSON.stringify(baseFile)};\n`
+          : part === "loader"
+            ? `export { route as loader } from ${JSON.stringify(baseFile)};\n`
+            : `export { route as view } from ${JSON.stringify(baseFile)};\n`;
+
+      // Only split in client production builds; SSR and dev keep the single canonical
+      // module intact so SSR, HMR, and Fast Refresh remain untouched.
+      if (this.environment?.mode !== "build" || !isClientEnv(this.environment, id)) {
+        return fallbackExport;
+      }
+
+      if (!fs.existsSync(baseFile)) return fallbackExport;
+      const rawCode = fs.readFileSync(baseFile, "utf8");
+      const splitResult = splitPureScriptRouteModule(rawCode, id, {
+        part,
+        splitNotFound,
+        splitError,
+        splitLoader: partSplitLoader,
+      });
+      if (!splitResult) return fallbackExport;
+      return {
+        ...splitResult,
+        moduleSideEffects: isPureCompiledPureScriptModule(splitResult.code) ? false : undefined,
+      };
+    },
+
     transform(code, id) {
       const file = id.split("?")[0];
       if (!file.endsWith(".js")) return null;
       if (this.environment.mode === "dev") dev.load(this.environment.name, file, code);
-      const isClient =
-        !id.includes("tss-serverfn-split") &&
-        (this.environment?.config?.consumer === "client" || this.environment?.name === "client");
-      return transformPureScriptStart(code, file, {
+      const isClient = isClientEnv(this.environment, id);
+      const transformed = transformPureScriptStart(code, file, {
         isClient,
         coreFnDir: paths?.coreFnOutput,
       });
+
+      if (transformed && isClient && this.environment?.mode === "build") {
+        transformedClientStartFiles.add(id);
+      }
+
+      // Mark pure compiled PureScript `index.js` modules with `moduleSideEffects: false`
+      // in client production builds so Rollup/Rolldown drops unused modules & re-export barrels.
+      const pureModule =
+        this.environment?.mode === "build" &&
+        isClient &&
+        isWithinOutput(file) &&
+        path.basename(file) === "index.js" &&
+        isPureCompiledPureScriptModule(transformed ? transformed.code : code);
+
+      if (transformed) {
+        return pureModule ? { ...transformed, moduleSideEffects: false } : transformed;
+      }
+      if (pureModule) {
+        return { code, map: null, moduleSideEffects: false };
+      }
+      return null;
+    },
+  };
+
+  const clientPureAnnotatePlugin = {
+    name: "vite-plugin-purescript-start:client-pure-annotations",
+    apply: "build",
+    enforce: "post",
+    applyToEnvironment: (environment) =>
+      environment.config?.consumer === "client" || environment.name === "client",
+    transform(code, id) {
+      if (!transformedClientStartFiles.has(id)) return null;
+      return annotateClientPureStartCalls(code);
     },
   };
 
@@ -203,5 +342,6 @@ export function purescriptTanStackStart(options = {}) {
       srcDirectory: generatedDir,
       importProtection: mergeImportProtection(baseProtection, tanstackStart.importProtection),
     }),
+    clientPureAnnotatePlugin,
   ];
 }
