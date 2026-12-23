@@ -1,5 +1,6 @@
 import * as React from "react";
-import { isRedirect, isNotFound, useRouter } from "@tanstack/react-router";
+import { isRedirect, isNotFound } from "@tanstack/react-router";
+import { useServerFn as useTanStackServerFn } from "@tanstack/react-start";
 
 const REDIRECT_TAG = "__psRedirectSignal";
 const NOT_FOUND_TAG = "__psNotFoundSignal";
@@ -72,36 +73,62 @@ export function invokeRawServerFn_(fn, data, opts) {
   })();
 }
 
-// Safe React hook replacement for `@tanstack/react-start`'s `useServerFn`:
-// When a server function redirects, triggers `router.navigate(...)` AND throws
-// a tagged redirect signal so PureScript returns `Left (RedirectError raw)`
+// Thin wrapper around `@tanstack/react-start`'s `useServerFn`:
+// Lets TanStack Start perform redirect navigation using its own router internals,
+// while throwing a tagged redirect signal so PureScript returns `Left (RedirectError raw)`
 // instead of passing `undefined` into `fromWire`.
 export function useServerFnSafe_(serverFn) {
-  const router = useRouter();
-  return React.useCallback(
+  const redirectsByArgRef = React.useRef(null);
+  if (!redirectsByArgRef.current) redirectsByArgRef.current = new WeakMap();
+  const lastRedirectRef = React.useRef(null);
+
+  const intercepted = React.useCallback(
     async (...args) => {
+      const key = args[0] && typeof args[0] === "object" ? args[0] : null;
+      if (key) redirectsByArgRef.current.delete(key);
+      else lastRedirectRef.current = null;
       try {
         const res = await serverFn(...args);
-        if (isRedirect(res)) throw res;
+        if (isRedirect(res)) {
+          if (key) redirectsByArgRef.current.set(key, res);
+          else lastRedirectRef.current = res;
+          throw res;
+        }
         if (isNotFound(res)) throw res;
         return res;
       } catch (err) {
         if (isRedirect(err)) {
-          if (err && err.options && router && router.stores && router.stores.location) {
-            err.options._fromLocation = router.stores.location.get();
-          }
-          if (router && typeof router.resolveRedirect === "function") {
-            await router.navigate(router.resolveRedirect(err).options);
-          }
-          wrapRouterSignal(err);
-        }
-        if (isNotFound(err)) {
-          wrapRouterSignal(err);
+          if (key) redirectsByArgRef.current.set(key, err);
+          else lastRedirectRef.current = err;
         }
         throw err;
       }
     },
-    [router, serverFn]
+    [serverFn]
+  );
+
+  const upstream = useTanStackServerFn(intercepted);
+
+  return React.useCallback(
+    async (...args) => {
+      const key = args[0] && typeof args[0] === "object" ? args[0] : null;
+      try {
+        const res = await upstream(...args);
+        const redir = key ? redirectsByArgRef.current.get(key) : lastRedirectRef.current;
+        if (redir) {
+          if (key) redirectsByArgRef.current.delete(key);
+          else lastRedirectRef.current = null;
+          wrapRouterSignal(redir);
+        }
+        return res;
+      } catch (err) {
+        if (key) redirectsByArgRef.current.delete(key);
+        else lastRedirectRef.current = null;
+        if (isNotFound(err)) wrapRouterSignal(err);
+        throw err;
+      }
+    },
+    [upstream]
   );
 }
 

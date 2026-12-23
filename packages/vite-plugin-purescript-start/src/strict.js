@@ -2,40 +2,12 @@
 // compilers inline these functions.
 import fs from "node:fs";
 import path from "node:path";
+import { stripPureScriptCommentsAndStrings } from "./purs-lexer.js";
 
 const unchecked =
   /\bforeign\s+import\s+(?!data\b)\w+|\bTanStack\.(?:Router|Start)\.[A-Z][\w.]*|\bunsafe[A-Z]\w*|\bdefineStart(?:With)?\b/g;
 
-// Strip comments (including nested block comments) and string/char literals while preserving
-// newlines so line numbers stay accurate. Single-line `"..."` strings cannot span raw newlines
-// without `\` continuations, preventing unterminated/commented quotes from hiding live code.
-function stripTextAndComments(source) {
-  const token =
-    /--+(?![!#$%&*+./<=>?@\\^|~:-])[^\n]*|\{-|"""[\s\S]*?"{3,}|"(?:\\[\s\S]|[^"\\\n])*"|(?<![\w'])'(?:\\.|[^'\\\n])'/g;
-  let result = "";
-  let start = 0;
-  for (let match; (match = token.exec(source)); ) {
-    result += source.slice(start, match.index);
-    if (match[0] === "{-") {
-      const block = /\{-|-\}/g;
-      block.lastIndex = token.lastIndex;
-      let depth = 1;
-      while (depth > 0) {
-        const delimiter = block.exec(source);
-        if (!delimiter) {
-          return result + source.slice(match.index);
-        }
-        depth += delimiter[0] === "{-" ? 1 : -1;
-      }
-      token.lastIndex = block.lastIndex;
-      result += source.slice(match.index, token.lastIndex).replace(/[^\n]/g, " ");
-    } else {
-      result += match[0].replace(/[^\n]/g, " ");
-    }
-    start = token.lastIndex;
-  }
-  return result + source.slice(start);
-}
+const stripTextAndComments = (source) => stripPureScriptCommentsAndStrings(source);
 
 // In PureScript, `.field` after a lowercase identifier or closing delimiter (`cfg.unsafeMode`,
 // `(f x).unsafeMode`, `_.unsafeMode`) is record access, whereas `.fn` after a capitalized module

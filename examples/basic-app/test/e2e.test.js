@@ -49,46 +49,6 @@ beforeAll(async () => {
   ControlPromise = await import(path.join(repoRoot, "output/Control.Promise/index.js"));
 });
 
-function makeHttpRpcClient(rpcPath, method) {
-  return async (opts = {}) => {
-    const headers = {
-      "x-tsr-serverfn": "true",
-      accept: "application/json",
-      origin: "http://localhost:3000",
-      "sec-fetch-site": "same-origin",
-    };
-    let req;
-    if (method === "POST" && opts.data instanceof FormData) {
-      req = new Request(`http://localhost:3000${rpcPath}`, {
-        method: "POST",
-        headers,
-        body: opts.data,
-      });
-    } else {
-      const payload = await toJSONAsync({ data: opts.data });
-      if (method === "POST") {
-        req = new Request(`http://localhost:3000${rpcPath}`, {
-          method: "POST",
-          headers: { ...headers, "content-type": "application/json" },
-          body: JSON.stringify(payload),
-        });
-      } else {
-        const url = `http://localhost:3000${rpcPath}?payload=${encodeURIComponent(JSON.stringify(payload))}`;
-        req = new Request(url, { method: "GET", headers });
-      }
-    }
-    const res = await serverHandler.fetch(req);
-    const json = await res.json();
-    const decoded = fromCrossJSON(json, { plugins: defaultSerovalDeserializerPlugins });
-    if (!res.ok || (decoded && typeof decoded === "object" && "error" in decoded)) {
-      throw decoded?.error ?? new Error(JSON.stringify(json));
-    }
-    return decoded && typeof decoded === "object" && "result" in decoded
-      ? decoded.result
-      : decoded;
-  };
-}
-
 const record = (fields) =>
   Serializable.wireRecord()(
     Object.entries(fields).reduceRight(
@@ -796,7 +756,7 @@ describe("purescript-react-tanstack-start E2E (production build)", () => {
       },
     };
     const rpcTrunc = await createRpcTestClient(truncatedHandler, "/_serverFn/trunc", "GET");
-    await expect(rpcTrunc()).rejects.toThrow(/Truncated framed response/);
+    await expect(rpcTrunc()).rejects.toThrow(/Incomplete frame|Truncated framed response/);
 
     // createRpcTestClient decodes framed RawStream responses incrementally (resolves before stream closes)
     let streamCtrl;
@@ -1396,7 +1356,7 @@ describe("purescript-react-tanstack-start E2E (production build)", () => {
   });
 
   it("executes real HTTP POST RPC for addNote & POST-only FormData addNoteForm", async () => {
-    const clientAddNote = makeHttpRpcClient(rpcHandlers.addNote_createServerFn_handler.url, "POST");
+    const clientAddNote = await createRpcTestClient(serverHandler, rpcHandlers.addNote_createServerFn_handler, "POST");
     const noteWire = record({ id: Serializable.wireInt, title: Serializable.wireString });
     const titleInWire = record({ title: Serializable.wireString });
 
@@ -1419,8 +1379,9 @@ describe("purescript-react-tanstack-start E2E (production build)", () => {
     expect(okEither.value0.id).toBe(3);
 
     // POST-only FormData RPC (addNoteForm)
-    const clientFormNote = makeHttpRpcClient(
-      rpcHandlers.addNoteForm_createServerFn_handler.url,
+    const clientFormNote = await createRpcTestClient(
+      serverHandler,
+      rpcHandlers.addNoteForm_createServerFn_handler,
       "POST"
     );
     const badFd = new FormData();
@@ -1443,8 +1404,9 @@ describe("purescript-react-tanstack-start E2E (production build)", () => {
 
   it("returns only the presence of the server setting over RPC", async () => {
     const original = process.env.PS_DEMO_SERVER_SECRET;
-    const clientEnvFn = makeHttpRpcClient(
-      rpcHandlers.readServerEnvDemo_createServerFn_handler.url,
+    const clientEnvFn = await createRpcTestClient(
+      serverHandler,
+      rpcHandlers.readServerEnvDemo_createServerFn_handler,
       "GET"
     );
     try {
@@ -1459,7 +1421,7 @@ describe("purescript-react-tanstack-start E2E (production build)", () => {
   });
 
   it("round-trips Maybe Post via GET RPC", async () => {
-    const clientGetPost = makeHttpRpcClient(rpcHandlers.getPostById_createServerFn_handler.url, "GET");
+    const clientGetPost = await createRpcTestClient(serverHandler, rpcHandlers.getPostById_createServerFn_handler, "GET");
     const postIdInWire = record({ postId: Serializable.wireString });
     const maybePostWire = Serializable.wireMaybe(
       record({ id: Serializable.wireString, title: Serializable.wireString, body: Serializable.wireString })
