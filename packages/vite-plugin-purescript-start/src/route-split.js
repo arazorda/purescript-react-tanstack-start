@@ -1,10 +1,8 @@
+import { MIDDLEWARE_MODULE_RE, SERVER_FN_MODULE_RE, SERVER_RPC_NAMES, collectReferencedIds, getMemberName, unwrapCurriedCalls } from "./ast.js";
 import { parse } from "@babel/parser";
 import MagicString from "magic-string";
 
 const ROUTE_MODULE_RE = /TanStack\.Router\.Route\/index\.js$/;
-const MIDDLEWARE_MODULE_RE = /TanStack\.Start\.Middleware\/index\.js$/;
-const SERVER_FN_MODULE_RE = /TanStack\.Start\.ServerFn\/index\.js$/;
-
 const SPLITTABLE_DEFINE_NAMES = new Set([
   "defineRoute",
   "defineClientOnlyRoute",
@@ -16,34 +14,6 @@ const LAYOUT_DEFINE_NAMES = new Set([
   "defineLayoutRoute",
   "defineParentRoute",
 ]);
-
-const SERVER_RPC_NAMES = new Set([
-  "createServerFn",
-  "createFormServerFn",
-  "createRawServerFn",
-  "createPublicGetFn",
-]);
-
-function unwrapCurriedCalls(node) {
-  const args = [];
-  let current = node;
-  while (current && current.type === "CallExpression") {
-    for (let i = current.arguments.length - 1; i >= 0; i--) {
-      args.unshift(current.arguments[i]);
-    }
-    current = current.callee;
-  }
-  return { rootCallee: current, args };
-}
-
-function getMemberName(node) {
-  if (!node || node.type !== "MemberExpression") return null;
-  if (node.object.type !== "Identifier") return null;
-  if (!node.computed && node.property.type === "Identifier") {
-    return { obj: node.object.name, prop: node.property.name };
-  }
-  return null;
-}
 
 function unwrapZeroArgIife(node) {
   if (!node || node.type !== "CallExpression" || node.arguments.length !== 0) return node;
@@ -68,73 +38,6 @@ function unwrapZeroArgIife(node) {
     return callee.body.body[0].argument;
   }
   return node;
-}
-
-function isIdentifierReference(node, parent) {
-  if (!parent) return true;
-  if (parent.type === "MemberExpression" && !parent.computed && parent.property === node) {
-    return false;
-  }
-  if (parent.type === "ObjectProperty" && !parent.computed && parent.key === node && !parent.shorthand) {
-    return false;
-  }
-  if (
-    (parent.type === "FunctionDeclaration" ||
-      parent.type === "FunctionExpression" ||
-      parent.type === "ClassDeclaration" ||
-      parent.type === "ClassExpression") &&
-    parent.id === node
-  ) {
-    return false;
-  }
-  if (parent.type === "VariableDeclarator" && parent.id === node) {
-    return false;
-  }
-  if (
-    (parent.type === "LabeledStatement" ||
-      parent.type === "BreakStatement" ||
-      parent.type === "ContinueStatement") &&
-    parent.label === node
-  ) {
-    return false;
-  }
-  if (
-    parent.type === "ImportSpecifier" ||
-    parent.type === "ImportDefaultSpecifier" ||
-    parent.type === "ImportNamespaceSpecifier" ||
-    parent.type === "ExportSpecifier"
-  ) {
-    return false;
-  }
-  return true;
-}
-
-function collectReferencedIds(rootNode, { excludeNodes = null } = {}) {
-  const refs = new Set();
-  if (!rootNode) return refs;
-  const visit = (node, parent) => {
-    if (!node || typeof node !== "object") return;
-    if (excludeNodes?.has(node)) return;
-    if (node.type === "Identifier") {
-      if (isIdentifierReference(node, parent)) {
-        refs.add(node.name);
-      }
-      return;
-    }
-    for (const key of Object.keys(node)) {
-      if (key === "loc" || key === "start" || key === "end") continue;
-      const val = node[key];
-      if (Array.isArray(val)) {
-        for (const item of val) {
-          if (item && typeof item.type === "string") visit(item, node);
-        }
-      } else if (val && typeof val.type === "string") {
-        visit(val, node);
-      }
-    }
-  };
-  visit(rootNode, null);
-  return refs;
 }
 
 function getPropertyKeyName(prop) {

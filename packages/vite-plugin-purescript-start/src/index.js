@@ -5,6 +5,7 @@ import { createDevServer } from "./dev.js";
 import { refreshPlugin } from "./refresh.js";
 import { checkSources } from "./strict.js";
 import {
+  createRouteCache,
   findSpagoWorkspace,
   scanPureScriptRoutes,
   syncPureScriptRoutes,
@@ -117,7 +118,8 @@ export function purescriptTanStackStart(options = {}) {
   }
 
   let paths;
-  const builtKeys = new Set();
+  let compiled = false;
+  let routeCache;
 
   const resolvePaths = (root, dev) => {
     const workspace = findSpagoWorkspace(root);
@@ -132,6 +134,7 @@ export function purescriptTanStackStart(options = {}) {
       shims: path.resolve(root, generatedDir, "routes"),
       generated: path.resolve(root, pursSrcDir, "Generated", "Routes.purs"),
     };
+    routeCache = dev && autoBuild ? createRouteCache(paths.source) : undefined;
   };
 
   const sync = ({ pursOnly } = {}) =>
@@ -143,15 +146,14 @@ export function purescriptTanStackStart(options = {}) {
       projectRoot: paths.root,
       pursOnly,
       splitLoader,
-    });
+    }, routeCache);
 
   const check = () => {
     if (strict) checkSources(paths.source, { generated: paths.generated, allow: strict.allow });
   };
 
   const build = () => {
-    const key = `${paths.workspace}::${buildCommand ?? spagoPackage ?? ""}`;
-    if (!autoBuild || isSkipBuildEnv() || builtKeys.has(key)) return;
+    if (!autoBuild || isSkipBuildEnv() || compiled) return;
     const options = { cwd: paths.workspace, stdio: "inherit" };
     const label = buildCommand ? `buildCommand "${buildCommand}"` : "spago build";
     const { error, status, signal } = buildCommand
@@ -159,10 +161,13 @@ export function purescriptTanStackStart(options = {}) {
       : spawnSync("spago", ["build", ...(spagoPackage ? ["-p", spagoPackage] : [])], options);
     if (error) throw new Error(`${label} could not start: ${error.message}`);
     if (status !== 0) throw new Error(`${label} failed with exit code ${status ?? signal}`);
-    builtKeys.add(key);
+    compiled = true;
   };
 
-  const dev = createDevServer({ paths: () => paths, spagoPackage, autoBuild, sync, check });
+  const dev = createDevServer({
+    paths: () => paths, spagoPackage, autoBuild, sync, check,
+    invalidate: (file) => routeCache?.invalidate(file),
+  });
   const transformedClientStartFiles = new Set();
 
   const isWithinOutput = (file) => {
@@ -195,14 +200,28 @@ export function purescriptTanStackStart(options = {}) {
   const plugin = {
     name: "vite-plugin-purescript-start",
     enforce: "pre",
+    sharedDuringBuild: true,
 
     async config({ root = process.cwd() }, { command, isPreview } = {}) {
       resolvePaths(root, command === "serve");
       if (isPreview) return;
       if (command === "serve") return dev.start();
+      // TanStack needs the entry files during config resolution. Vite may
+      // evaluate that config again for each production environment.
+      compiled = false;
       sync();
       check();
+    },
+
+    // Vite shares this instance only after resolving the environment configs.
+    // Compile before the first bundle, including programmatic vite.build().
+    buildApp() {
+      compiled = false;
       build();
+    },
+
+    buildStart() {
+      if (this.environment.mode === "build") build();
     },
 
     configEnvironment(name, envConfig) {
@@ -242,7 +261,7 @@ export function purescriptTanStackStart(options = {}) {
             resolved === path.join(paths.source, "app.css")
           ) {
             try {
-              sync();
+              dev.stylesChanged();
             } catch (err) {
               server.config.logger.error(
                 `[vite-plugin-purescript-start] Failed to sync after stylesheet change: ${err?.message ?? err}`

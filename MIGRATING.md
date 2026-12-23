@@ -1,5 +1,12 @@
 # Breaking changes
 
+## API routing and generated handles
+
+Upgrade the Vite plugin and `tanstack-start` together, regenerate routes and rebuild. The internal `CompiledApiRouteSpec` now supplies a single dispatcher to the plugin and the test helpers. Existing `defineApiRoute` configurations keep their syntax.
+
+- Unhandled API methods return HTTP 405 after middleware runs. A route with `get` now includes `HEAD` in `Allow`. Add an explicit `options` handler if you need a preflight response.
+- Generated handles for reserved words gain a trailing underscore, such as `Routes.class_`. Custom parameters beginning with an uppercase letter keep their original spelling as quoted row labels. Rename repeated parameters in conventional paths so each one has a distinct name.
+
 ## Forms, middleware and HTTP
 
 Upgrade the Vite plugin and PureScript packages together and rebuild the app. The plugin now takes a form snapshot before running a validator.

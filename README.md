@@ -227,6 +227,11 @@ Each module under `src/Routes` is a page or an API route. The plugin writes `Gen
 - `Routes/Api/Admin/Drafts/ParamId.purs` → `Routes.apiAdminDraftsId`
 - `Routes/LayoutPrivate/Dashboard.purs` → `Routes.layoutPrivateDashboard`
 - `Routes/Files/Splat.purs` → `Routes.filesSplat`
+- `Routes/Class.purs` → `Routes.class_` (the compiler appends `_` for PureScript keywords)
+
+Parameter names must be unique within a path. Custom patterns preserve case, so `/blog/$Slug` generates the row `( "Slug" :: String )`.
+
+API routes run request middleware before choosing a handler. An explicit `head` handler takes precedence over `get`. Unsupported methods return HTTP 405 with an `Allow` header that includes `HEAD` whenever `GET` is available. Define `options` explicitly when your route needs it.
 
 ## Routes
 
@@ -317,11 +322,11 @@ This uses TanStack Router's [`rewrite`](https://tanstack.com/router/latest/docs/
 
 ## Development and builds
 
-`vite dev` compiles with `purs` into `output` when you save, and updates the page once the whole build has finished. A compile error shows over the page, also when the first build fails.
+`vite dev` compiles with `purs` into `output` when you save, and updates the page once the whole build has finished. It reuses unchanged route definitions and publishes affected shims after a successful compile. A compile error shows over the page, including when the first build fails.
 
 An edit keeps the state of the components on the page. Adding, removing or moving a hook resets the components that use it. This is React's [Fast Refresh](https://github.com/vitejs/vite-plugin-react/tree/main/packages/plugin-react), so it needs `viteReact()`.
 
-`vite build` runs `spago build`. Set `buildCommand` to run something else, for example to use `purs-backend-es` output:
+`vite build` runs `spago build` once for the client and server together. To use `purs-backend-es` output, set `buildCommand` as shown below.
 
 ```ts
 purescriptTanStackStart({
@@ -385,4 +390,14 @@ pnpm test
 pnpm dev:example
 ```
 
-`pnpm test` builds and tests the example with `purs` and with `purs-backend-es`. `pnpm test:types` checks that wrong code doesn't compile.
+`pnpm test` builds the example and runs the typed behavior and RPC tests with both `purs` and `purs-backend-es`. The Vitest suite also checks the built server, browser behavior and JavaScript interop. Tests that inspect the standard compiler's JavaScript representation use `output/` on both runs.
+
+`pnpm test:types` compiles two batches of independent modules. It discovers passing fixtures in `test/fixtures/compile/pass` automatically. For each module in `test/fixtures/compile/fail`, register the expected diagnostic in `test/compile.mjs`. The runner checks errors by file. Keep both directories outside Spago's source directories.
+
+The Vite plugin needs the route compiler before it can build an app. After changing `packages/route-compiler`, run `pnpm build:routes` and include the generated plugin bundle with the change. `pnpm test` checks that the shipped bundle matches the PureScript source.
+
+### Performance measurements
+
+Run `pnpm bench` from the workspace root for a quick sample or `BENCH_RUNS=3 pnpm bench` for median build times. The command warms Spago, runs the type fixtures in a fresh output directory, and builds the example with both backends. It replaces the example build output, so run it separately from `pnpm test`.
+
+The JSON report also measures route generation with and without the dev cache for 1,000 synthetic pages, rewrites of 100 localized links, and the gzip size of JavaScript preloaded by the homepage. Edit timings cover route generation only and exclude compilation and browser refresh. Server timings use the ES build and include reading the response body in process, with 30 warmups and 200 samples per URL. Compare runs on the same machine with the same Node version.

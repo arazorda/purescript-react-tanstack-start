@@ -33,34 +33,44 @@ function pathPattern(path) {
   return new RegExp(`^${source}/?$`, "i");
 }
 
-// Cache compiled route-path regexes across per-request `getRouter()` calls.
+// Share the matcher across per-request routers, never request state. Keep
+// dynamic patterns in rank order. An exact match only has to compete with
+// patterns ranked before it, including more specific mixed segments.
 const compiledRoutePathsCache = new WeakMap();
+const nonAscii = /[^\x00-\x7f]/;
+const literalKey = (path) => path.toLowerCase().replace(/\/$/, "");
 
-function getCompiledRoutePaths(routePaths) {
-  let cached = compiledRoutePathsCache.get(routePaths);
+function getApiMatcher(routePaths) {
+  const cached = compiledRoutePathsCache.get(routePaths);
   if (cached) return cached;
-  let lastApiIndex = -1;
-  const patterns = new Array(routePaths.length);
-  for (let i = 0; i < routePaths.length; i++) {
-    const [routePath, api] = routePaths[i];
-    patterns[i] = { pattern: pathPattern(routePath), api };
-    if (api) lastApiIndex = i;
+  const exact = new Map();
+  const patterns = [];
+  const lastApi = routePaths.findLastIndex(([, api]) => api);
+  for (let i = 0; i <= lastApi; i++) {
+    const [path, api] = routePaths[i];
+    // JS /i and Unicode lowercasing differ. Preserve the regex for non-ASCII paths.
+    if (path.includes("$") || nonAscii.test(path)) {
+      patterns.push({ pattern: pathPattern(path), api });
+    } else {
+      const key = literalKey(path);
+      if (!exact.has(key)) exact.set(key, { api, before: patterns.length });
+    }
   }
-  cached = { patterns, lastApiIndex };
-  compiledRoutePathsCache.set(routePaths, cached);
-  return cached;
+  const isApi = (pathname) => {
+    const hit = nonAscii.test(pathname) ? undefined : exact.get(literalKey(pathname));
+    const end = hit?.before ?? patterns.length;
+    for (let i = 0; i < end; i++) {
+      if (patterns[i].pattern.test(pathname)) return patterns[i].api;
+    }
+    return hit?.api ?? false;
+  };
+  compiledRoutePathsCache.set(routePaths, isApi);
+  return isApi;
 }
 
 export function installLocales_(split) {
   return (router, routePaths) => {
-    const { patterns, lastApiIndex } = getCompiledRoutePaths(routePaths);
-    // An API route has one address in every language.
-    const isApi = (pathname) => {
-      for (let i = 0; i <= lastApiIndex; i++) {
-        if (patterns[i].pattern.test(pathname)) return patterns[i].api;
-      }
-      return false;
-    };
+    const isApi = getApiMatcher(routePaths);
 
     let cachedRawBase = null;
     let cachedBase = "";

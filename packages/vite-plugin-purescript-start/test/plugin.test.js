@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
+  createRouteCache,
   parseRouteSegment,
   syncPureScriptRoutes,
   validateRouteHandleBinding,
@@ -11,7 +12,7 @@ import {
 import { runCli } from "../src/cli.js";
 import { checkSources } from "../src/strict.js";
 import { transformPureScriptStart } from "../src/transform.js";
-import { createServer } from "vite";
+import { build, createBuilder, createServer } from "vite";
 import {
   annotateClientPureStartCalls,
   importProtection,
@@ -249,7 +250,8 @@ describe("convention-based PureScript routes", () => {
       vi.stubEnv("PURS_START_SKIP_BUILD", "1");
       try {
         const [plugin] = purescriptTanStackStart({ buildCommand: "exit 42" });
-        await expect(plugin.config({ root: appDir }, { command: "build" })).resolves.toBeUndefined();
+        await plugin.config({ root: appDir }, { command: "build" });
+        expect(() => plugin.buildApp()).not.toThrow();
       } finally {
         vi.unstubAllEnvs();
       }
@@ -591,6 +593,28 @@ describe("route generation regressions", () => {
     }
   }
 
+  it("escapes reserved handles and preserves case-sensitive parameter labels", () => {
+    fixture(({ route, sync, src }) => {
+      route("Class", "route = defineRoute Routes.class_ {}");
+      route("Blog", 'routePattern = "/blog/$Slug"\nroute = defineRoute Routes.blog {}');
+      sync();
+      const handles = fs.readFileSync(path.join(src, "Generated/Routes.purs"), "utf8");
+      expect(handles).toContain('class_ :: RouteHandle "/class"');
+      expect(handles).toContain('blog :: RouteHandle "/blog/$Slug" ( "Slug" :: String )');
+    });
+  });
+
+  it("rejects repeated parameters in conventional and custom paths", () => {
+    fixture(({ route, sync }) => {
+      route("Users/ParamId/Posts/ParamId", "route = defineRoute Routes.usersIdPostsId {}");
+      expect(sync).toThrow(/Duplicate parameter name/);
+    });
+    fixture(({ route, sync }) => {
+      route("Blog", 'routePattern = "/$id/{$id}.png"\nroute = defineRoute Routes.blog {}');
+      expect(sync).toThrow(/Duplicate parameter name/);
+    });
+  });
+
   // A page that is loaded lazily as a whole can't have hooks that run before it loads.
   it("finds every hook next to `component`", () => {
     fixture(({ route, sync, shims }) => {
@@ -680,6 +704,81 @@ describe("route generation regressions", () => {
       expect(shim).toContain("pendingComponent");
       expect(shim).toContain("__psView.pendingComponent\n    ? React.createElement(__psView.pendingComponent(), null)\n    : null");
       expect(shim).not.toContain("notFoundComponent");
+    });
+  });
+
+  it("reuses the prepared route scan and updates only affected shims after compilation", () => {
+    fixture(({ root, src, route, write, shims }) => {
+      const cache = createRouteCache(src);
+      const sync = (pursOnly = false) => syncPureScriptRoutes({
+        pursSrcDir: src, pursOutputDir: path.join(root, "output"), shimRoutesDir: shims, pursOnly,
+      }, cache);
+      route("Root", "route = defineRootRoute Routes.root {}");
+      route("Page", "route = defineRoute Routes.page {}");
+      route("Other", "route = defineRoute Routes.other {}");
+      const first = sync();
+      const page = path.join(shims, "page.tsx");
+      const other = path.join(shims, "other.tsx");
+      const view = path.join(src, "Routes/PageView.purs");
+      const read = vi.spyOn(fs, "readFileSync");
+      try {
+        cache.invalidate(path.join(src, "Message.purs"));
+        expect(sync(true).routes).toBe(first.routes);
+        sync();
+        write(view, "view = defineRouteView defaultRouteView { component = page }");
+        cache.invalidate(view);
+        const pending = sync(true);
+        expect(fs.readFileSync(page, "utf8")).not.toContain("Routes.PageView/index.js");
+        expect(sync().routes).toBe(pending.routes);
+        expect(fs.readFileSync(page, "utf8")).toContain("Routes.PageView/index.js");
+        expect(read.mock.calls.filter(([file]) => file === view)).toHaveLength(1);
+        expect(read.mock.calls.some(([file]) => file === other || file === path.join(src, "Routes/Other.purs"))).toBe(false);
+      } finally {
+        read.mockRestore();
+      }
+      fs.unlinkSync(view);
+      cache.invalidate(view);
+      route("Page", 'routePattern = "/moved"\nroute = defineRoute Routes.page {}');
+      cache.invalidate(path.join(src, "Routes/Page.purs"));
+      sync();
+      expect(fs.existsSync(page)).toBe(false);
+      expect(fs.readFileSync(path.join(shims, "moved.tsx"), "utf8")).not.toContain("Routes.PageView/index.js");
+      write(path.join(src, "styles.css"), "body {}");
+      sync();
+      expect(fs.readFileSync(path.join(shims, "__root.tsx"), "utf8")).toContain("styles.css?url");
+      const router = path.join(src, "Router.purs");
+      const generatedRouter = path.join(root, "generated/router.js");
+      write(router, "routerOptions = {}");
+      cache.invalidate(router);
+      sync();
+      expect(fs.readFileSync(generatedRouter, "utf8")).toContain("__psRouterOpts");
+      fs.unlinkSync(router);
+      cache.invalidate(router);
+      sync();
+      expect(fs.readFileSync(generatedRouter, "utf8")).not.toContain("__psRouterOpts");
+    });
+  });
+
+  it("recovers from invalid edits and recomputes inherited context for cached children", () => {
+    fixture(({ root, src, route, shims }) => {
+      const cache = createRouteCache(src);
+      const sync = () => syncPureScriptRoutes({
+        pursSrcDir: src, pursOutputDir: path.join(root, "output"), shimRoutesDir: shims,
+      }, cache);
+      route("Docs", "route = defineParentRoute Routes.docs {}");
+      route("Docs/Intro", "route = defineRoute Routes.docsIntro {}");
+      sync();
+      const parent = path.join(src, "Routes/Docs.purs");
+      route("Docs", "route = defineParentRoute Routes.wrong {}");
+      cache.invalidate(parent);
+      expect(sync).toThrow(/handle mismatch/);
+      route("Docs", "route = defineParentRoute (restrictSSR SSRDataOnly Routes.docs) {}");
+      cache.invalidate(parent);
+      route("DocsContext", "type Context r = ( topic :: String | r )");
+      cache.invalidate(path.join(src, "Routes/DocsContext.purs"));
+      sync();
+      expect(fs.readFileSync(path.join(src, "Generated/Routes.purs"), "utf8"))
+        .toMatch(/docsIntro :: .*CtxDocs.Context .*SSRDataOnly/);
     });
   });
 
@@ -1147,13 +1246,44 @@ if (text !== "broken") {
     });
   }, 15000);
 
+  it("compiles once across real Vite environments and again for an independent build", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "purs-builder-"));
+    try {
+      fs.mkdirSync(path.join(root, "src"));
+      const entry = path.join(root, "main.js");
+      const input = path.join(root, "src/Message.purs");
+      const log = path.join(root, "compiles");
+      fs.writeFileSync(entry, "export const message = 1;");
+      fs.writeFileSync(input, "first");
+      fs.writeFileSync(path.join(root, "compile.mjs"),
+        'import fs from "node:fs"; fs.appendFileSync("compiles", fs.readFileSync("src/Message.purs"));');
+      const config = {
+        root, configFile: false, logLevel: "silent",
+        build: { write: false, rolldownOptions: { input: entry } },
+        environments: { client: {}, ssr: {} },
+        plugins: [purescriptTanStackStart({ buildCommand: "node compile.mjs" })[0]],
+      };
+      const builder = await createBuilder(config);
+      await builder.buildApp();
+      expect(builder.environments.client.isBuilt).toBe(true);
+      expect(builder.environments.ssr.isBuilt).toBe(true);
+      expect(fs.readFileSync(log, "utf8")).toBe("first");
+      fs.writeFileSync(input, "second");
+      await build(config);
+      expect(fs.readFileSync(log, "utf8")).toBe("firstsecond");
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it("stops `vite build` when its buildCommand fails and retries on subsequent builds", async () => {
     const [plugin] = purescriptTanStackStart({ buildCommand: "exit 3" });
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "purs-build-command-"));
     try {
-      await expect(plugin.config({ root }, { command: "build" })).rejects.toThrow(/buildCommand "exit 3" failed with exit code 3/);
-      // Must NOT cache failed builds in builtKeys
-      await expect(plugin.config({ root }, { command: "build" })).rejects.toThrow(/buildCommand "exit 3" failed with exit code 3/);
+      await plugin.config({ root }, { command: "build" });
+      const start = () => plugin.buildStart.call({ environment: { mode: "build" } });
+      expect(start).toThrow(/buildCommand "exit 3" failed with exit code 3/);
+      expect(start).toThrow(/buildCommand "exit 3" failed with exit code 3/);
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }

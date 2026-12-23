@@ -44,7 +44,7 @@ const settled = (action, delay) => {
  * `paths()` returns `{ workspace, output, generated }`. `sync({ pursOnly })` writes the
  * generated files. `check()` throws if the sources contain unchecked code.
  */
-export function createDevServer({ paths, spagoPackage, autoBuild, sync, check }) {
+export function createDevServer({ paths, spagoPackage, autoBuild, sync, check, invalidate }) {
   let sources = [];
   let sourcesChanged = true;
   let logger = console;
@@ -53,6 +53,7 @@ export function createDevServer({ paths, spagoPackage, autoBuild, sync, check })
   let failureShown = false;
   let everCompiled = !autoBuild;
   let compiling = false;
+  let scheduled = false;
   let again = false;
 
   // The code (and stat signature) that each environment was last given.
@@ -109,6 +110,7 @@ export function createDevServer({ paths, spagoPackage, autoBuild, sync, check })
     if (!output.includes("{")) throw new Error(`purs compile failed:\n${(output || stderr).trim()}`);
     const { warnings, errors } = JSON.parse(output.slice(output.indexOf("{")));
     for (const warning of warnings) if (isLocal(warning.filename ?? "")) logger.warn(`\n${describe(warning)}`);
+    if (again) return;
     if (errors.length === 0) {
       check();
       sync();
@@ -176,8 +178,8 @@ export function createDevServer({ paths, spagoPackage, autoBuild, sync, check })
   };
 
   const update = async () => {
-    again = compiling;
-    if (compiling) return;
+    scheduled = false;
+    again = false;
     compiling = true;
     await compile();
     compiling = false;
@@ -211,6 +213,11 @@ export function createDevServer({ paths, spagoPackage, autoBuild, sync, check })
       everCompiled = !failure;
     },
 
+    stylesChanged() {
+      // During compilation the pending routes may import modules that do not exist yet.
+      if (!scheduled && !compiling && !failure) sync();
+    },
+
     load(environment, file, code) {
       if (!isOutput(file)) return;
       loaded[environment] ??= new Map();
@@ -224,9 +231,17 @@ export function createDevServer({ paths, spagoPackage, autoBuild, sync, check })
       server.watcher.add([...folders(), ...configFiles()]);
       server.watcher.on("all", (_, changed) => {
         const file = path.resolve(changed);
-        if (configFiles().includes(file)) sourcesChanged = true;
-        else if (!isSource(file)) return;
-        updateSoon();
+        if (configFiles().includes(file)) {
+          sourcesChanged = true;
+          invalidate();
+        } else if (isSource(file)) {
+          invalidate(file);
+        } else return;
+        if (compiling) again = true;
+        else {
+          scheduled = true;
+          updateSoon();
+        }
       });
       server.environments.client.hot.on("vite:client:connect", (_, client) => failure && showFailure(client));
       // Until something has compiled there is no app to render, only the error overlay.

@@ -1,6 +1,9 @@
 import fs from "node:fs";
+import { isDeepStrictEqual } from "node:util";
 import path from "node:path";
 import { stripPureScriptCommentsAndStrings } from "./purs-lexer.js";
+import { planRoute, rankedRoutePaths, renderRoutes, resolveContexts } from "./route-compiler.generated.js";
+export { parseRouteSegment } from "./route-compiler.generated.js";
 
 /**
  * Walk upward from `from` to find the nearest Spago workspace root (`spago.yaml`
@@ -12,69 +15,6 @@ export function findSpagoWorkspace(from) {
     if (fs.existsSync(file) && /^workspace:/m.test(fs.readFileSync(file, "utf8"))) return dir;
     if (dir === path.dirname(dir)) return path.resolve(from);
   }
-}
-
-function toKebab(str) {
-  return str
-    .replace(/([a-z0-9])([A-Z])/g, "$1-$2")
-    .replace(/([A-Z]+)([A-Z][a-z])/g, "$1-$2")
-    .toLowerCase();
-}
-
-/**
- * Convert a PascalCase PureScript segment name into a TanStack Router segment descriptor.
- * Special conventions:
- * - `Root` -> root layout (`__root`)
- * - `Index` -> index route (`index`)
- * - `Param<Name>` -> dynamic parameter (`$<name>`, param `<name> :: String`, e.g. `ParamPostId` -> `$postId`)
- * - `Layout<Name>` -> pathless layout (`_<kebab-name>`, e.g. `LayoutAuthenticated` -> `_authenticated`)
- * - `Splat` -> catch-all splat (`$`, param `_splat :: String`)
- */
-export function parseRouteSegment(segment) {
-  if (segment === "Root") {
-    return { kind: "root", filePart: "__root", idPart: "__root__", urlPart: "", param: null };
-  }
-  if (segment === "Index") {
-    return { kind: "index", filePart: "index", idPart: "", urlPart: "", param: null };
-  }
-  if (segment === "Splat") {
-    return { kind: "splat", filePart: "$", idPart: "$", urlPart: "$", param: "_splat" };
-  }
-  if (segment.startsWith("Param") && segment.length > 5 && /^[A-Z]/.test(segment[5])) {
-    const rest = segment.slice(5);
-    const paramName = rest.charAt(0).toLowerCase() + rest.slice(1);
-    return {
-      kind: "param",
-      filePart: `$${paramName}`,
-      idPart: `$${paramName}`,
-      urlPart: `$${paramName}`,
-      param: paramName,
-    };
-  }
-  if (segment.startsWith("Layout") && segment.length > 6 && /^[A-Z]/.test(segment[6])) {
-    const rest = segment.slice(6);
-    const layoutName = `_${toKebab(rest)}`;
-    return {
-      kind: "layout",
-      filePart: layoutName,
-      idPart: layoutName,
-      urlPart: "",
-      param: null,
-    };
-  }
-  const kebab = toKebab(segment);
-  return { kind: "static", filePart: kebab, idPart: kebab, urlPart: kebab, param: null };
-}
-
-function toCamelHandleName(segments) {
-  const parts = segments.map((s) => {
-    if (s.startsWith("Param") && s.length > 5 && /^[A-Z]/.test(s[5])) {
-      return s.slice(5);
-    }
-    return s;
-  });
-  const joined = parts.join("");
-  return joined.charAt(0).toLowerCase() + joined.slice(1);
 }
 
 function walkPursFiles(dir, prefix = []) {
@@ -145,105 +85,8 @@ export function validateRouteHandleBinding(srcText, route) {
 const stripCommentsKeepStrings = (source) =>
   stripPureScriptCommentsAndStrings(source, { keepStrings: true, throwOnUnterminated: true });
 
-function extractRoutePattern(rawSrc, filePath) {
-  const cleaned = stripCommentsKeepStrings(rawSrc);
-  const match = /^routePattern\s*=\s*"([^"\n]*)"/m.exec(cleaned);
-  if (!match) return null;
-  const pattern = match[1];
-  if (!pattern || !pattern.startsWith("/") || /[\s?#*\\<>:"|]/.test(pattern)) {
-    throw routeError(
-      filePath,
-      `Invalid routePattern ${JSON.stringify(pattern)}: must start with "/" and contain no whitespace or invalid URL/path characters.`
-    );
-  }
-  return pattern;
-}
-
-function parseCustomRoutePattern(pattern, filePath) {
-  const isTrailingIndex = pattern.length > 1 && pattern.endsWith("/");
-  const rawSegments = pattern.split("/").filter(Boolean);
-  const params = [];
-  const fileParts = [];
-  const idParts = [];
-  const urlParts = [];
-
-  for (const seg of rawSegments) {
-    if (seg === "$") {
-      params.push("_splat");
-      fileParts.push("$");
-      idParts.push("$");
-      urlParts.push("$");
-      continue;
-    }
-    const isPathless = seg.startsWith("_") && seg.length > 1;
-    const isBreakout = seg.endsWith("_") && !seg.startsWith("_") && seg.length > 1;
-    const baseSeg = isBreakout ? seg.slice(0, -1) : seg;
-
-    // Validate brace usage: only `{$paramName}` tokens may contain `{` or `}`.
-    const strippedBraced = baseSeg.replace(/\{\$([A-Za-z][A-Za-z0-9_]*)\}/g, "");
-    if (/[{}]/.test(strippedBraced)) {
-      throw routeError(
-        filePath,
-        `Invalid routePattern ${JSON.stringify(pattern)}: braces may only wrap parameter names like "{$slug}".`
-      );
-    }
-
-    // TanStack Router requires `{$param}` brace syntax whenever a segment mixes a param with
-    // literal prefix/suffix text (e.g. `/og/$slug.png` -> `/og/{$slug}.png`), otherwise it
-    // treats `"slug.png"` as the param name and leaves `params.slug === undefined`.
-    const isBareSingleParam = /^\$([A-Za-z][A-Za-z0-9_]*)$/.test(baseSeg);
-    let normalizedSeg = baseSeg;
-    if (isBareSingleParam) {
-      params.push(baseSeg.slice(1));
-    } else if (baseSeg.includes("$")) {
-      normalizedSeg = baseSeg.replace(
-        /\{\$([A-Za-z][A-Za-z0-9_]*)\}|\$([A-Za-z][A-Za-z0-9_]*)/g,
-        (_, braced, bare) => {
-          const name = braced || bare;
-          params.push(name);
-          return `{$${name}}`;
-        }
-      );
-      if (normalizedSeg.replace(/\{\$([A-Za-z][A-Za-z0-9_]*)\}/g, "").includes("$")) {
-        throw routeError(
-          filePath,
-          `Invalid routePattern ${JSON.stringify(pattern)}: "$" must introduce a valid parameter name like "$slug" or "{$slug}" (or be a standalone "$" splat segment).`
-        );
-      }
-    }
-
-    // Escape literal dots for TanStack Router's file-based router-generator.
-    const escaped = normalizedSeg.replaceAll(".", "[.]");
-    fileParts.push(isBreakout ? `${escaped}_` : escaped);
-    idParts.push(isBreakout ? `${normalizedSeg}_` : normalizedSeg);
-    if (!isPathless) {
-      urlParts.push(normalizedSeg);
-    }
-  }
-
-  if (new Set(params).size !== params.length) {
-    throw routeError(
-      filePath,
-      `Duplicate parameter name in routePattern ${JSON.stringify(pattern)}: ${params.join(", ")}.`
-    );
-  }
-
-  return {
-    params,
-    routeId:
-      idParts.length === 0
-        ? "/"
-        : isTrailingIndex
-          ? "/" + idParts.join("/") + "/"
-          : "/" + idParts.join("/"),
-    routePath: urlParts.length === 0 ? "/" : "/" + urlParts.join("/"),
-    tanstackRelFile:
-      fileParts.length === 0
-        ? "index.tsx"
-        : isTrailingIndex
-          ? `${fileParts.join("/")}/index.tsx`
-          : `${fileParts.join("/")}.tsx`,
-  };
+function extractRoutePattern(rawSrc) {
+  return /^routePattern\s*=\s*"([^"\n]*)"/m.exec(stripCommentsKeepStrings(rawSrc))?.[1] ?? null;
 }
 
 /**
@@ -416,7 +259,7 @@ const routeError = (file, message) => Object.assign(new Error(message), { loc: {
  * - `*View.purs` (exporting `view :: CompiledRouteView`) -> lazy code-split UI chunk.
  * - `Layout*Context.purs` (exporting `type Context` and optional `type SSR`) -> pathless layout context & SSR propagation.
  */
-export function scanPureScriptRoutes(pursSrcDir) {
+export function scanPureScriptRoutes(pursSrcDir, sourceCache) {
   const routesRoot = path.join(pursSrcDir, "Routes");
   const files = walkPursFiles(routesRoot);
 
@@ -427,12 +270,17 @@ export function scanPureScriptRoutes(pursSrcDir) {
 
   for (const file of files) {
     const last = file.segments[file.segments.length - 1];
-    const rawSrc = fs.readFileSync(file.absPath, "utf8");
-    const srcText = routeSource(rawSrc);
+    let source = sourceCache?.get(file.absPath);
+    if (!source) {
+      const rawSrc = fs.readFileSync(file.absPath, "utf8");
+      source = { rawSrc, srcText: routeSource(rawSrc) };
+      sourceCache?.set(file.absPath, source);
+    }
+    const { srcText } = source;
 
     // A route named `UserSearch` can still have a type called `Search`.
     if (/^(?:route|apiRoute)\s*(?:::|=)/m.test(srcText)) {
-      routeFiles.push({ ...file, rawSrc, srcText });
+      routeFiles.push({ ...file, source });
       continue;
     }
 
@@ -489,94 +337,29 @@ export function scanPureScriptRoutes(pursSrcDir) {
   }
 
   const routes = [];
-
-  const rootContextInfo = contextModulesByLayoutKey.get("Root") ?? null;
+  const byHandle = new Map();
+  const byId = new Map();
+  const byShim = new Map();
 
   for (const file of routeFiles) {
-    const srcText = file.srcText;
+    const { source } = file;
     const routeKey = file.segments.join(".");
-    const moduleName = `Routes.${routeKey}`;
-    const isRoot = file.segments.length === 1 && file.segments[0] === "Root";
-    const parsed = file.segments.map(parseRouteSegment);
-    const lastParsed = parsed[parsed.length - 1];
-    const isLayout = !isRoot && lastParsed.kind === "layout";
-    const isApi =
-      /\bapiRoute\s*(::|=)/.test(srcText) && !/\broute\s*(::|=)/.test(srcText);
-
-    const customPattern = extractRoutePattern(file.rawSrc, file.absPath);
-    if (customPattern && (isRoot || isLayout)) {
-      throw routeError(
-        file.absPath,
-        `routePattern is not supported on ${isRoot ? "Routes.Root" : "Layout*"} modules.`
-      );
-    }
-    let params;
-    let routeId;
-    let routePath;
-    let tanstackRelFile;
-
-    if (customPattern) {
-      const custom = parseCustomRoutePattern(customPattern, file.absPath);
-      params = custom.params;
-      routeId = custom.routeId;
-      routePath = custom.routePath;
-      tanstackRelFile = custom.tanstackRelFile;
-    } else {
-      params = parsed.map((p) => p.param).filter(Boolean);
-      const fileParts = parsed.map((p) => p.filePart);
-      const idParts = parsed.map((p) => p.idPart).filter(Boolean);
-      const urlParts = parsed.map((p) => p.urlPart).filter(Boolean);
-
-      const isNestedIndex = !isRoot && lastParsed.kind === "index" && idParts.length > 0;
-      routeId = isRoot
-        ? "__root__"
-        : isNestedIndex
-          ? "/" + idParts.join("/") + "/"
-          : "/" + idParts.join("/");
-      routePath = isRoot
-        ? "__root__"
-        : isLayout
-          ? routeId
-          : "/" + urlParts.join("/");
-      tanstackRelFile = isRoot ? "__root.tsx" : `${fileParts.join("/")}.tsx`;
-    }
-
-    // Collect RootContext first; non-root parent contexts are resolved uniformly below
-    // using the effective TanStack routeId hierarchy.
-    const ancestorContexts = [];
-    if (!isRoot && rootContextInfo) {
-      ancestorContexts.push({ key: "Root", ...rootContextInfo });
-    }
-
-    const ownContext = contextModulesByLayoutKey.get(routeKey) ?? null;
-    const searchModule = searchModulesByRouteKey.get(routeKey) ?? null;
-    const viewModule = viewModulesByRouteKey.get(routeKey) ?? null;
-
-    const route = {
-      moduleName,
-      absPath: file.absPath,
-      segments: file.segments,
-      handleName: toCamelHandleName(file.segments),
-      isRoot,
-      isLayout,
-      isApi,
-      routeId,
-      routePath,
-      tanstackRelFile,
-      params,
-      searchModule,
-      viewModule,
-      ancestorContexts,
-      ownContext,
-      hasCustomPattern: Boolean(customPattern),
-      pureStaticViewOnly: false,
+    const companions = {
+      ownContext: contextModulesByLayoutKey.get(routeKey) ?? null,
+      searchModule: searchModulesByRouteKey.get(routeKey) ?? null,
+      viewModule: viewModulesByRouteKey.get(routeKey) ?? null,
     };
-
-    const clash = routes.find((other) => other.handleName === route.handleName);
+    // Companion edits can change an otherwise unchanged route's split points.
+    if (!source.route || !isDeepStrictEqual(source.companions, companions)) {
+      source.route = describeRoute(file, routeKey, companions);
+      source.companions = companions;
+    }
+    const route = source.route;
+    const clash = byHandle.get(route.handleName);
     if (clash) {
       throw routeError(route.absPath, `${clash.moduleName} and ${route.moduleName} would both be \`${route.handleName}\` in Generated.Routes. Rename one of them.`);
     }
-    const idClash = routes.find((other) => other.routeId === route.routeId || other.tanstackRelFile === route.tanstackRelFile);
+    const idClash = byId.get(route.routeId) ?? byShim.get(route.tanstackRelFile);
     if (idClash) {
       throw routeError(
         route.absPath,
@@ -584,220 +367,39 @@ export function scanPureScriptRoutes(pursSrcDir) {
       );
     }
 
-    route.staticConfig = analyzeStaticRouteConfig(srcText, route);
-    route.pureStaticViewOnly = isPureComponentOnlyStaticRoute(route.staticConfig, route);
-    route.ssrMode = validateRouteHandleBinding(srcText, route);
+    byHandle.set(route.handleName, route);
+    byId.set(route.routeId, route);
+    byShim.set(route.tanstackRelFile, route);
     routes.push(route);
   }
 
-  // Resolve TanStack parent-route ancestor contexts uniformly from each route's effective
-  // routeId hierarchy (e.g. `/org/$orgId/settings` and `/org/$orgId/` inherit `/org/$orgId`,
-  // while breakout `/posts_/new` does NOT inherit `/posts`, and children whose directory
-  // parent relocated via `routePattern` don't inherit a non-parent).
-  const byRouteId = new Map(routes.filter((r) => !r.isRoot).map((r) => [r.routeId, r]));
-  for (const route of routes) {
-    if (route.isRoot) continue;
-    const idSegs = route.routeId.split("/").filter(Boolean);
-    const maxPrefixLen = route.routeId.endsWith("/") && route.routeId !== "/" ? idSegs.length : idSegs.length - 1;
-    for (let i = 1; i <= maxPrefixLen; i++) {
-      const prefixId = "/" + idSegs.slice(0, i).join("/");
-      const parent = byRouteId.get(prefixId);
-      if (parent && parent !== route && parent.ownContext) {
-        route.ancestorContexts.push({ key: parent.segments.join("."), ...parent.ownContext });
-      }
-    }
-  }
-
-  return routes;
+  const contexts = resolveContexts(routes);
+  return routes.map((route, i) => ({ ...route, ancestorContexts: contexts[i] }));
 }
 
-function makeAlias(prefix, key) {
-  return prefix + key.replace(/[^A-Za-z0-9]/g, "");
+function describeRoute({ absPath, segments, source }, key, companions) {
+  const { rawSrc, srcText } = source;
+  const customPattern = extractRoutePattern(rawSrc);
+  const plan = planRoute((message) => {
+    throw routeError(absPath, message);
+  })(segments)(customPattern);
+  const route = {
+    moduleName: "Routes." + key,
+    absPath,
+    segments,
+    ...plan,
+    isApi: /\bapiRoute\s*(::|=)/.test(srcText) && !/\broute\s*(::|=)/.test(srcText),
+    ...companions,
+    ancestorContexts: [],
+    hasCustomPattern: Boolean(customPattern),
+  };
+  route.staticConfig = analyzeStaticRouteConfig(srcText, route);
+  route.pureStaticViewOnly = isPureComponentOnlyStaticRoute(route.staticConfig, route);
+  route.ssrMode = validateRouteHandleBinding(srcText, route);
+  return route;
 }
 
-function buildContextTypeExpr(contexts, aliasMap) {
-  if (!contexts || contexts.length === 0) return "()";
-  if (contexts.length === 1) {
-    const c = contexts[0];
-    const alias = aliasMap.get(c.moduleName);
-    return c.isOpenRow ? `(${alias}.Context ())` : `${alias}.Context`;
-  }
-  // Compose nested open rows outermost -> innermost: `CtxA.Context (CtxB.Context ())`
-  let acc = "()";
-  for (let i = contexts.length - 1; i >= 0; i--) {
-    const c = contexts[i];
-    const alias = aliasMap.get(c.moduleName);
-    if (c.isOpenRow) {
-      acc = `(${alias}.Context ${acc})`;
-    } else if (acc === "()") {
-      acc = `${alias}.Context`;
-    } else {
-      throw new Error(
-        `[vite-plugin-purescript-start] Nested layout context ${c.moduleName} must be an open row synonym \`type Context r = ( ... | r )\` so nested layouts compose cleanly.`
-      );
-    }
-  }
-  return acc;
-}
-
-// Walk actual TanStack route ancestors uniformly via the effective routeId hierarchy,
-// including ordinary parents and pathless layouts without context modules.
-function parentSsr(route, byRouteId, aliases, rootRoute) {
-  let contextMode;
-  const parents = [];
-  const idSegs = route.routeId.split("/").filter(Boolean);
-  const maxPrefixLen = route.routeId.endsWith("/") && route.routeId !== "/" ? idSegs.length : idSegs.length - 1;
-  for (let i = maxPrefixLen; i >= 1; i--) {
-    const parent = byRouteId.get("/" + idSegs.slice(0, i).join("/"));
-    if (parent && parent !== route) parents.push(parent);
-  }
-  for (const parent of parents) {
-    if (parent.ssrMode === null) {
-      throw new Error(
-        `Cannot infer SSR for ${parent.moduleName}. Bind its generated handle directly, with an optional inline restrictSSR or restrictLayoutSSR.`
-      );
-    }
-    if (parent.ssrMode && parent.ssrMode !== "inherit") return parent.ssrMode;
-    // A companion type cannot undo an actual restriction on an outer route.
-    if (parent.ownContext?.hasSsrType) {
-      contextMode ??= aliases.get(parent.ownContext.moduleName) + ".SSR";
-    }
-  }
-  if (!route.isRoot && rootRoute) {
-    if (rootRoute.ssrMode && rootRoute.ssrMode !== "inherit") return rootRoute.ssrMode;
-    if (rootRoute.ownContext?.hasSsrType) {
-      contextMode ??= aliases.get(rootRoute.ownContext.moduleName) + ".SSR";
-    }
-  }
-  return contextMode ?? "SSRFull";
-}
-
-/**
- * Generate PureScript `Generated.Routes` module with phantom-typed `RootHandle`, `RouteHandle`,
- * and `LayoutHandle` values (including inherited context rows and SSR modes).
- */
-export function renderGeneratedRoutesPurs(routes) {
-  const rootRoute = routes.find((r) => r.isRoot) ?? null;
-  const nonRoot = routes.filter((r) => !r.isRoot);
-  const regularRoutes = nonRoot.filter((r) => !r.isLayout);
-  const layoutRoutes = nonRoot.filter((r) => r.isLayout);
-
-  const needsUnit = routes.some((r) => !r.searchModule);
-  const needsPlainRoute = regularRoutes.some((r) => !r.searchModule);
-  const needsSearchRoute = regularRoutes.some((r) => r.searchModule);
-  const needsPlainLayout = layoutRoutes.some((r) => !r.searchModule);
-  const needsSearchLayout = layoutRoutes.some((r) => r.searchModule);
-  const needsPlainRoot = Boolean(rootRoute && !rootRoute.searchModule);
-  const needsSearchRoot = Boolean(rootRoute && rootRoute.searchModule);
-
-  const ctxAliases = new Map();
-  for (const r of routes) {
-    for (const c of r.ancestorContexts) {
-      if (!ctxAliases.has(c.moduleName)) {
-        ctxAliases.set(c.moduleName, makeAlias("Ctx", c.key));
-      }
-    }
-    if (r.ownContext && !ctxAliases.has(r.ownContext.moduleName)) {
-      ctxAliases.set(r.ownContext.moduleName, makeAlias("Ctx", r.segments.join(".")));
-    }
-  }
-
-  const byRouteId = new Map(nonRoot.map((r) => [r.routeId, r]));
-  const inheritedModes = new Map(routes.map((r) => [r, r.isRoot ? "SSRFull" : parentSsr(r, byRouteId, ctxAliases, rootRoute)]));
-  const modes = new Set(inheritedModes.values());
-
-  const lines = [
-    "-- | AUTO-GENERATED BY vite-plugin-purescript-start — DO NOT EDIT",
-    "module Generated.Routes where",
-    "",
-  ];
-
-  if (needsUnit) {
-    lines.push("import Data.Unit (Unit)");
-  }
-
-  const routeImports = [];
-  if (regularRoutes.length > 0) routeImports.push("RouteHandle");
-  if (layoutRoutes.length > 0) routeImports.push("LayoutHandle");
-  if (rootRoute) routeImports.push("RootHandle");
-  for (const mode of modes) if (!mode.includes(".")) routeImports.push(mode);
-  if (needsPlainRoute) routeImports.push("unsafeRouteHandle");
-  if (needsSearchRoute) routeImports.push("unsafeRouteHandleWithSearch");
-  if (needsPlainLayout) routeImports.push("unsafeLayoutHandle");
-  if (needsSearchLayout) routeImports.push("unsafeLayoutHandleWithSearch");
-  if (needsPlainRoot) routeImports.push("unsafeRootHandle");
-  if (needsSearchRoot) routeImports.push("unsafeRootHandleWithSearch");
-  if (routeImports.length > 0) {
-    lines.push(`import TanStack.Router.Route (${routeImports.join(", ")})`);
-  }
-
-  const searchAlias = (handleName) =>
-    `Search${handleName.charAt(0).toUpperCase()}${handleName.slice(1)}`;
-
-  for (const r of routes) {
-    if (r.searchModule) {
-      lines.push(`import ${r.searchModule} as ${searchAlias(r.handleName)}`);
-    }
-  }
-
-  for (const [modName, alias] of ctxAliases.entries()) {
-    lines.push(`import ${modName} as ${alias}`);
-  }
-
-  lines.push("");
-
-  for (const r of routes) {
-    const paramsRow =
-      r.params.length === 0
-        ? "()"
-        : `( ${r.params.map((p) => `${p} :: String`).join(", ")} )`;
-    const parentCtxExpr = buildContextTypeExpr(r.ancestorContexts, ctxAliases);
-    const ownCtxExpr = r.ownContext
-      ? buildContextTypeExpr([r.ownContext], ctxAliases)
-      : "()";
-    const parentSsrExpr = inheritedModes.get(r);
-
-    if (r.isRoot) {
-      if (r.searchModule) {
-        const alias = searchAlias(r.handleName);
-        lines.push(`${r.handleName} :: RootHandle ${alias}.Search ${ownCtxExpr} ${parentSsrExpr}`);
-        lines.push(`${r.handleName} = unsafeRootHandleWithSearch ${alias}.searchCodec`);
-      } else {
-        lines.push(`${r.handleName} :: RootHandle Unit ${ownCtxExpr} ${parentSsrExpr}`);
-        lines.push(`${r.handleName} = unsafeRootHandle`);
-      }
-    } else if (r.isLayout) {
-      if (r.searchModule) {
-        const alias = searchAlias(r.handleName);
-        lines.push(
-          `${r.handleName} :: LayoutHandle "${r.routeId}" ${paramsRow} ${alias}.Search ${parentCtxExpr} ${ownCtxExpr} ${parentSsrExpr}`
-        );
-        lines.push(`${r.handleName} = unsafeLayoutHandleWithSearch "${r.routeId}" ${alias}.searchCodec`);
-      } else {
-        lines.push(
-          `${r.handleName} :: LayoutHandle "${r.routeId}" ${paramsRow} Unit ${parentCtxExpr} ${ownCtxExpr} ${parentSsrExpr}`
-        );
-        lines.push(`${r.handleName} = unsafeLayoutHandle "${r.routeId}"`);
-      }
-    } else if (r.searchModule) {
-      const alias = searchAlias(r.handleName);
-      lines.push(
-        `${r.handleName} :: RouteHandle "${r.routePath}" ${paramsRow} ${alias}.Search ${parentCtxExpr} ${ownCtxExpr} ${parentSsrExpr}`
-      );
-      lines.push(
-        `${r.handleName} = unsafeRouteHandleWithSearch "${r.routeId}" "${r.routePath}" ${alias}.searchCodec`
-      );
-    } else {
-      lines.push(
-        `${r.handleName} :: RouteHandle "${r.routePath}" ${paramsRow} Unit ${parentCtxExpr} ${ownCtxExpr} ${parentSsrExpr}`
-      );
-      lines.push(`${r.handleName} = unsafeRouteHandle "${r.routeId}" "${r.routePath}"`);
-    }
-    lines.push("");
-  }
-
-  return lines.join("\n");
-}
+export const renderGeneratedRoutesPurs = renderRoutes((message) => { throw new Error(message); });
 
 function toPosixImport(fromDir, targetFile) {
   let rel = path.relative(fromDir, targetFile).replace(/\\/g, "/");
@@ -1101,31 +703,16 @@ ${routeProps.join("\n")}
 import { createFileRoute } from "@tanstack/react-router";
 import { apiRoute as __psApi } from "${importSpec}";
 
-const __handlers = {};
-const __methods = [
-  ["get", "GET"],
-  ["post", "POST"],
-  ["put", "PUT"],
-  ["patch", "PATCH"],
-  ["delete", "DELETE"],
-  ["head", "HEAD"],
-  ["options", "OPTIONS"],
-];
-for (const [psKey, httpMethod] of __methods) {
-  if (__psApi[psKey]) {
-    __handlers[httpMethod] = (ctx) =>
-      __psApi[psKey]({
-        params: ctx.params ?? {},
-        request: ctx.request,
-        context: ctx.context ?? {},
-      })();
-  }
-}
-
 export const Route = createFileRoute("${route.routeId}")({
   server: {
     ...(__psApi.middleware ? { middleware: __psApi.middleware } : {}),
-    handlers: __handlers,
+    handlers: {
+      ANY: (ctx) => __psApi.dispatch({
+        params: ctx.params ?? {},
+        request: ctx.request,
+        context: ctx.context ?? {},
+      })(),
+    },
   },
 });
 `;
@@ -1346,23 +933,6 @@ function writeIfChanged(filePath, content) {
   return true;
 }
 
-// TanStack Start removes API routes from the client's route tree, so the locale rewrite
-// cannot ask the router which paths are API routes. Rank paths as the router does:
-// static ("0") before constrained inline param ("1") before bare param ("2") before splat ("3").
-function rankedRoutePaths(routes) {
-  const rankSeg = (s) => {
-    if (s === "$") return "3";
-    if (/^\$[A-Za-z0-9_]+$|^\{\$[A-Za-z0-9_]+\}$/.test(s)) return "2";
-    if (s.includes("$")) return "1";
-    return "0";
-  };
-  const rank = (routePath) => routePath.split("/").map(rankSeg).join("");
-  return routes
-    .filter((r) => !r.isRoot && !r.isLayout)
-    .map((r) => [r.routePath, r.isApi])
-    .sort(([a], [b]) => (rank(a) < rank(b) ? -1 : rank(a) > rank(b) ? 1 : 0));
-}
-
 /**
  * Generate `.tanstack-purs/router.js` from optional `<pursSrcDir>/Router.purs`.
  */
@@ -1383,7 +953,7 @@ import { routeTree } from "./routeTree.gen";
 import { routerOptions as __psRouterOpts } from "${importSpec}";
 
 // [path, is an API route], the most specific path first.
-const __routePaths = ${JSON.stringify(rankedRoutePaths(routes))};
+const __routePaths = ${JSON.stringify(rankedRoutePaths(routes).map(({ path, api }) => [path, api]))};
 
 export function getRouter() {
   const __opts = typeof __psRouterOpts === "function" ? __psRouterOpts() : __psRouterOpts;
@@ -1535,6 +1105,22 @@ export const startInstance = createStart(() => ({
 `;
 }
 
+// One cache per dev server. Only watcher-driven syncs use it. CLI and
+// production builds always start with a fresh view of the filesystem.
+export function createRouteCache(pursSrcDir) {
+  const prefix = path.resolve(pursSrcDir, "Routes") + path.sep;
+  const sources = new Map();
+  return {
+    sources,
+    invalidate(file) {
+      if (!file) sources.clear();
+      else if (file.startsWith(prefix) && file.endsWith(".purs")) sources.delete(file);
+      else return;
+      this.routes = undefined;
+    },
+  };
+}
+
 /**
  * Generate `Generated/Routes.purs`, `.tanstack-purs/router.js`, optional
  * `.tanstack-purs/start.js`, and `.tanstack-purs/routes/**\/*.tsx` shims.
@@ -1550,21 +1136,30 @@ export function syncPureScriptRoutes({
   projectRoot = path.dirname(pursSrcDir),
   pursOnly = false,
   splitLoader = false,
-}) {
-  const routes = scanPureScriptRoutes(pursSrcDir);
-
-  const pursContent = renderGeneratedRoutesPurs(routes);
-  const pursChanged = writeIfChanged(generatedPursFile, pursContent);
-  // `vite dev` writes the rest after the modules it imports are compiled.
+}, cache) {
+  let routes = cache?.routes;
+  let pursChanged = false;
+  if (!routes) {
+    routes = scanPureScriptRoutes(pursSrcDir, cache?.sources);
+    pursChanged = writeIfChanged(generatedPursFile, renderGeneratedRoutesPurs(routes));
+    if (cache) cache.routes = routes;
+  }
+  // Only publish shims once the corresponding modules have compiled.
   if (pursOnly) return { routes, pursChanged };
 
-  const routerContent = renderGeneratedRouterJs({
-    pursSrcDir,
-    pursOutputDir,
-    generatedRouterFile,
-    routes,
-  });
-  writeIfChanged(generatedRouterFile, routerContent);
+  const previous = cache?.published;
+  // A partial write must force a full reconciliation on the next attempt.
+  if (cache) cache.published = undefined;
+  const hasRouter = fs.existsSync(path.join(pursSrcDir, "Router.purs"));
+  if (!previous || routes !== previous.routes || hasRouter !== previous.hasRouter) {
+    const routerContent = renderGeneratedRouterJs({
+      pursSrcDir,
+      pursOutputDir,
+      generatedRouterFile,
+      routes,
+    });
+    writeIfChanged(generatedRouterFile, routerContent);
+  }
 
   const startContent = renderGeneratedStartJs({
     pursSrcDir,
@@ -1578,16 +1173,27 @@ export function syncPureScriptRoutes({
   }
 
   const styleFiles = stylesheets !== undefined ? stylesheets : discoverStyleFiles(pursSrcDir);
-  const expectedShims = new Set();
+  const stylesChanged = !isDeepStrictEqual(styleFiles, previous?.styleFiles);
+  if (routes === previous?.routes && !stylesChanged) {
+    cache.published = { ...previous, hasRouter };
+    return { routes, pursChanged };
+  }
+
+  const expectedShims = new Map();
   for (const r of routes) {
     const shimPath = path.join(shimRoutesDir, r.tanstackRelFile);
-    expectedShims.add(shimPath);
+    expectedShims.set(shimPath, r);
+    if (!(r.isRoot && stylesChanged) && isDeepStrictEqual(r, previous?.shims.get(shimPath))) continue;
     const shimContent = renderTanStackRouteShim(r, shimPath, pursOutputDir, styleFiles, projectRoot, { splitLoader });
     writeIfChanged(shimPath, shimContent);
   }
 
   // Clean up stale shim files when a PureScript route is deleted/renamed
-  if (fs.existsSync(shimRoutesDir)) {
+  if (previous) {
+    for (const file of previous.shims.keys()) {
+      if (!expectedShims.has(file) && fs.existsSync(file) && ownedFile(file)) fs.unlinkSync(file);
+    }
+  } else if (fs.existsSync(shimRoutesDir)) {
     const prune = (dir) => {
       for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
         const full = path.join(dir, entry.name);
@@ -1600,6 +1206,7 @@ export function syncPureScriptRoutes({
     };
     prune(shimRoutesDir);
   }
+  if (cache) cache.published = { routes, hasRouter, styleFiles, shims: expectedShims };
 
   return { routes, pursChanged };
 }

@@ -5,16 +5,6 @@ import {
   getResponseStatus,
 } from "@tanstack/react-start/server";
 
-const API_METHODS = [
-  ["get", "GET"],
-  ["post", "POST"],
-  ["put", "PUT"],
-  ["patch", "PATCH"],
-  ["delete", "DELETE"],
-  ["head", "HEAD"],
-  ["options", "OPTIONS"],
-];
-
 export function mkTestRequest_(opts) {
   const init = {
     method: opts.method,
@@ -142,15 +132,6 @@ export function runApiHandlerInScope_(request, runHandler) {
 }
 
 export function runApiRouteInScope_(spec, params, request, initialContext) {
-  const methodUpper = (request && request.method ? String(request.method) : "GET").toUpperCase();
-  const psKey = methodUpper.toLowerCase();
-  const handler =
-    methodUpper === "HEAD"
-      ? (spec && typeof spec.head === "function" ? spec.head : spec && typeof spec.get === "function" ? spec.get : null)
-      : spec && typeof spec[psKey] === "function"
-        ? spec[psKey]
-        : null;
-
   let thrown;
   let hasError = false;
   const pathname = new URL(request.url, "http://localhost").pathname;
@@ -160,17 +141,7 @@ export function runApiRouteInScope_(spec, params, request, initialContext) {
     fetch: async () => {
       const runStep = async (idx, ctx) => {
         if (idx >= middlewares.length) {
-          if (!handler) {
-            const allow = API_METHODS.filter(([k]) => spec && typeof spec[k] === "function")
-              .map(([, m]) => m)
-              .join(", ");
-            const response = new Response(null, {
-              status: 405,
-              headers: allow ? { Allow: allow } : {},
-            });
-            return { response, context: ctx, request, pathname };
-          }
-          const response = await handler({
+          const response = await spec.dispatch({
             params: params ?? {},
             request,
             context: ctx,
@@ -223,7 +194,7 @@ export function runApiRouteInScope_(spec, params, request, initialContext) {
         }
       }
       const reconciled = reconcileHelperResponse(res);
-      if (methodUpper === "HEAD" && reconciled.body) {
+      if (request.method === "HEAD" && reconciled.body) {
         reconciled.body.cancel().catch(() => {});
         return new Response(null, {
           status: reconciled.status,

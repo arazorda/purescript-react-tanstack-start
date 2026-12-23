@@ -48,15 +48,16 @@ module TanStack.Start.Server
 
 import Prelude
 
+import Control.Alt ((<|>))
 import Control.Monad.Error.Class (catchError, throwError)
 import Control.Promise (Promise)
 import Data.Array as Array
 import Data.ArrayBuffer.Types (Uint8Array)
 import Data.Either (Either(..), either)
 import Data.Maybe (Maybe(..))
-import Data.Nullable (Nullable, toMaybe, toNullable)
+import Data.Nullable (Nullable, toMaybe)
 import Data.String as String
-import Data.Tuple (Tuple(..))
+import Data.Tuple (Tuple(..), fst)
 import Effect (Effect)
 import Effect.Aff (attempt)
 import Effect.Class (liftEffect)
@@ -267,19 +268,29 @@ defineApiRoute
   -> ApiRouteConfig params ctx
   -> CompiledApiRouteSpec
 defineApiRoute _ cfg =
-  unsafeCoerce
-    { middleware: toRawRequestMiddlewareArray cfg.middleware
-    , get: handler cfg.get
-    , post: handler cfg.post
-    , put: handler cfg.put
-    , patch: handler cfg.patch
-    , delete: handler cfg.delete
-    , head: handler cfg.head
-    , options: handler cfg.options
-    }
+  unsafeCoerce { middleware: toRawRequestMiddlewareArray cfg.middleware, dispatch }
   where
-  handler :: Maybe (ApiHandler params ctx) -> Nullable (ApiContext params ctx -> Effect (Promise WebResponse))
-  handler = toNullable <<< map \fn ctx -> fromAff (unsafeRunServerM (fn ctx) >>= liftEffect <<< toWebResponse)
+  -- Register one TanStack ANY handler so missing methods never fall through to SSR.
+  -- A GET route also accepts HEAD unless an explicit handler overrides it.
+  handlers = Array.mapMaybe (\(Tuple name fn) -> map (Tuple name) fn)
+    [ Tuple "GET" cfg.get
+    , Tuple "HEAD" (cfg.head <|> cfg.get)
+    , Tuple "POST" cfg.post
+    , Tuple "PUT" cfg.put
+    , Tuple "PATCH" cfg.patch
+    , Tuple "DELETE" cfg.delete
+    , Tuple "OPTIONS" cfg.options
+    ]
+
+  allow = String.joinWith ", " (map fst handlers)
+
+  dispatch :: ApiContext params ctx -> Effect (Promise WebResponse)
+  dispatch ctx = fromAff do
+    let method = String.toUpper (Http.apiRequestMethod ctx.request)
+    response <- case Array.find (\entry -> fst entry == method) handlers of
+      Just (Tuple _ fn) -> unsafeRunServerM (fn ctx)
+      Nothing -> pure $ Http.withResponseHeader "Allow" allow $ Http.emptyResponse Http.StatusMethodNotAllowed
+    liftEffect $ toWebResponse response
 
 -- | Internal bridge helper used by transformed `createPublicGetFn` calls.
 -- | Rejects `Set-Cookie` headers, executes the `PublicServerM` handler, computes

@@ -59,6 +59,50 @@
           ]
         },
         "test": {
+          "dependencies": [
+            "aff-promise",
+            "foldable-traversable",
+            "foreign",
+            "js-date",
+            "numbers",
+            "refs"
+          ]
+        }
+      },
+      "route-compiler": {
+        "path": "packages/route-compiler",
+        "core": {
+          "dependencies": [
+            {
+              "arrays": ">=7.3.1 <8.0.0"
+            },
+            {
+              "either": ">=6.1.1 <7.0.0"
+            },
+            {
+              "foldable-traversable": ">=6.0.1 <7.0.0"
+            },
+            {
+              "maybe": ">=6.0.1 <7.0.0"
+            },
+            {
+              "nullable": ">=6.0.1 <7.0.0"
+            },
+            {
+              "ordered-collections": ">=3.3.0 <4.0.0"
+            },
+            {
+              "prelude": ">=6.0.3 <7.0.0"
+            },
+            {
+              "strings": ">=6.1.0 <7.0.0"
+            },
+            {
+              "tuples": ">=7.0.1 <8.0.0"
+            }
+          ]
+        },
+        "test": {
           "dependencies": []
         }
       },
@@ -177,6 +221,9 @@
             },
             {
               "arrays": ">=7.0.0 <8.0.0"
+            },
+            {
+              "control": ">=6.0.0 <7.0.0"
             },
             {
               "effect": ">=4.0.0 <5.0.0"

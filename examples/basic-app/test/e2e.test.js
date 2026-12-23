@@ -13,6 +13,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const appRoot = path.resolve(__dirname, "..");
 const repoRoot = path.resolve(appRoot, "../..");
 
+let Rpc;
 let serverHandler;
 let rpcHandlers;
 let toJSONAsync;
@@ -27,6 +28,8 @@ let ControlPromise;
 let noInput;
 
 beforeAll(async () => {
+  const output = process.env.PURS_BACKEND_ES === "1" ? "output-es" : "output";
+  Rpc = await import(path.join(repoRoot, output, "Test.Rpc/index.js"));
   const serverMod = await import(path.join(appRoot, "dist/server/server.js"));
   serverHandler = serverMod.default;
 
@@ -50,96 +53,28 @@ beforeAll(async () => {
   ControlPromise = await import(path.join(repoRoot, "output/Control.Promise/index.js"));
 });
 
-const record = (fields) =>
-  Serializable.wireRecord()(
-    Object.entries(fields).reduceRight(
-      (rest, [name, wire]) => Serializable.wireRowListCons({ reflectSymbol: () => name })(wire)(rest),
-      Serializable.wireRowListNil
-    )
-  );
-
 describe("Wire", () => {
-  it("round-trips nested Maybe, Either and Tuple through JSON, and rejects input of the wrong type", () => {
-    const mmDict = Serializable.wireMaybe(Serializable.wireMaybe(Serializable.wireInt));
-    const cases = [
-      DataMaybe.Nothing.value,
-      new DataMaybe.Just(DataMaybe.Nothing.value),
-      new DataMaybe.Just(new DataMaybe.Just(42)),
-    ];
-
-    for (const c of cases) {
-      const wireJson = JSON.parse(JSON.stringify(mmDict.wire.toWire(c)));
-      const decoded = mmDict.wire.fromWire(wireJson);
-      const safeDecoded = mmDict.wire.safeFromWire(wireJson);
-      expect(safeDecoded instanceof DataEither.Right).toBe(true);
-      if (c instanceof DataMaybe.Nothing) {
-        expect(decoded instanceof DataMaybe.Nothing).toBe(true);
-        expect(safeDecoded.value0 instanceof DataMaybe.Nothing).toBe(true);
-      } else {
-        expect(decoded instanceof DataMaybe.Just).toBe(true);
-        expect(safeDecoded.value0 instanceof DataMaybe.Just).toBe(true);
-        if (c.value0 instanceof DataMaybe.Nothing) {
-          expect(decoded.value0 instanceof DataMaybe.Nothing).toBe(true);
-          expect(safeDecoded.value0.value0 instanceof DataMaybe.Nothing).toBe(true);
-        } else {
-          expect(decoded.value0 instanceof DataMaybe.Just).toBe(true);
-          expect(decoded.value0.value0).toBe(42);
-          expect(safeDecoded.value0.value0.value0).toBe(42);
-        }
-      }
-    }
-
-    // safeFromWire rejects malformed untrusted inputs cleanly without crashing
-    expect(Serializable.wireInt.wire.safeFromWire("not-an-int") instanceof DataEither.Left).toBe(true);
-    expect(Serializable.wireInt.wire.safeFromWire(3.14) instanceof DataEither.Left).toBe(true);
-
-    for (const n of [-2147483648, 2147483647]) {
-      expect(Serializable.wireInt.wire.safeFromWire(n)).toEqual(new DataEither.Right(n));
-    }
-    for (const n of [-2147483649, 2147483648, NaN, Infinity, null, true, "1"]) {
-      expect(Serializable.wireInt.wire.safeFromWire(n)).toBeInstanceOf(DataEither.Left);
-    }
-
+  it("handles native values and rejects invalid JavaScript inputs", () => {
+    expect(Serializable.wireInt.wire.safeFromWire(null)).toBeInstanceOf(DataEither.Left);
     // Reject __proto__ key in untrusted objects
     const protoPayload = JSON.parse('{"__proto__": {"polluted": true}}');
     expect(Serializable.wireObject(Serializable.wireString).wire.safeFromWire(protoPayload)).toBeInstanceOf(
       DataEither.Left
     );
 
-    // Built-in Wire instances for Char, JSDate, and Uint8Array
-    expect(Serializable.wireChar.wire.fromWire(Serializable.wireChar.wire.toWire("Z"))).toBe("Z");
-    expect(Serializable.wireChar.wire.safeFromWire("too-long")).toBeInstanceOf(DataEither.Left);
+    // Native JSDate and Uint8Array representations
     const iso = "2026-12-22T12:34:56.000Z";
     const decodedDate = Serializable.wireJSDate.wire.fromWire(Serializable.wireJSDate.wire.toWire(new Date(iso)));
     expect(decodedDate.toISOString()).toBe(iso);
-    expect(Serializable.wireJSDate.wire.safeFromWire("not-a-date")).toBeInstanceOf(DataEither.Left);
-    // Reject non-ISO / local-timezone strings, calendar rollover dates, and invalid JSDate serialization
-    expect(Serializable.wireJSDate.wire.safeFromWire("0")).toBeInstanceOf(DataEither.Left);
-    expect(Serializable.wireJSDate.wire.safeFromWire("2026/01/01")).toBeInstanceOf(DataEither.Left);
-    expect(Serializable.wireJSDate.wire.safeFromWire("2026-02-31T00:00:00Z")).toBeInstanceOf(DataEither.Left);
     expect(() => Serializable.wireJSDate.wire.toWire(new Date("invalid"))).toThrow(RangeError);
-    // Year 0000 leap day is a valid ISO-8601 date (must not suffer JS Date.UTC 1900 offset)
-    const y0Leap = Serializable.wireJSDate.wire.safeFromWire("0000-02-29T00:00:00.000Z");
-    expect(y0Leap).toBeInstanceOf(DataEither.Right);
-    expect(y0Leap.value0.toISOString()).toBe("0000-02-29T00:00:00.000Z");
-
-    // Non-plain objects (Date, Map, RegExp) are rejected by Record/Object decoders; Unit rejects arbitrary values;
-    // Maybe rejects `{ __ps: "J" }` with missing `v`
+    // Non-plain objects and missing values cross the JavaScript boundary here.
     expect(Serializable.wireObject(Serializable.wireString).wire.safeFromWire(new Date())).toBeInstanceOf(DataEither.Left);
-    expect(record({}).wire.safeFromWire(new Map())).toBeInstanceOf(DataEither.Left);
+    expect(Serializable.wireRecord()(Serializable.wireRowListNil).wire.safeFromWire(new Map())).toBeInstanceOf(DataEither.Left);
     expect(Serializable.wireUnit.wire.safeFromWire("not-unit")).toBeInstanceOf(DataEither.Left);
     expect(Serializable.wireUnit.wire.safeFromWire(undefined)).toBeInstanceOf(DataEither.Right);
     expect(Serializable.wireUnit.wire.safeFromWire(null)).toBeInstanceOf(DataEither.Right);
-    expect(mmDict.wire.safeFromWire({ __ps: "J" })).toBeInstanceOf(DataEither.Left);
-    for (const invalid of [
-      "1900-02-29T12:00:00Z", "2024-04-31T12:00:00Z", "2024-01-01T24:00:00Z",
-      "2024-01-01T12:00:00+24:00", "2024-01-01T12:00:00+01:60",
-    ]) {
-      expect(Serializable.wireJSDate.wire.safeFromWire(invalid)).toBeInstanceOf(DataEither.Left);
-    }
-    for (const iso of ["2000-02-29T23:59:59.123+04:00", "-000001-03-01T00:00:00Z", "+010000-01-01T00:00:00Z"]) {
-      expect(Serializable.wireJSDate.wire.safeFromWire(iso)).toEqual(new DataEither.Right(new Date(iso)));
-    }
+    expect(Serializable.wireMaybe(Serializable.wireMaybe(Serializable.wireInt)).wire.safeFromWire({ __ps: "J" }))
+      .toBeInstanceOf(DataEither.Left);
     const rawBytes = new Uint8Array([10, 20, 30, 255]);
     const encodedBytes = Serializable.wireUint8Array.wire.toWire(rawBytes);
     expect(typeof encodedBytes).toBe("string");
@@ -149,29 +84,6 @@ describe("Wire", () => {
     expect(decodedBytes.buffer.byteLength).toBe(rawBytes.byteLength);
     expect(decodedBytes.byteOffset).toBe(0);
     expect(Serializable.wireUint8Array.wire.safeFromWire("%%%invalid%%%")).toBeInstanceOf(DataEither.Left);
-
-    // Record safeFromWire ignores Object.prototype properties on omitted keys
-    const protoFieldRec = record({ constructor: Serializable.wireMaybe(Serializable.wireString) });
-    const decodedProtoField = protoFieldRec.wire.safeFromWire({});
-    expect(decodedProtoField).toBeInstanceOf(DataEither.Right);
-    expect(decodedProtoField.value0.constructor).toBeInstanceOf(DataMaybe.Nothing);
-
-    const eitherDict = Serializable.wireEither(Serializable.wireString)(
-      Serializable.wireTuple(Serializable.wireInt)(Serializable.wireBoolean)
-    );
-    const leftDecoded = eitherDict.wire.fromWire(
-      JSON.parse(JSON.stringify(eitherDict.wire.toWire(new DataEither.Left("oops"))))
-    );
-    expect(leftDecoded instanceof DataEither.Left).toBe(true);
-    expect(leftDecoded.value0).toBe("oops");
-
-    const rightDecoded = eitherDict.wire.fromWire(
-      JSON.parse(JSON.stringify(eitherDict.wire.toWire(new DataEither.Right(new DataTuple.Tuple(7, true)))))
-    );
-    expect(rightDecoded instanceof DataEither.Right).toBe(true);
-    expect(rightDecoded.value0 instanceof DataTuple.Tuple).toBe(true);
-    expect(rightDecoded.value0.value0).toBe(7);
-    expect(rightDecoded.value0.value1).toBe(true);
   });
 });
 
@@ -306,60 +218,12 @@ describe("purescript-react-tanstack-start E2E (production build)", () => {
     const Server = await import("../../../output/TanStack.Start.Server/index.js");
     const Http = await import("../../../output/TanStack.Start.Http/index.js");
 
-    const req = Testing.mkTestRequest({
-      ...Testing.defaultTestRequest,
-      headers: { cookie: "session=tok123", "x-custom": "hello" },
-    });
-    const cookieVal = await ControlPromise.fromAff(
-      Testing.runTestServerMWithRequest(req)(Server.getCookie("session"))
-    )();
-    expect(cookieVal).toBeInstanceOf(DataMaybe.Just);
-    expect(cookieVal.value0).toBe("tok123");
-
     const EffectAff = await import("../../../output/Effect.Aff/index.js");
-    // Reconciles ServerM response helpers (setResponseHeader, setCookie, setResponseStatus)
-    const apiRes = await ControlPromise.fromAff(
-      Testing.runTestApiHandler((ctx) =>
-        EffectAff.bindAff.bind(Server.setResponseHeader("x-helper-hdr")("applied"))(() =>
-          EffectAff.bindAff.bind(Server.setCookie("sid")("tok-abc"))(() =>
-            EffectAff.bindAff.bind(Server.setResponseStatus(Http.StatusAccepted.value))(() =>
-              EffectAff.applicativeAff.pure(Http.textResponse(Http.StatusOK.value)(Http.apiRequestHeader("x-custom")(ctx.request).value0))
-            )
-          )
-        )
-      )({
-        params: {},
-        request: req,
-        context: {},
-      })
-    )();
-    expect(Http.webResponseStatus(apiRes)).toBe(202);
-    expect(apiRes.headers.get("x-helper-hdr")).toBe("applied");
-    expect(apiRes.headers.get("set-cookie")).toContain("sid=tok-abc");
-    expect(await ControlPromise.fromAff(Http.readWebResponseText(apiRes))()).toBe("hello");
-
-    // Thrown ServerM errors reject instead of resolving `undefined`
-    await expect(
-      ControlPromise.fromAff(
-        Testing.runTestServerMWithRequest(req)(EffectAff.monadThrowAff.throwError(new Error("test-boom")))
-      )()
-    ).rejects.toThrow("test-boom");
-
-    await expect(
-      ControlPromise.fromAff(
-        Testing.runTestApiHandler(() => EffectAff.monadThrowAff.throwError(new Error("handler-boom")))({
-          params: {},
-          request: req,
-          context: {},
-        })
-      )()
-    ).rejects.toThrow("handler-boom");
-
     const appRes = await fetchApp(serverHandler, "/robots.txt");
     expect(appRes.status).toBe(200);
     expect(await appRes.text()).toContain("User-agent: *");
 
-    // Testing helpers: mkTestBytesRequest, withTestServerEnv, runTestPublicServerM, runTestApiRoute
+    // Native Uint8Array request body
     const rawBytes = new Uint8Array([1, 2, 3, 250, 255]);
     const bytesReq = Testing.mkTestBytesRequest({
       method: "POST",
@@ -371,212 +235,6 @@ describe("purescript-react-tanstack-start E2E (production build)", () => {
       Testing.runTestServerM(Server.readApiRequestBytes(bytesReq))
     )();
     expect(echoedBytes).toEqual(rawBytes);
-
-    // withTestServerEnv sets/unsets env vars and restores on both success and failure
-    const ServerM = await import("../../../output/TanStack.Start.ServerM/index.js");
-    const prevEnvKey = "PS_TEST_SCOPED_ENV_DEMO";
-    const existedBefore = Object.prototype.hasOwnProperty.call(process.env, prevEnvKey);
-    const prevVal = process.env[prevEnvKey];
-    process.env.PS_TEST_KEEP_ENV = "original";
-    try {
-      const envInside = await ControlPromise.fromAff(
-        Testing.withTestServerEnv({
-          [prevEnvKey]: new DataMaybe.Just("scoped-val"),
-          PS_TEST_KEEP_ENV: DataMaybe.Nothing.value,
-        })(
-          Testing.runTestPublicServerM(
-            EffectAff.bindAff.bind(Server.getServerEnv(ServerM.monadServerPublicServerM)(prevEnvKey))((a) =>
-              EffectAff.bindAff.bind(Server.getServerEnv(ServerM.monadServerPublicServerM)("PS_TEST_KEEP_ENV"))((b) =>
-                EffectAff.applicativeAff.pure({ a, b })
-              )
-            )
-          )
-        )
-      )();
-      expect(envInside.a).toBeInstanceOf(DataMaybe.Just);
-      expect(envInside.a.value0).toBe("scoped-val");
-      expect(envInside.b).toBeInstanceOf(DataMaybe.Nothing);
-      expect(process.env[prevEnvKey]).toBe(existedBefore ? prevVal : undefined);
-      expect(process.env.PS_TEST_KEEP_ENV).toBe("original");
-
-      await expect(
-        ControlPromise.fromAff(
-          Testing.withTestServerEnv({ PS_TEST_KEEP_ENV: new DataMaybe.Just("transient") })(
-            EffectAff.monadThrowAff.throwError(new Error("env-boom"))
-          )
-        )()
-      ).rejects.toThrow("env-boom");
-      expect(process.env.PS_TEST_KEEP_ENV).toBe("original");
-    } finally {
-      delete process.env.PS_TEST_KEEP_ENV;
-    }
-
-    // runTestApiRoute & runTestApiRouteWithContext dispatch CompiledApiRouteSpec, return 405+Allow, and run middleware
-    const demoApiSpec = {
-      middleware: [
-        {
-          options: {
-            server: async ({ request, context, next }) => {
-              if (request.headers.get("x-block") === "1") {
-                return new Response("blocked", { status: 403 });
-              }
-              return next({ context: { fromMw: "mw-ok" } });
-            },
-          },
-        },
-      ],
-      get: (ctx) => () =>
-        ControlPromise.fromAff(
-          EffectAff.bindAff.bind(Server.setResponseHeader("x-from-serverm")("yes"))(() =>
-            EffectAff.monadEffectAff.liftEffect(
-              Http.toWebResponse(
-                Http.withCookie("c2")("v2")(
-                  Http.withCookie("c1")("v1")(
-                    Http.textResponse(Http.StatusOK.value)(`${ctx.params.id}:${ctx.context.fromMw}:${ctx.context.seeded}`)
-                  )
-                )
-              )
-            )
-          )
-        )(),
-      post: null,
-      put: null,
-      patch: null,
-      delete: null,
-      head: null,
-      options: null,
-    };
-
-    const routeGetRes = await ControlPromise.fromAff(
-      Testing.runTestApiRouteWithContext(demoApiSpec)({
-        params: { id: "42" },
-        request: Testing.mkTestRequest(Testing.defaultTestRequest),
-        context: { seeded: "init" },
-      })
-    )();
-    expect(routeGetRes.status).toBe(200);
-    expect(routeGetRes.headers.get("x-from-serverm")).toBe("yes");
-    expect(Http.webResponseSetCookies(routeGetRes)).toHaveLength(2);
-    expect(await routeGetRes.text()).toBe("42:mw-ok:init");
-
-    const routeBlockedRes = await ControlPromise.fromAff(
-      Testing.runTestApiRoute(demoApiSpec)({
-        params: { id: "42" },
-        request: Testing.mkTestRequest({
-          ...Testing.defaultTestRequest,
-          headers: { "x-block": "1" },
-        }),
-      })
-    )();
-    expect(routeBlockedRes.status).toBe(403);
-    expect(await routeBlockedRes.text()).toBe("blocked");
-
-    const route405Res = await ControlPromise.fromAff(
-      Testing.runTestApiRoute(demoApiSpec)({
-        params: {},
-        request: Testing.mkTestRequest({ ...Testing.defaultTestRequest, method: "DELETE" }),
-      })
-    )();
-    expect(route405Res.status).toBe(405);
-    expect(route405Res.headers.get("allow")).toBe("GET");
-
-    // runTestApiRoute parity: HEAD falls back to GET with empty body, middleware runs before 405,
-    // and thrown redirect/notFound become HTTP 307/404 responses
-    const routeHeadRes = await ControlPromise.fromAff(
-      Testing.runTestApiRouteWithContext(demoApiSpec)({
-        params: { id: "42" },
-        request: Testing.mkTestRequest({ ...Testing.defaultTestRequest, method: "HEAD" }),
-        context: { seeded: "init" },
-      })
-    )();
-    expect(routeHeadRes.status).toBe(200);
-    expect(await routeHeadRes.text()).toBe("");
-
-    const routeBlocked405 = await ControlPromise.fromAff(
-      Testing.runTestApiRoute(demoApiSpec)({
-        params: {},
-        request: Testing.mkTestRequest({
-          ...Testing.defaultTestRequest,
-          method: "DELETE",
-          headers: { "x-block": "1" },
-        }),
-      })
-    )();
-    expect(routeBlocked405.status).toBe(403);
-
-    const { redirect: tsRedirect, notFound: tsNotFound } = await import("@tanstack/react-router");
-    const signalApiSpec = {
-      middleware: [
-        {
-          options: {
-            server: async ({ request, next }) => {
-              if (request.headers.get("x-redir") === "1") throw tsRedirect({ href: "/login" });
-              if (request.headers.get("x-nf") === "1") throw tsNotFound();
-              return next();
-            },
-          },
-        },
-      ],
-      get: () => () => Promise.resolve(new Response("ok")),
-    };
-    const sigRedirRes = await ControlPromise.fromAff(
-      Testing.runTestApiRoute(signalApiSpec)({
-        params: {},
-        request: Testing.mkTestRequest({ ...Testing.defaultTestRequest, headers: { "x-redir": "1" } }),
-      })
-    )();
-    expect(sigRedirRes.status).toBe(307);
-    expect(sigRedirRes.headers.get("location")).toBe("/login");
-
-    const sigNfRes = await ControlPromise.fromAff(
-      Testing.runTestApiRoute(signalApiSpec)({
-        params: {},
-        request: Testing.mkTestRequest({ ...Testing.defaultTestRequest, headers: { "x-nf": "1" } }),
-      })
-    )();
-    expect(sigNfRes.status).toBe(404);
-
-    // Pure HTTP cookie helpers, RFC 6265 name validation, tryWithCookieOptions, apiRequestSearchParams & isSecureApiRequest
-    const cookieReq = Testing.mkTestRequest({
-      ...Testing.defaultTestRequest,
-      url: "http://example.com/api/cart?tag=a&tag=b",
-      headers: {
-        cookie: 'a=hello%20world; b="quoted=val"; bad=%E0%A4%A; a=second; __proto__=safe',
-        "x-forwarded-proto": "https, http",
-      },
-    });
-    expect(Http.apiRequestSearchParams("tag")(cookieReq)).toEqual(["a", "b"]);
-    expect(Http.tryWithCookie("bad(name)/@")("v")(Http.emptyResponse(Http.StatusNoContent.value))).toBeInstanceOf(DataEither.Left);
-    expect(Http.tryWithCookieOptions("__Host-sid")("v")(Http.devCookieOptions)(Http.emptyResponse(Http.StatusNoContent.value))).toBeInstanceOf(DataEither.Left);
-    expect(Http.tryWithCookie("good_sid")("v")(Http.emptyResponse(Http.StatusNoContent.value))).toBeInstanceOf(DataEither.Right);
-    expect(Http.apiRequestCookie("a")(cookieReq)).toEqual(new DataMaybe.Just("hello world"));
-    expect(Http.apiRequestCookie("b")(cookieReq)).toEqual(new DataMaybe.Just("quoted=val"));
-    expect(Http.apiRequestCookie("bad")(cookieReq)).toEqual(new DataMaybe.Just("%E0%A4%A"));
-    expect(Http.apiRequestCookie("missing")(cookieReq)).toBeInstanceOf(DataMaybe.Nothing);
-    const parsedCookies = Http.apiRequestCookies(cookieReq);
-    expect(parsedCookies.a).toBe("hello world");
-    expect(Object.prototype.hasOwnProperty.call(parsedCookies, "__proto__")).toBe(true);
-    expect(Http.isSecureApiRequest({ xForwardedProto: false })(cookieReq)).toBe(false);
-    expect(Http.isSecureApiRequest({ xForwardedProto: true })(cookieReq)).toBe(true);
-    const httpsReq = Testing.mkTestRequest({ ...Testing.defaultTestRequest, url: "https://example.com/" });
-    expect(Http.isSecureApiRequest({ xForwardedProto: false })(httpsReq)).toBe(true);
-
-    const multiCookieRes = Http.toWebResponse(
-      Http.clearCookieWithOptions("session")({ ...Http.devCookieOptions, path: "/shop" })(
-        Http.withCookieOptions("part")("p")({ ...Http.devCookieOptions, partitioned: true })(
-          Http.withCookie("browser_id")("bid-1")(
-            Http.emptyResponse(Http.StatusNoContent.value)
-          )
-        )
-      )
-    )();
-    const setCookies = Http.webResponseSetCookies(multiCookieRes);
-    expect(setCookies).toHaveLength(3);
-    expect(setCookies[0]).toBe("browser_id=bid-1; Path=/; HttpOnly; Secure; SameSite=Lax");
-    expect(setCookies[1]).toContain("part=p");
-    expect(setCookies[1]).toContain("Partitioned");
-    expect(setCookies[1]).toContain("Secure");
-    expect(setCookies[2]).toBe("session=; Max-Age=0; Path=/shop; HttpOnly; SameSite=Lax");
 
     // createPublicGetFn E2E: dynamic cache headers attached ONLY on success, short-TTL on NotFound, NEVER on error
     const pubPostUrl = rpcHandlers.getPublicPostById_createServerFn_handler.url;
@@ -619,13 +277,7 @@ describe("purescript-react-tanstack-start E2E (production build)", () => {
       rpcHandlers.getPublicPostById_createServerFn_handler,
       "GET"
     );
-    const postIdWire = record({ postId: Serializable.wireString });
-    const postWireDict = record({ id: Serializable.wireString, title: Serializable.wireString, body: Serializable.wireString });
-    const pubNfEither = await ControlPromise.fromAff(
-      ServerFnMod.callServerFn(ServerFnMod.serverFnInput(postIdWire))(postWireDict)(rpcPubPost)({ postId: "999" })
-    )();
-    expect(pubNfEither).toBeInstanceOf(DataEither.Left);
-    expect(pubNfEither.value0).toBeInstanceOf(ServerFnMod.NotFoundError);
+    await Rpc.publicPost(rpcPubPost)();
 
     const pubFailUrl = rpcHandlers.getPublicFailingFn_createServerFn_handler.url;
     const pubPayloadEmpty = await toJSONAsync({ data: undefined });
@@ -715,12 +367,7 @@ describe("purescript-react-tanstack-start E2E (production build)", () => {
     expect(await rawCsvRes.text()).toMatch(/^label,count\nnotes,\d+\n$/);
 
     // RawServerFn invoked through PureScript callRawServerFn
-    const labelWire = record({ label: Serializable.wireString });
-    const rawCallEither = await ControlPromise.fromAff(
-      ServerFnMod.callRawServerFn(ServerFnMod.serverFnInput(labelWire))(rpcRawCsv)({ label: "ps" })
-    )();
-    expect(rawCallEither).toBeInstanceOf(DataEither.Right);
-    expect(await ControlPromise.fromAff(Http.readWebResponseText(rawCallEither.value0))()).toMatch(/^label,count\nps,\d+\n$/);
+    expect(await Rpc.csv(rpcRawCsv)()).toMatch(/^label,count\nps,\d+\n$/);
 
     // Cross-site CSRF failure rejects cleanly in createRpcTestClient instead of returning 403 Response as data
     const badSiteClient = await createRpcTestClient(serverHandler, rpcHandlers.getPostById_createServerFn_handler, "GET", {
@@ -849,24 +496,23 @@ describe("purescript-react-tanstack-start E2E (production build)", () => {
     expect(typeof compiledRootWithGuard.beforeLoad).toBe("function");
   });
 
-  it("handles RawStream unwrap on both server RawStream wrappers and client ReadableStreams, HttpStatus 200-599/205, SSE sanitization & stream cancellation, partitioned cookies, and immutable NextResult headers", async () => {
+  it("unwraps native ReadableStreams and isolates per-request router options", async () => {
     const Http = await import("../../../output/TanStack.Start.Http/index.js");
-    const Server = await import("../../../output/TanStack.Start.Server/index.js");
-    const Middleware = await import("../../../output/TanStack.Start.Middleware/index.js");
     const EffectAff = await import("../../../output/Effect.Aff/index.js");
 
-    // 1. unwrapRawStream works on both server RawStream wrapper AND client deserialized ReadableStream
-    const byteStream = Serializable.createByteStream((ctrl) =>
-      EffectAff.bindAff.bind(EffectAff.monadEffectAff.liftEffect(ctrl.enqueueText("hello-raw")))(() =>
-        EffectAff.monadEffectAff.liftEffect(ctrl.close)
-      )
-    )();
+    // unwrapRawStream works on both server RawStream wrapper AND client deserialized ReadableStream
+    const byteStream = new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode("hello-raw"));
+        controller.close();
+      },
+    });
     const wrapped = Http.rawTextStream(byteStream);
     expect(Http.unwrapRawStream(wrapped)).toBe(byteStream);
     expect(Http.unwrapRawStream(byteStream)).toBe(byteStream);
     expect(await ControlPromise.fromAff(Serializable.readByteStreamText(Http.unwrapRawStream(byteStream)))()).toBe("hello-raw");
 
-    // 2. streamNoteLines RPC endpoint streams framed RawStream and createRpcTestClient decodes it to ReadableStream -> unwrapRawStream -> readByteStreamText
+    // streamNoteLines RPC endpoint streams framed RawStream and createRpcTestClient decodes it to ReadableStream -> unwrapRawStream -> readByteStreamText
     const rpcStream = await createRpcTestClient(serverHandler, rpcHandlers.streamNoteLines_createServerFn_handler, "GET");
     const streamedFromClient = await rpcStream();
     expect(streamedFromClient).toBeInstanceOf(ReadableStream);
@@ -875,67 +521,7 @@ describe("purescript-react-tanstack-start E2E (production build)", () => {
     )();
     expect(decodedStreamText).toBe("chunk-1\nchunk-2\n");
 
-    // 3. HttpStatus rejects < 200 and strips body for 205 Reset Content
-    expect(Http.customStatus(100)).toBeInstanceOf(DataMaybe.Nothing);
-    expect(Http.customStatus(199)).toBeInstanceOf(DataMaybe.Nothing);
-    const s205 = Http.customStatus(205);
-    expect(s205).toBeInstanceOf(DataMaybe.Just);
-    const res205 = Http.toWebResponse(Http.textResponse(s205.value0)("ignored"))();
-    expect(res205.status).toBe(205);
-    expect(await res205.text()).toBe("");
-
-    // 4. sseResponse omits HTTP/2-forbidden connection header; formatSseEvent sanitizes CR/LF/NUL
-    const sse = Http.sseResponse(byteStream);
-    expect(sse.headers.some((t) => t.value0.toLowerCase() === "connection")).toBe(false);
-    const sanitizedSse = Serializable.createSseStream((ctrl) =>
-      EffectAff.bindAff.bind(
-        EffectAff.monadEffectAff.liftEffect(
-          ctrl.send({
-            event: new DataMaybe.Just("bad\nevent: injected"),
-            id: new DataMaybe.Just("1\r\n\0id: 2"),
-            data: "a\rb\nc",
-          })
-        )
-      )(() => EffectAff.monadEffectAff.liftEffect(ctrl.close))
-    )();
-    expect(await ControlPromise.fromAff(Serializable.readByteStreamText(sanitizedSse))()).toBe(
-      "event: badevent: injected\nid: 1id: 2\ndata: a\ndata: b\ndata: c\n\n"
-    );
-
-    // 5. Cancelling a ByteStream kills the producer Aff fiber and runs cleanup
-    let cleanedUp = false;
-    const cancellable = Serializable.createByteStream(() =>
-      EffectAff.generalBracket(EffectAff.applicativeAff.pure(undefined))({
-        killed: () => () => EffectAff.monadEffectAff.liftEffect(() => { cleanedUp = true; }),
-        failed: () => () => EffectAff.applicativeAff.pure(undefined),
-        completed: () => () => EffectAff.applicativeAff.pure(undefined),
-      })(() => EffectAff.delay(60000))
-    )();
-    await cancellable.cancel("client-gone");
-    await vi.waitFor(() => expect(cleanedUp).toBe(true), { timeout: 2000 });
-
-    // 6. Partitioned cookies always enforce Secure=true (even from devCookieOptions)
-    const Testing = await import("../../../output/TanStack.Start.Testing/index.js");
-    const req = Testing.mkTestRequest(Testing.defaultTestRequest);
-    const cookieRes = await ControlPromise.fromAff(
-      Testing.runTestApiHandler(() =>
-        EffectAff.bindAff.bind(
-          Server.setCookieWithOptions("part")("v")({ ...Server.devCookieOptions, partitioned: true })
-        )(() => EffectAff.applicativeAff.pure(Http.emptyResponse(Http.StatusNoContent.value)))
-      )({ params: {}, request: req, context: {} })
-    )();
-    const setCookie = cookieRes.headers.get("set-cookie") || "";
-    expect(setCookie).toMatch(/Partitioned/i);
-    expect(setCookie).toMatch(/Secure/i);
-
-    // 7. setNextResultHeader / appendNextResultHeader safely clone immutable Response.headers
-    const immutableNext = { response: Response.redirect("https://example.com/", 302) };
-    await ControlPromise.fromAff(Middleware.setNextResultHeader("x-mutated")("ok")(immutableNext))();
-    await ControlPromise.fromAff(Middleware.appendNextResultHeader("x-multi")("a")(immutableNext))();
-    expect((await ControlPromise.fromAff(Middleware.nextResultHeader("x-mutated")(immutableNext))()).value0).toBe("ok");
-    expect(immutableNext.response.headers.get("x-multi")).toBe("a");
-
-    // 8. defineRouterOptionsPerRequest produces isolated per-request nonces and dehydrate/hydrate state
+    // defineRouterOptionsPerRequest produces isolated per-request nonces and dehydrate/hydrate state
     const RouteMod = await import("../../../output/TanStack.Router.Route/index.js");
     let seq = 0;
     const perReqFactory = RouteMod.defineRouterOptionsPerRequest(() => {
@@ -1252,6 +838,22 @@ describe("purescript-react-tanstack-start E2E (production build)", () => {
     expect(html).not.toContain("Client-Only Selective SSR Route");
   });
 
+  it("returns 405 and Allow for unsupported API methods instead of rendering HTML", async () => {
+    for (const [url, allow] of [["/robots.txt", "GET, HEAD"], ["/api/stream", "GET, HEAD, POST"]]) {
+      for (const method of ["PUT", "OPTIONS"]) {
+        for (const accept of ["*/*", "application/json"]) {
+          const res = await fetchApp(serverHandler, url, { method, headers: { accept } });
+          expect(res.status).toBe(405);
+          expect(res.headers.get("allow")).toBe(allow);
+          expect(await res.text()).toBe("");
+        }
+      }
+      const head = await fetchApp(serverHandler, url, { method: "HEAD" });
+      expect(head.status).toBe(200);
+      expect(await head.text()).toBe("");
+    }
+  });
+
   it("streams SSE events, preserves multi-value headers, and echoes binary bytes on /api/stream", async () => {
     const sseRes = await serverHandler.fetch(new Request("http://localhost:3000/api/stream"));
     expect(sseRes.status).toBe(200);
@@ -1439,49 +1041,8 @@ describe("purescript-react-tanstack-start E2E (production build)", () => {
 
   it("executes real HTTP POST RPC for addNote & POST-only FormData addNoteForm", async () => {
     const clientAddNote = await createRpcTestClient(serverHandler, rpcHandlers.addNote_createServerFn_handler, "POST");
-    const noteWire = record({ id: Serializable.wireInt, title: Serializable.wireString });
-    const titleInWire = record({ title: Serializable.wireString });
-
-    // Validation error via safeFromWire + domain check
-    const badEither = await ControlPromise.fromAff(
-      ServerFnMod.callServerFn(ServerFnMod.serverFnInput(titleInWire))(noteWire)(clientAddNote)({ title: "   " })
-    )();
-    expect(badEither instanceof DataEither.Left).toBe(true);
-    expect(badEither.value0 instanceof ServerFnMod.ValidationError).toBe(true);
-    expect(badEither.value0.value0).toBe("Title cannot be empty");
-
-    // Valid JSON POST RPC
-    const okEither = await ControlPromise.fromAff(
-      ServerFnMod.callServerFn(ServerFnMod.serverFnInput(titleInWire))(noteWire)(clientAddNote)({
-        title: "Created over HTTP POST RPC",
-      })
-    )();
-    expect(okEither instanceof DataEither.Right).toBe(true);
-    expect(okEither.value0.title).toBe("Created over HTTP POST RPC");
-    expect(okEither.value0.id).toBe(3);
-
-    // POST-only FormData RPC (addNoteForm)
-    const clientFormNote = await createRpcTestClient(
-      serverHandler,
-      rpcHandlers.addNoteForm_createServerFn_handler,
-      "POST"
-    );
-    const badFd = new FormData();
-    badFd.append("title", "  ");
-    const badFormRes = await ControlPromise.fromAff(
-      ServerFnMod.callServerFn(ServerFnMod.serverFnInputFormData)(noteWire)(clientFormNote)(badFd)
-    )();
-    expect(badFormRes instanceof DataEither.Left).toBe(true);
-    expect(badFormRes.value0 instanceof ServerFnMod.ValidationError).toBe(true);
-
-    const goodFd = new FormData();
-    goodFd.append("title", "Created via FormData POST");
-    const goodFormRes = await ControlPromise.fromAff(
-      ServerFnMod.callServerFn(ServerFnMod.serverFnInputFormData)(noteWire)(clientFormNote)(goodFd)
-    )();
-    expect(goodFormRes instanceof DataEither.Right).toBe(true);
-    expect(goodFormRes.value0.title).toBe("Created via FormData POST");
-    expect(goodFormRes.value0.id).toBe(4);
+    const clientFormNote = await createRpcTestClient(serverHandler, rpcHandlers.addNoteForm_createServerFn_handler, "POST");
+    await Rpc.addNotes({ json: clientAddNote, form: clientFormNote })();
   });
 
   it("returns only the presence of the server setting over RPC", async () => {
@@ -1504,23 +1065,7 @@ describe("purescript-react-tanstack-start E2E (production build)", () => {
 
   it("round-trips Maybe Post via GET RPC", async () => {
     const clientGetPost = await createRpcTestClient(serverHandler, rpcHandlers.getPostById_createServerFn_handler, "GET");
-    const postIdInWire = record({ postId: Serializable.wireString });
-    const maybePostWire = Serializable.wireMaybe(
-      record({ id: Serializable.wireString, title: Serializable.wireString, body: Serializable.wireString })
-    );
-
-    const foundEither = await ControlPromise.fromAff(
-      ServerFnMod.callServerFn(ServerFnMod.serverFnInput(postIdInWire))(maybePostWire)(clientGetPost)({ postId: "1" })
-    )();
-    expect(foundEither instanceof DataEither.Right).toBe(true);
-    expect(foundEither.value0 instanceof DataMaybe.Just).toBe(true);
-    expect(foundEither.value0.value0.title).toBe("Type-Safe Full-Stack PureScript");
-
-    const missingEither = await ControlPromise.fromAff(
-      ServerFnMod.callServerFn(ServerFnMod.serverFnInput(postIdInWire))(maybePostWire)(clientGetPost)({ postId: "999" })
-    )();
-    expect(missingEither instanceof DataEither.Right).toBe(true);
-    expect(missingEither.value0 instanceof DataMaybe.Nothing).toBe(true);
+    await Rpc.posts(clientGetPost)();
   });
 });
 
@@ -1670,9 +1215,8 @@ describe("hooks", () => {
     expect(seenLoc[1]).toBe(seenLoc[0]);
   });
 
-  it("encodes Link _aria, _data, activeProps, and functional updateSearch, and parses recordSearchCodec", async () => {
+  it("encodes Link _aria, _data, activeProps, and functional updateSearch", async () => {
     const Components = await import("../../../output/TanStack.Router.Components/index.js");
-    const Search = await import("../../../output/TanStack.Router.Search/index.js");
     const Hooks = await import("../../../output/TanStack.Router.Hooks/index.js");
     const { index, about } = await import("../../../output/Generated.Routes/index.js");
 
@@ -1690,31 +1234,6 @@ describe("hooks", () => {
     expect(linkEl.props.activeOptions).toEqual({ exact: true });
     expect(typeof linkEl.props.search).toBe("function");
     expect(linkEl.props.search({ filter: "SSR" })).toEqual({ filter: "SSR-next" });
-
-    // Search parameter parsers & serializers
-    expect(Search.intParam.parse("42").value0).toBe(42);
-    expect(Search.intParam.parse(" 42 ").value0).toBe(42);
-    expect(Search.intParam.parse(7).value0).toBe(7);
-    expect(Search.intParam.parse("nope")).toBeInstanceOf(DataMaybe.Nothing);
-    expect(Search.numberParam.parse("3.5").value0).toBe(3.5);
-    expect(Search.numberParam.parse("12px")).toBeInstanceOf(DataMaybe.Nothing);
-    expect(Search.numberParam.parse("Infinity")).toBeInstanceOf(DataMaybe.Nothing);
-    expect(Search.numberParam.serialize(Number.NaN)).toBeInstanceOf(DataMaybe.Nothing);
-    expect(Search.numberParam.serialize(Number.POSITIVE_INFINITY)).toBeInstanceOf(DataMaybe.Nothing);
-    expect(Search.numberParam.serialize(3.5)).toEqual(new DataMaybe.Just(3.5));
-    expect(Search.optionalParam(Search.trimmedStringParam).serialize(new DataMaybe.Just("   "))).toBeInstanceOf(DataMaybe.Nothing);
-    expect(Search.trimmedStringParam.parse(1999)).toEqual(new DataMaybe.Just("1999"));
-    expect(Search.trimmedStringParam.parse(true)).toEqual(new DataMaybe.Just("true"));
-    expect(Search.trimmedStringParam.parse(NaN)).toBeInstanceOf(DataMaybe.Nothing);
-    expect(Search.trimmedStringParam.parse({})).toBeInstanceOf(DataMaybe.Nothing);
-    expect(Search.stringParam.parse(2001)).toEqual(new DataMaybe.Just("2001"));
-    expect(Search.booleanParam.parse("true").value0).toBe(true);
-    expect(Search.booleanParam.parse("false").value0).toBe(false);
-    expect(Search.stringArrayParam.parse("one").value0).toEqual(["one"]);
-    expect(Search.stringArrayParam.parse(1999).value0).toEqual(["1999"]);
-    expect(Search.stringArrayParam.parse(["a", "b"]).value0).toEqual(["a", "b"]);
-    expect(Search.stringArrayParam.parse([1999, "jazz"]).value0).toEqual(["1999", "jazz"]);
-    expect(Search.stringArrayParam.parse([{}])).toBeInstanceOf(DataMaybe.Nothing);
 
     // useRouterState, useServerFn referential stability, and matchRouteAny
     const { postsPostId } = await import("../../../output/Generated.Routes/index.js");
@@ -1844,6 +1363,27 @@ describe("locale rewrite", () => {
     expect(router.buildLocation({ to: "/api/files/a" }).publicHref).toBe("/api/files/a");
   });
 
+  it("keeps route priority, case and trailing slash semantics in the locale index", async () => {
+    const { router } = await localizedRouter({
+      href: "/fr/about",
+      routePaths: [
+        ["/news/featured", false], ["/NEWS/FEATURED", true], ["/news/$id", true],
+        ["/news/old", false], ["/api/health", true], ["/Résumé", true], ["/og/{$id}.png", true],
+      ],
+    });
+    const rewrite = router.options.rewrite.output;
+    const output = (pathname) => {
+      const url = new URL(pathname, "https://example.test");
+      return (rewrite({ url }) ?? url).pathname;
+    };
+    expect(output("/News/Featured/")).toBe("/fr/News/Featured/");
+    expect(output("/news/old")).toBe("/news/old");
+    expect(output("/API/Health/")).toBe("/API/Health/");
+    expect(output("/og/42.png")).toBe("/og/42.png");
+    expect(output("/og/42.jpg")).toBe("/fr/og/42.jpg");
+    expect(output("/fr/api/health")).toBe("/fr/api/health");
+  });
+
   it("redirects to another language with a new document", async () => {
     const Route = await import("../../../output/TanStack.Router.Route/index.js");
     const { locales, localization } = await localizedRouter({ href: "/fr/about" });
@@ -1851,16 +1391,12 @@ describe("locale rewrite", () => {
     expect(target.options).toMatchObject({ href: "/about", reloadDocument: true });
   });
 
-  it("rejects repeated and malformed codes and prevents protocol-relative open redirects", async () => {
+  it("rejects repeated and malformed codes and encodes alternate links", async () => {
     await expect(localizedRouter({ href: "/", prefixed: ["en"] })).rejects.toThrow(/must be unique/);
     await expect(localizedRouter({ href: "/", prefixed: ["fr/ca"] })).rejects.toThrow(/Invalid locale code/);
 
     const Locale = await import("../../../output/TanStack.Router.Locale/index.js");
     const locales = Locale.defineLocales({ code: (c) => c, default: "en", prefixed: ["fr"] });
-    const evilLoc = Locale.localizationFromRaw({ location: { pathname: "//evil.com", searchStr: "" }, context: {} });
-    expect(Locale.localizedHref(locales)("en")(evilLoc)).toBe("/evil.com");
-    expect(Locale.localizedHref(locales)("fr")(evilLoc)).toBe("/fr/evil.com");
-
     const pctLoc = Locale.localizationFromRaw({ location: { pathname: "/posts/100%", searchStr: "" }, context: {} });
     expect(Locale.localizedHref(locales)("en")(pctLoc)).toBe("/posts/100%25");
 
@@ -1870,19 +1406,10 @@ describe("locale rewrite", () => {
 
   it("handles multi-param search/category filters with locale prefixes across useSearch, navigateWith, linkWith, and localizedHref", async () => {
     const Locale = await import("../../../output/TanStack.Router.Locale/index.js");
-    const Search = await import("../../../output/TanStack.Router.Search/index.js");
+    const { filters: codec } = await import("../../../output/Test.Codecs/index.js");
     const Route = await import("../../../output/TanStack.Router.Route/index.js");
     const Hooks = await import("../../../output/TanStack.Router.Hooks/index.js");
     const Components = await import("../../../output/TanStack.Router.Components/index.js");
-
-    const codec = Search.recordSearchCodec()(
-      Search.searchRecordConsFieldCode({ reflectSymbol: () => "q" })()(
-        Search.searchRecordConsFieldCode({ reflectSymbol: () => "category" })()(Search.searchRecordNilRow)
-      )
-    )({
-      q: Search.optionalParam(Search.trimmedStringParam),
-      category: Search.optionalParam(Search.trimmedStringParam),
-    });
 
     const handle = Route.unsafeRouteHandleWithSearch("/")("/")(codec);
     const locales = Locale.defineLocales({ code: (c) => c, default: "ka", prefixed: ["en"] });
@@ -1909,13 +1436,14 @@ describe("locale rewrite", () => {
     expect(Locale.localizedHref(locales)("en")(loc1)).toBe("/en?q=bjork&category=electronic");
 
     // linkWith with explicit search & updateSearch builds locale-prefixed URLs
+    // RowToList serializes fields in label order, so generated URLs put category first.
     const linkEl = Components.linkWith()()()(handle)({})({
       updateSearch: (prev) => ({ ...prev, category: new DataMaybe.Just("jazz") }),
     })([]);
     expect(linkEl.props.search(router.latestLocation.search)).toEqual({ q: "bjork", category: "jazz" });
     expect(
       router.buildLocation({ to: linkEl.props.to, search: linkEl.props.search(router.latestLocation.search) }).publicHref
-    ).toBe("/en?q=bjork&category=jazz");
+    ).toBe("/en?category=jazz&q=bjork");
 
     // navigateWith preserves /en prefix and updates query params (including numeric album title "1999")
     let builtLoc;
@@ -1928,14 +1456,14 @@ describe("locale rewrite", () => {
         updateSearch: (prev) => ({ ...prev, q: new DataMaybe.Just("1999") }),
       })
     )();
-    expect(builtLoc.publicHref).toBe("/en?q=%221999%22&category=electronic");
+    expect(builtLoc.publicHref).toBe("/en?category=electronic&q=%221999%22");
     expect(router.history.location.pathname).toBe("/en");
     expect(router.latestLocation.search).toEqual({ q: "1999", category: "electronic" });
     const locAfterNav = Locale.localizationFromRaw({
       location: router.latestLocation,
       context: router.options.context,
     });
-    expect(Locale.localizedHref(locales)("ka")(locAfterNav)).toBe("/?q=%221999%22&category=electronic");
+    expect(Locale.localizedHref(locales)("ka")(locAfterNav)).toBe("/?category=electronic&q=%221999%22");
 
     // Direct SSR request to a localized unquoted numeric query param `/fr?filter=1999`
     // canonicalizes under `/fr` and renders with `Filter active: 1999`
@@ -2037,9 +1565,6 @@ describe("FFI contracts", () => {
       expect(either.safeFromWire({ __ps: tag })).toBeInstanceOf(DataEither.Left);
       expect(either.safeFromWire({ __ps: tag, v: undefined })).toBeInstanceOf(DataEither.Right);
     }
-    const nested = record({ items: Serializable.wireArray(eitherDict) });
-    expect(nested.wire.safeFromWire({ items: [{ __ps: "L", v: null }, { __ps: "R" }] }).value0)
-      .toContain(".items: [1]: Right: missing");
     for (const [codec, val] of [[maybe, new DataMaybe.Just(undefined)], [either, new DataEither.Left(undefined)]]) {
       const encoded = codec.toWire(val);
       for (const raw of [encoded, JSON.parse(JSON.stringify(encoded)), fromJSON(await toJSONAsync(encoded))]) {
@@ -2065,31 +1590,5 @@ describe("FFI contracts", () => {
       expect(H.tryJsonRawResponse(H.StatusOK.value)(value)).toBeInstanceOf(DataEither.Left);
       expect(() => H.jsonRawResponse(H.StatusOK.value)(value)).toThrow();
     }
-  });
-
-  it("uses the same cookie rules for API requests and Start helpers", async () => {
-    const H = await import("../../../output/TanStack.Start.Http/index.js");
-    const Server = await import("../../../output/TanStack.Start.Server/index.js");
-    const Testing = await import("../../../output/TanStack.Start.Testing/index.js");
-    const req = Testing.mkTestRequest({ ...Testing.defaultTestRequest, headers: {
-      cookie: 'a="quoted=val"; a=second; b=%22encoded%22; bad=%E0%A4%A; __proto__=ok',
-    } });
-    const scoped = (action) => run(Testing.runTestServerMWithRequest(req)(action));
-    expect(await scoped(Server.getCookies)).toEqual(H.apiRequestCookies(req));
-    for (const [key, value] of [["a", "quoted=val"], ["b", '"encoded"'], ["bad", "%E0%A4%A"], ["__proto__", "ok"]]) {
-      expect(await scoped(Server.getCookie(key))).toEqual(new DataMaybe.Just(value));
-      expect(H.apiRequestCookie(key)(req)).toEqual(new DataMaybe.Just(value));
-    }
-    for (const extra of [
-      { path: "/bad;path" }, { domain: new DataMaybe.Just("bad domain") },
-      { expires: new DataMaybe.Just(new Date("invalid")) },
-    ]) {
-      const options = { ...H.defaultSecureCookieOptions, ...extra };
-      expect(H.tryWithCookieOptions("sid")("v")(options)(H.emptyResponse(H.StatusOK.value)))
-        .toBeInstanceOf(DataEither.Left);
-      await expect(scoped(Server.setCookieWithOptions("sid")("v")(options))).rejects.toThrow();
-    }
-    await expect(scoped(Server.setCookie("bad(name)/@")("v"))).rejects.toThrow(/Invalid cookie name/);
-    await expect(scoped(Server.deleteCookie("bad(name)/@"))).rejects.toThrow(/Invalid cookie name/);
   });
 });

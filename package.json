@@ -3,6 +3,8 @@
   "private": true,
   "type": "module",
   "scripts": {
+    "bench": "node test/benchmark.mjs",
+    "build:routes": "spago build -p route-compiler --pedantic-packages && node packages/route-compiler/bundle.mjs",
     "build:purs": "spago build --pedantic-packages",
     "build:es": "purs-backend-es build",
     "test:plugin": "pnpm --filter vite-plugin-purescript-start test",
@@ -10,8 +12,8 @@
     "build:example": "pnpm --filter @purescript-react-tanstack-start/basic-app build",
     "test:example": "pnpm --filter @purescript-react-tanstack-start/basic-app test",
     "test:types": "node test/compile.mjs",
-    "test:es": "PURS_BACKEND_ES=1 pnpm run build:example && pnpm run test:example",
-    "test": "pnpm run test:plugin && pnpm run build:example && pnpm run build:purs && pnpm run test:example && pnpm run test:types && pnpm run test:es"
+    "test:es": "PURS_BACKEND_ES=1 pnpm run build:example && PURS_BACKEND_ES=1 pnpm run test:example",
+    "test": "pnpm run build:routes --check && pnpm run test:plugin && pnpm run build:example && pnpm run build:purs && pnpm run test:example && pnpm run test:types && pnpm run test:es"
   },
   "devDependencies": {
     "@tanstack/react-router": "^1.171.0",
@@ -21,6 +23,7 @@
     "purs-backend-es": "^1.4.3",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
+    "rolldown": "1.5.1",
     "spago": "^1.0.6",
     "vite": "^8.4.5",
     "vitest": "^4.0.0"
