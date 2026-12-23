@@ -27,8 +27,9 @@ import Prelude
 
 import Data.Foldable (find)
 import Data.Function.Uncurried (Fn2, runFn2)
-import Data.Maybe (fromMaybe)
+import Data.Maybe (Maybe(..), fromMaybe)
 import Data.Nullable (Nullable, toMaybe)
+import Data.String as String
 import TanStack.Router.Head (LinkTag, linkTag)
 
 type LocalesConfig locale =
@@ -106,11 +107,19 @@ alternateLinks locales@(Locales cfg) { origin } localization =
       <> [ alternate "x-default" cfg.default ]
   else []
   where
+  normalizedOrigin :: String
+  normalizedOrigin = stripTrailingSlashes origin
+
+  stripTrailingSlashes :: String -> String
+  stripTrailingSlashes s = case String.stripSuffix (String.Pattern "/") s of
+    Just rest -> stripTrailingSlashes rest
+    Nothing -> s
+
   alternate :: String -> locale -> LinkTag
   alternate hrefLang locale = linkTag
     { rel: "alternate"
     , hrefLang
-    , href: origin <> runFn2 localizedPath_ (prefixOf locales locale) localization
+    , href: normalizedOrigin <> runFn2 localizedPath_ (prefixOf locales locale) localization
     }
 
 foreign import localizedPath_ :: Fn2 String Localization String

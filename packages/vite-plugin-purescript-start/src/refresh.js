@@ -47,6 +47,10 @@ export function refreshShim(code, id) {
     source.update(index, index + call.length, `$refresh.own(${args})`);
     source.append(`\n$refresh.prepare(${args});`);
   }
+  for (const { 0: call, 1: create, 2: kind, index } of code.matchAll(/(__opts\.(wrap|innerWrap|default\w*Component))\(\)/g)) {
+    const args = `${JSON.stringify(`${id}:${kind}`)}, ${create}`;
+    source.update(index, index + call.length, `$refresh.own(${args})`);
+  }
   return source.hasChanged() ? addRuntime(source) : null;
 }
 
@@ -63,14 +67,16 @@ export function refreshPlugin(paths) {
       const file = normalizePath(id.split("?")[0]);
       const within = (folder) => file.startsWith(`${normalizePath(folder)}/`);
       const { output, shims } = paths();
+      const routerShim = normalizePath(path.join(path.dirname(shims), "router.js"));
       const compiled = within(output) && path.basename(file) === "index.js";
-      if (!compiled && !(within(shims) && file.endsWith(".tsx"))) return null;
+      const isShim = (within(shims) && file.endsWith(".tsx")) || file === routerShim;
+      if (!compiled && !isShim) return null;
       // Missing without `viteReact()`, or when hot updates are off.
       enabled ??= Boolean(await this.resolve("/@react-refresh"));
       if (!enabled) return null;
       return compiled
         ? refreshModule(code, path.basename(path.dirname(file)))
-        : refreshShim(code, path.relative(shims, file));
+        : refreshShim(code, file === routerShim ? "router.js" : path.relative(shims, file));
     },
   };
 }

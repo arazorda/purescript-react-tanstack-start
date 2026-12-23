@@ -38,11 +38,18 @@ export function documentRedirect_(href) {
   return redirect({ href, reloadDocument: true });
 }
 
-export function encodeRedirectOpts_(serializeSearch) {
+export function encodeRedirectOpts_(encoders) {
   return (opts) => {
     const out = { ...opts };
+    if ("search" in opts && "updateSearch" in opts) {
+      throw new Error("redirectWith: pass either `search` or `updateSearch`, not both.");
+    }
     if ("search" in opts) {
-      out.search = serializeSearch(opts.search);
+      out.search = encoders.serializeSearch(opts.search);
+    } else if ("updateSearch" in opts) {
+      const updater = opts.updateSearch;
+      delete out.updateSearch;
+      out.search = (prev) => encoders.serializeSearch(updater(encoders.parseSearch(prev)));
     }
     return out;
   };

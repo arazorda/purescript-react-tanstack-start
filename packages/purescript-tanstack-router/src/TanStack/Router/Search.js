@@ -1,3 +1,7 @@
+export function isFiniteNumber_(n) {
+  return typeof n === "number" && Number.isFinite(n);
+}
+
 export function isMissing_(v) {
   return v === undefined || v === null;
 }

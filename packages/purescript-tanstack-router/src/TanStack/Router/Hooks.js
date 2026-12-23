@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useRef } from "react";
+import { useCallback, useEffect, useMemo, useRef } from "react";
 import {
   useParams,
   useSearch,
@@ -37,9 +37,10 @@ export function useParams_(from) {
   return useParams({ from });
 }
 
-export function useOptionalParams_(from) {
+export function useOptionalParams_(nothing, just, from) {
   const match = useMatch({ from, shouldThrow: false });
-  return match ? match.params : null;
+  const params = match ? match.params : null;
+  return useMemo(() => (params === null ? nothing : just(params)), [nothing, just, params]);
 }
 
 export function useSearch_(decode, from) {
@@ -97,7 +98,9 @@ export function useRouterState_(idle, pending) {
 
 export function useBlocker_(idle, mkBlocked, cfg) {
   const shouldBlockRef = useRef(cfg.shouldBlock);
-  shouldBlockRef.current = cfg.shouldBlock;
+  useEffect(() => {
+    shouldBlockRef.current = cfg.shouldBlock;
+  }, [cfg.shouldBlock]);
   const shouldBlockFn = useCallback(
     ({ current, next, action }) =>
       shouldBlockRef.current({
@@ -142,10 +145,19 @@ export function matchRoute_(matcher, opts) {
   return res === false ? null : res;
 }
 
-export function useLocalization_() {
+export function useLocalization_(fromRaw) {
   const location = useLocation();
   const router = useRouter();
-  return { location, context: router.options.context };
+  const context = router.options.context;
+  const pathname = location.pathname;
+  const searchStr = location.searchStr ?? "";
+  const locales = context?.__psLocales;
+  const code = locales?.currentCode() ?? null;
+  const basepath = locales?.basepath() ?? "";
+  return useMemo(
+    () => fromRaw({ location: { pathname, searchStr }, context }),
+    [fromRaw, pathname, searchStr, code, basepath, context]
+  );
 }
 
 export function useCanGoBack_() {

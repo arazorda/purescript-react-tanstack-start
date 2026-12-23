@@ -11,6 +11,11 @@ export interface RpcClientOptions {
   headers?: HeadersInit;
 }
 
+/**
+ * Fetch an SSR page or API route against a built TanStack Start server handler.
+ * Defaults `origin` to `init.origin ?? "http://localhost:3000"` and sets `origin`
+ * and `sec-fetch-site: same-origin` headers unless explicitly provided in `init.headers`.
+ */
 export function fetchApp(
   serverHandler: ServerEntryLike,
   pathname: string,

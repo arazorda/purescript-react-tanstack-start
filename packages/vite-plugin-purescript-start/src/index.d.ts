@@ -93,7 +93,9 @@ export function syncPureScriptRoutes(
 
 export function validateRouteHandleBinding(
   srcText: string,
-  route: Pick<RouteDescriptor, "isRoot" | "moduleName" | "absPath" | "handleName" | "routeId">
+  route: Pick<RouteDescriptor, "isRoot" | "moduleName" | "absPath" | "handleName" | "routeId"> & {
+    segments?: string[];
+  }
 ): string | null;
 
 export interface TransformPureScriptStartOptions {

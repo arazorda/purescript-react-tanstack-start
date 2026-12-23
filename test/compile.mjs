@@ -469,6 +469,52 @@ fnMw :: FunctionMiddleware () ( tag :: Int )
 fnMw = createFunctionMiddleware { server: \\{ next } -> continue (next { tag: 1 }) }
 bad = defineStart (defaultStartOptions { requestMiddleware = singleRequestMiddleware reqMw, functionMiddleware = singleMiddleware fnMw })`, /tag|Nub/);
 
+  compile("FunctionMiddlewareRejectsNextResultStatus", `
+import TanStack.Start (FunctionMiddleware, continue, createFunctionMiddleware, nextResultStatus)
+bad :: FunctionMiddleware () ()
+bad = createFunctionMiddleware
+  { server: \\{ next } -> do
+      res <- next {}
+      let _ = nextResultStatus res
+      continue (pure res)
+  }`, /RequestPhase|FunctionPhase/);
+
+  compile("FunctionMiddlewareRejectsSetNextResultHeader", `
+import TanStack.Start (FunctionMiddleware, continue, createFunctionMiddleware, setNextResultHeader)
+bad :: FunctionMiddleware () ()
+bad = createFunctionMiddleware
+  { server: \\{ next } -> do
+      res <- next {}
+      setNextResultHeader "x-nope" "1" res
+      continue (pure res)
+  }`, /RequestPhase|FunctionPhase/);
+
+  compile("BothSearchAndUpdateSearchRedirect", `
+import Generated.Routes as Routes
+import TanStack.Router (redirectWith)
+bad = redirectWith Routes.layoutPrivateHome {} { search: unit, updateSearch: identity }`, /Pass either/);
+
+  compile("PureScriptTestingAndHttpAdditions", `
+import Data.Either (Either)
+import Effect.Aff (Aff)
+import Foreign.Object as Object
+import Generated.Routes as Routes
+import TanStack.Router (RedirectTarget, redirectWith)
+import TanStack.Start (ApiRequest, ApiResponse, HttpStatus(..), WebResponse, apiRequestSearchParams, defaultSecureCookieOptions, emptyResponse, tryWithCookie, tryWithCookieOptions)
+import TanStack.Start.Testing (defaultTestRequest, mkTestRequest, runTestApiHandler, runTestPublicServerM, runTestServerMWithRequest, withTestServerEnv)
+redirUpdate :: RedirectTarget
+redirUpdate = redirectWith Routes.layoutPrivateHome {} { updateSearch: identity, statusCode: 302 }
+cookieSafe :: ApiResponse -> Either String ApiResponse
+cookieSafe r = tryWithCookie "sid" "abc" r >>= tryWithCookieOptions "other" "1" defaultSecureCookieOptions
+multiQuery :: ApiRequest -> Array String
+multiQuery = apiRequestSearchParams "tag"
+testAction :: Aff WebResponse
+testAction = withTestServerEnv Object.empty do
+  let req = mkTestRequest defaultTestRequest
+  _ <- runTestPublicServerM (pure unit)
+  _ <- runTestServerMWithRequest req (pure unit)
+  runTestApiHandler (\\_ -> pure (emptyResponse StatusNoContent)) { params: {}, request: req, context: {} }`);
+
   compile("BothSearchAndUpdateSearchLink", `
 import Generated.Routes as Routes
 import TanStack.Router (linkWith)

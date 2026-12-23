@@ -98,7 +98,7 @@ function walkPursFiles(dir, prefix = []) {
 // Preserve newlines for top-level bindings and handle nested block comments.
 function routeSource(source) {
   const token =
-    /--+(?![!#$%&*+./<=>?@\\^|~:-])[^\n]*|\{-|"""[\s\S]*?"""|"(?:\\[\s\S]|[^"\\\n])*"|(?<![\w'])'(?:\\.|[^'\\\n])'/g;
+    /--+(?![!#$%&*+./<=>?@\\^|~:-])[^\n]*|\{-|"""[\s\S]*?"{3,}|"(?:\\[\s\S]|[^"\\\n])*"|(?<![\w'])'(?:\\.|[^'\\\n])'/g;
   let result = "";
   let start = 0;
   for (let match; (match = token.exec(source)); ) {
@@ -165,7 +165,7 @@ export function validateRouteHandleBinding(srcText, route) {
 // Strip line comments, nested block comments, and multiline triple-quoted strings while keeping
 // single-line double-quoted string literals intact (so `--` inside `routePattern = "/a--b"` works).
 function stripCommentsKeepStrings(source) {
-  const token = /--+(?![!#$%&*+./<=>?@\\^|~:-])[^\n]*|\{-|"""[\s\S]*?"""|"(?:\\.|[^"\\\n])*"/g;
+  const token = /--+(?![!#$%&*+./<=>?@\\^|~:-])[^\n]*|\{-|"""[\s\S]*?"{3,}|"(?:\\.|[^"\\\n])*"/g;
   let result = "";
   let start = 0;
   for (let match; (match = token.exec(source)); ) {
@@ -196,16 +196,17 @@ function extractRoutePattern(rawSrc, filePath) {
   const match = /^routePattern\s*=\s*"([^"\n]*)"/m.exec(cleaned);
   if (!match) return null;
   const pattern = match[1];
-  if (!pattern || !pattern.startsWith("/") || /[\s?#*\\]/.test(pattern)) {
+  if (!pattern || !pattern.startsWith("/") || /[\s?#*\\<>:"|]/.test(pattern)) {
     throw routeError(
       filePath,
-      `Invalid routePattern ${JSON.stringify(pattern)}: must start with "/" and contain no whitespace or query/hash/wildcard characters.`
+      `Invalid routePattern ${JSON.stringify(pattern)}: must start with "/" and contain no whitespace or invalid URL/path characters.`
     );
   }
   return pattern;
 }
 
 function parseCustomRoutePattern(pattern, filePath) {
+  const isTrailingIndex = pattern.length > 1 && pattern.endsWith("/");
   const rawSegments = pattern.split("/").filter(Boolean);
   const params = [];
   const fileParts = [];
@@ -275,21 +276,37 @@ function parseCustomRoutePattern(pattern, filePath) {
 
   return {
     params,
-    routeId: idParts.length === 0 ? "/" : "/" + idParts.join("/"),
+    routeId:
+      idParts.length === 0
+        ? "/"
+        : isTrailingIndex
+          ? "/" + idParts.join("/") + "/"
+          : "/" + idParts.join("/"),
     routePath: urlParts.length === 0 ? "/" : "/" + urlParts.join("/"),
-    tanstackRelFile: fileParts.length === 0 ? "index.tsx" : `${fileParts.join("/")}.tsx`,
+    tanstackRelFile:
+      fileParts.length === 0
+        ? "index.tsx"
+        : isTrailingIndex
+          ? `${fileParts.join("/")}/index.tsx`
+          : `${fileParts.join("/")}.tsx`,
   };
 }
 
 /**
- * Whether a route is only `defineRoute Routes.x defaultRoute { component = ... }`. Its module
- * is then used only inside `RouteComponent`, so TanStack Router can load all of it lazily.
+ * Whether a route is only `defineRoute` / `defineClientOnlyRoute` with `{ component = ... }`
+ * (optionally wrapped in inline `restrictSSR` and/or followed by a `where` block). Its module
+ * is then referenced only inside `RouteComponent`, so TanStack Router loads it lazily.
  */
 function isPureComponentOnlyStaticRoute(srcText, route) {
   if (route.isRoot || route.isApi || route.isLayout || route.searchModule || route.viewModule) {
     return false;
   }
-  const binding = /^route\s*=\s*(?:\w+\.)?defineRoute\s+(?:\w+\.)?\w+\s+(?:\$\s*|\(\s*)?(?:\w+\.)?defaultRoute\s*\{\s*component\s*=/m.exec(srcText);
+  const handleRe =
+    "(?:\\(\\s*(?:[A-Za-z0-9_.]+\\.)?restrictSSR\\s+[A-Za-z0-9_.]+\\s+(?:\\$\\s*)?(?:[A-Za-z0-9_]+\\.)*\\w+\\s*\\)|(?:[A-Za-z0-9_]+\\.)*\\w+)";
+  const binding = new RegExp(
+    `^route\\s*=\\s*(?:[A-Za-z0-9_]+\\.)*(?:defineRoute|defineClientOnlyRoute)\\s+${handleRe}\\s+(?:\\$\\s*|\\(\\s*)?(?:[A-Za-z0-9_]+\\.)*defaultRoute\\s*\\{\\s*component\\s*=`,
+    "m"
+  ).exec(srcText);
   if (!binding) return false;
   const body = srcText.slice(binding.index + binding[0].length);
   let depth = 0;
@@ -298,8 +315,11 @@ function isPureComponentOnlyStaticRoute(srcText, route) {
     if ("{[(".includes(ch)) depth++;
     else if (depth && "}])".includes(ch)) depth--;
     else if (!depth && ch === ",") return false;
-    // Another record update could follow this one.
-    else if (!depth && ch === "}") return /^\s*\)?[ \t\r]*(?:\n\s*)*(?:$|\n\S)/.test(body.slice(i + 1));
+    // Another record update or postfix operator (`# withServerMiddleware`) could follow this one;
+    // a trailing `where` block or next top-level declaration is safe.
+    else if (!depth && ch === "}") {
+      return /^\s*\)?[ \t\r]*(?:\n\s*)*(?:$|\n\S|where\b)/.test(body.slice(i + 1));
+    }
   }
   return false;
 }
@@ -990,8 +1010,16 @@ export const Route = createFileRoute("${route.routeId}")({
 `;
   }
 
-  // A page with only a `component`: TanStack Router can load all of it lazily.
+  // A page with only a `component` (and optional static `ssr` restriction): TanStack Router loads all of it lazily.
   if (route.pureStaticViewOnly) {
+    const staticSsrProp =
+      route.ssrMode === "SSRClientOnly"
+        ? "  ssr: false,\n"
+        : route.ssrMode === "SSRDataOnly"
+          ? '  ssr: "data-only",\n'
+          : route.ssrMode === "SSRFull"
+            ? "  ssr: true,\n"
+            : "";
     return `// AUTO-GENERATED BY vite-plugin-purescript-start — DO NOT EDIT
 import * as React from "react";
 import { createFileRoute } from "@tanstack/react-router";
@@ -1002,7 +1030,7 @@ function RouteComponent() {
 }
 
 export const Route = createFileRoute("${route.routeId}")({
-  component: RouteComponent,
+${staticSsrProp}  component: RouteComponent,
 });
 `;
   }
@@ -1024,23 +1052,29 @@ export const Route = createFileRoute("${route.routeId}")({
     const extraRouteFields = [];
     if (hasPending) {
       extraViewFns.push(`function PendingComponent() {
-  return React.createElement(__psView.pendingComponent(), null);
+  return __psView.pendingComponent
+    ? React.createElement(__psView.pendingComponent(), null)
+    : null;
 }`);
       extraRouteFields.push(`  pendingComponent: PendingComponent,`);
     }
     if (hasNotFound) {
       extraViewFns.push(`function NotFoundComponent() {
-  return React.createElement(__psView.notFoundComponent(), null);
+  return __psView.notFoundComponent
+    ? React.createElement(__psView.notFoundComponent(), null)
+    : null;
 }`);
       extraRouteFields.push(`  notFoundComponent: NotFoundComponent,`);
     }
     if (hasError) {
       extraViewFns.push(`function ErrorComponent(props) {
-  return React.createElement(__psView.errorComponent(), {
-    error: props.error,
-    componentStack: props.info?.componentStack ?? null,
-    reset: () => props.reset(),
-  });
+  return __psView.errorComponent
+    ? React.createElement(__psView.errorComponent(), {
+        error: props.error,
+        componentStack: props.info?.componentStack ?? null,
+        reset: () => props.reset(),
+      })
+    : null;
 }`);
       extraRouteFields.push(`  errorComponent: ErrorComponent,`);
     }
@@ -1136,11 +1170,16 @@ function writeIfChanged(filePath, content) {
 }
 
 // TanStack Start removes API routes from the client's route tree, so the locale rewrite
-// cannot ask the router which paths are API routes. Rank paths as the router does: static
-// before param before splat, from the left.
+// cannot ask the router which paths are API routes. Rank paths as the router does:
+// static ("0") before constrained inline param ("1") before bare param ("2") before splat ("3").
 function rankedRoutePaths(routes) {
-  const rank = (routePath) =>
-    routePath.split("/").map((s) => (s === "$" ? "2" : s.includes("$") ? "1" : "0")).join("");
+  const rankSeg = (s) => {
+    if (s === "$") return "3";
+    if (/^\$[A-Za-z0-9_]+$|^\{\$[A-Za-z0-9_]+\}$/.test(s)) return "2";
+    if (s.includes("$")) return "1";
+    return "0";
+  };
+  const rank = (routePath) => routePath.split("/").map(rankSeg).join("");
   return routes
     .filter((r) => !r.isRoot && !r.isLayout)
     .map((r) => [r.routePath, r.isApi])
@@ -1274,7 +1313,7 @@ function validateStartModule(startPursPath) {
   }
   // Ensure `startOptions` binds to that `defineStart` / `defineStartWith` call (not a separate `defineStartOptions`).
   const direct = /^startOptions\s*=\s*\(\s*(?:[A-Za-z0-9_]+\.)*defineStart(?:With)?\b[\s\S]*?\)\.options\b/m.test(body);
-  const named = /^([a-z][A-Za-z0-9_']*)\s*=\s*(?:[A-Za-z0-9_]+\.)*defineStart(?:With)?\b/m.exec(body);
+  const named = /^[ \t]*([a-z][A-Za-z0-9_']*)\s*=\s*(?:[A-Za-z0-9_]+\.)*defineStart(?:With)?\b/m.exec(body);
   const wiredFromNamed = named && new RegExp(`^startOptions\\s*=\\s*${named[1]}\\.options\\b`, "m").test(body);
   if (!direct && !wiredFromNamed) {
     throw routeError(

@@ -224,8 +224,15 @@ describe("convention-based PureScript routes", () => {
 
       // Full sync via subprocess CLI generates shims pointing at workspace/output
       const cliPath = path.resolve(import.meta.dirname, "../src/cli.js");
-      execFileSync(process.execPath, [cliPath, "sync", "--root", appDir], { stdio: "pipe" });
+      execFileSync(process.execPath, [cliPath, "sync", "--root", appDir, "--stylesheet", "@fontsource/inter/index.css"], { stdio: "pipe" });
       expect(fs.existsSync(path.join(appDir, ".tanstack-purs/routes/index.tsx"))).toBe(true);
+
+      // `purs-start check` runs strict checks standalone and supports --allow
+      expect(runCli(["check", "--root", appDir])).toEqual({ command: "check", ok: true });
+      fs.writeFileSync(path.join(appDir, "src/Bad.purs"), "module Bad where\nx = unsafeCoerce 1\n");
+      expect(() => runCli(["check", "--root", appDir])).toThrow(/unsafeCoerce/);
+      expect(runCli(["check", "--root", appDir, "--allow", "Bad"])).toEqual({ command: "check", ok: true });
+      fs.unlinkSync(path.join(appDir, "src/Bad.purs"));
 
       // Unknown command throws cleanly
       expect(() => runCli(["unknown"])).toThrow(/Unknown command/);
@@ -267,6 +274,7 @@ describe("convention-based PureScript routes", () => {
       fs.writeFileSync(path.join(srcDir, "Routes/PostsStandalone.purs"), 'module Routes.PostsStandalone where\nroutePattern = "/posts_/new"\nroute = defineRoute Routes.postsStandalone {}\n');
       fs.writeFileSync(path.join(srcDir, "Routes/OrgCustomChild.purs"), 'module Routes.OrgCustomChild where\nroutePattern = "/org/$orgId/billing"\nroute = defineRoute Routes.orgCustomChild {}\n');
       fs.writeFileSync(path.join(srcDir, "Routes/PathlessCustom.purs"), 'module Routes.PathlessCustom where\nroutePattern = "/_app/custom"\nroute = defineRoute Routes.pathlessCustom {}\n');
+      fs.writeFileSync(path.join(srcDir, "Routes/PostsTrailingIndex.purs"), 'module Routes.PostsTrailingIndex where\nroutePattern = "/posts/"\nroute = defineRoute Routes.postsTrailingIndex {}\n');
 
       syncPureScriptRoutes({ pursSrcDir: srcDir, pursOutputDir: outDir, shimRoutesDir: shimDir });
 
@@ -284,12 +292,14 @@ describe("convention-based PureScript routes", () => {
       expect(genPurs).toContain('unsafeRouteHandle "/posts_/new" "/posts/new"');
       expect(genPurs).toContain('pathlessCustom :: RouteHandle "/custom" () Unit (CtxRoot.Context ()) () SSRFull');
       expect(genPurs).toContain('unsafeRouteHandle "/_app/custom" "/custom"');
+      expect(genPurs).toContain('unsafeRouteHandle "/posts/" "/posts"');
 
       expect(fs.existsSync(path.join(shimDir, "robots[.]txt.tsx"))).toBe(true);
       expect(fs.existsSync(path.join(shimDir, "my--route[.]txt.tsx"))).toBe(true);
       expect(fs.existsSync(path.join(shimDir, "og/{$slug}[.]png.tsx"))).toBe(true);
       expect(fs.existsSync(path.join(shimDir, "posts_/new.tsx"))).toBe(true);
       expect(fs.existsSync(path.join(shimDir, "_app/custom.tsx"))).toBe(true);
+      expect(fs.existsSync(path.join(shimDir, "posts/index.tsx"))).toBe(true);
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
@@ -451,7 +461,15 @@ export var getPost = TanStack_Start_ServerFn.createServerFn(TanStack_Start_Serve
     expect(code).toContain('serverFnMeta ? "serverFn" : "router"');
     expect(code).toContain('new URL(request.url, "http://localhost").pathname');
     expect(code).toContain("runRequestMiddlewareServer(__isServerFn)");
+    expect(code).toContain("runLiftedRequestMiddlewareServer");
     expect(code).toContain('createServerFn({ method: "GET" })');
+
+    // Fast path: importing callServerFn without any create* primitives skips transformation
+    const callerOnly = `
+import * as TanStack_Start_ServerFn from "../TanStack.Start.ServerFn/index.js";
+export const callIt = TanStack_Start_ServerFn.callServerFn;
+`;
+    expect(transformPureScriptStart(callerOnly, "/app/output/Caller/index.js")).toBeNull();
   });
 
   it("rewrites createPublicGetFn with server bridge import and rejects middleware / missing cacheHeaders", () => {
@@ -575,12 +593,33 @@ describe("route generation regressions", () => {
         ["{ component = page }\n    { beforeLoad = Just guard }", false],
         ["{ component = page } {- nested {- comment -} -} { beforeLoad = Just guard }", false],
         ["{ component = a --> page, beforeLoad = Just guard }", false],
+        ["{ component = localPage }\n  where\n  localPage = page", true],
       ]) {
         route("Guarded", `route = defineRoute Routes.guarded defaultRoute\n  ${config}\n\npage = 1`);
         sync();
         const shim = fs.readFileSync(path.join(shims, "guarded.tsx"), "utf8");
         expect([config, !shim.includes("__psRoute.beforeLoad")]).toEqual([config, lazy]);
       }
+
+      // defineClientOnlyRoute with inline restrictSSR lazy-splits while keeping static `ssr: false`
+      route("ClientWidget", "route = defineClientOnlyRoute (restrictSSR SSRClientOnly Routes.clientWidget) defaultRoute { component = page }");
+      sync();
+      const cwShim = fs.readFileSync(path.join(shims, "client-widget.tsx"), "utf8");
+      expect(cwShim).toContain("ssr: false,");
+      expect(cwShim).not.toContain("__psRoute.ssr");
+      expect(cwShim).not.toContain("__psRoute.loader");
+    });
+  });
+
+  it("ranks constrained inline-param API routes ahead of bare param pages in router.js", () => {
+    fixture(({ root, route, write, sync }) => {
+      write(path.join(root, "src/Router.purs"), "module Router (routerOptions) where\n");
+      route("Api/ParamId", "route = defineRoute Routes.apiId {}");
+      route("ApiJson", 'routePattern = "/api/$id.json"\napiRoute = defineApiRoute Routes.apiJson {}');
+      sync();
+      const routerJs = fs.readFileSync(path.join(root, "generated/router.js"), "utf8");
+      expect(routerJs.indexOf('["/api/{$id}.json",true]')).toBeGreaterThan(-1);
+      expect(routerJs.indexOf('["/api/{$id}.json",true]')).toBeLessThan(routerJs.indexOf('["/api/$id",false]'));
     });
   });
 
@@ -624,13 +663,14 @@ describe("route generation regressions", () => {
     });
   });
 
-  it("uses a view's pending component that isn't written as `Just`", () => {
+  it("uses a view's pending component that isn't written as `Just` and null-guards it", () => {
     fixture(({ route, sync, shims }) => {
       route("Page", "route = defineRoute Routes.page {}");
       route("PageView", "view = defineRouteView defaultRouteView { component = page, pendingComponent = spinner, notFoundComponent =\n  Nothing }");
       sync();
       const shim = fs.readFileSync(path.join(shims, "page.tsx"), "utf8");
       expect(shim).toContain("pendingComponent");
+      expect(shim).toContain("__psView.pendingComponent\n    ? React.createElement(__psView.pendingComponent(), null)\n    : null");
       expect(shim).not.toContain("notFoundComponent");
     });
   });
@@ -698,6 +738,19 @@ describe("strict", () => {
     expect(() =>
       check('module Page where\n{- {- -} " -}\nimport Unsafe.Coerce (unsafeCoerce)\nx = unsafeCoerce 1\ny = "ok"\n')
     ).toThrow(/unsafeCoerce/);
+
+    // 4- and 5-quote PureScript triple-quoted strings MUST NOT hide subsequent unsafe* calls
+    expect(() =>
+      check('module Page where\nx = """hello """" <> show (unsafeCoerce 1) <> ""\n')
+    ).toThrow(/unsafeCoerce/);
+    expect(() =>
+      check('module Page where\nx = """hello """"" <> show (unsafeCoerce 1) <> ""\n')
+    ).toThrow(/unsafeCoerce/);
+
+    // Harmless record field labels named unsafe* are allowed
+    expect(() =>
+      check("module Page where\ntype Cfg = { unsafeMode :: Boolean }\ndefaultCfg = { unsafeMode: false }\n")
+    ).not.toThrow();
 
     // defineStart / defineStartWith are only allowed in src/Start.purs (not just any file declaring `module Start`)
     expect(() => check("module Forged where\ns = defineStart defaultStartOptions\n")).toThrow(/defineStart/);

@@ -7,12 +7,20 @@ import { normalizePath } from "vite";
 
 const run = (command, args, cwd, showProgress) =>
   new Promise((resolve, reject) => {
-    const stdio = ["ignore", "pipe", showProgress ? "inherit" : "ignore"];
-    const child = spawn(command, args, { cwd, shell: process.platform === "win32", stdio });
+    const child = spawn(command, args, {
+      cwd,
+      shell: process.platform === "win32",
+      stdio: ["ignore", "pipe", "pipe"],
+    });
     let output = "";
+    let stderr = "";
     child.stdout.on("data", (chunk) => (output += chunk));
+    child.stderr.on("data", (chunk) => {
+      stderr += chunk;
+      if (showProgress) process.stderr.write(chunk);
+    });
     child.on("error", (error) => reject(error.code === "ENOENT" ? new Error(`${command} isn't on the PATH`) : error));
-    child.on("close", (code) => resolve({ code, output }));
+    child.on("close", (code) => resolve({ code, output, stderr }));
   });
 
 const describe = ({ filename, position, errorCode, message }) => {
@@ -47,25 +55,42 @@ export function createDevServer({ paths, spagoPackage, autoBuild, sync, check })
   let compiling = false;
   let again = false;
 
-  // The code that each environment was last given.
+  // The code (and stat signature) that each environment was last given.
   const loaded = {};
+  const fileStat = (file) => {
+    try {
+      const st = fs.statSync(file);
+      return { mtimeMs: st.mtimeMs, size: st.size };
+    } catch {
+      return null;
+    }
+  };
 
   const isOutput = (file) => normalizePath(file).startsWith(`${normalizePath(paths().output)}/`);
   const isLocal = (glob) => !glob.startsWith(".spago");
-  const folders = () => sources.filter(isLocal).map((glob) => path.resolve(paths().workspace, glob.split("*")[0]));
-  const configFiles = () => [paths().workspace, ...folders().map((folder) => path.dirname(folder))].map((dir) => path.join(dir, "spago.yaml"));
+  const folders = () => {
+    const fromSources = sources.filter(isLocal).map((glob) => path.resolve(paths().workspace, glob.split("*")[0]));
+    return fromSources.length > 0 ? fromSources : [paths().source];
+  };
+  const configFiles = () => [
+    ...new Set([
+      paths().workspace,
+      paths().root,
+      ...folders().map((folder) => path.dirname(folder)),
+    ].map((dir) => path.join(dir, "spago.yaml"))),
+  ];
 
   const findSources = async (showProgress) => {
     const { workspace } = paths();
     const selected = spagoPackage ? ["-p", spagoPackage] : [];
-    const { code, output } = await run("spago", ["sources", "--quiet", ...selected], workspace, showProgress);
-    if (code !== 0) throw new Error(`spago sources failed:\n${output}`);
-    sources = output.trim().split(/\r?\n/);
+    const { code, output, stderr } = await run("spago", ["sources", "--quiet", ...selected], workspace, showProgress);
+    if (code !== 0) throw new Error(`spago sources failed:\n${output || stderr}`);
+    sources = output.trim().split(/\r?\n/).filter(Boolean);
     const missing = () => sources.some((glob) => !isLocal(glob) && !fs.existsSync(path.resolve(workspace, glob.split("*")[0])));
     if (missing()) {
       // Downloads the packages, and then fails if the app has a type error.
       const install = await run("spago", ["install", ...selected], workspace, showProgress);
-      if (missing()) throw new Error(`spago install failed:\n${install.output}`);
+      if (missing()) throw new Error(`spago install failed:\n${install.output || install.stderr}`);
     }
     if (fs.existsSync(path.join(workspace, ".spago/BuildInfo.purs"))) sources.push(".spago/BuildInfo.purs");
     sourcesChanged = false;
@@ -80,8 +105,8 @@ export function createDevServer({ paths, spagoPackage, autoBuild, sync, check })
     const { workspace, output: outputDir } = paths();
     // An absolute output path gives wrong paths in the source maps.
     const args = ["compile", "--codegen", "corefn,docs,js,sourcemaps", "--json-errors", "--output", path.relative(workspace, outputDir)];
-    const { output } = await run("purs", [...args, ...sources], workspace, showProgress);
-    if (!output.includes("{")) throw new Error(`purs compile failed:\n${output}`);
+    const { output, stderr } = await run("purs", [...args, ...sources], workspace, showProgress);
+    if (!output.includes("{")) throw new Error(`purs compile failed:\n${(output || stderr).trim()}`);
     const { warnings, errors } = JSON.parse(output.slice(output.indexOf("{")));
     for (const warning of warnings) if (isLocal(warning.filename ?? "")) logger.warn(`\n${describe(warning)}`);
     if (errors.length === 0) {
@@ -110,14 +135,32 @@ export function createDevServer({ paths, spagoPackage, autoBuild, sync, check })
 
   const refresh = () => {
     const { client, ...others } = server.environments;
+    const readCache = new Map();
+    const readNormalized = (file) => {
+      if (!readCache.has(file)) {
+        readCache.set(file, withoutSourceMap(fs.readFileSync(file, "utf8")));
+      }
+      return readCache.get(file);
+    };
     const findChanges = ({ name, moduleGraph }) => {
       const files = loaded[name] ?? new Map();
-      const changed = [...files].filter(([file, code]) => fs.existsSync(file) && code !== withoutSourceMap(fs.readFileSync(file, "utf8")));
-      for (const [file] of changed) {
+      const changed = [];
+      for (const [file, entry] of files) {
+        const st = fileStat(file);
+        if (!st) continue;
+        if (entry.stat && st.mtimeMs === entry.stat.mtimeMs && st.size === entry.stat.size) continue;
+        const nextCode = readNormalized(file);
+        if (entry.code !== nextCode) {
+          changed.push(file);
+        } else {
+          entry.stat = st;
+        }
+      }
+      for (const file of changed) {
         files.delete(file);
         moduleGraph.onFileChange(normalizePath(file));
       }
-      return changed.map(([file]) => file);
+      return changed;
     };
     const changes = findChanges(client);
     let reload = false;
@@ -150,9 +193,14 @@ export function createDevServer({ paths, spagoPackage, autoBuild, sync, check })
   const updateSoon = settled(update, 20);
   const refreshSoon = settled(() => compiling || failure || refresh(), 100);
 
+  const isWithin = (file, folder) => {
+    const prefix = folder.endsWith(path.sep) ? folder : `${folder}${path.sep}`;
+    return file.startsWith(prefix);
+  };
+
   const isSource = (file) => {
-    if (file === paths().generated || !folders().some((folder) => file.startsWith(folder))) return false;
-    return file.endsWith(".purs") || (file.endsWith(".js") && fs.existsSync(file.replace(/js$/, "purs")));
+    if (file === paths().generated || !folders().some((folder) => isWithin(file, folder))) return false;
+    return file.endsWith(".purs") || (file.endsWith(".js") && fs.existsSync(file.replace(/\.js$/, ".purs")));
   };
 
   return {
@@ -166,7 +214,7 @@ export function createDevServer({ paths, spagoPackage, autoBuild, sync, check })
     load(environment, file, code) {
       if (!isOutput(file)) return;
       loaded[environment] ??= new Map();
-      loaded[environment].set(file, withoutSourceMap(code));
+      loaded[environment].set(file, { code: withoutSourceMap(code), stat: fileStat(file) });
     },
 
     configureServer(devServer) {

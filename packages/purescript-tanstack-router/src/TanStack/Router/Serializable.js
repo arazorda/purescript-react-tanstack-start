@@ -132,7 +132,9 @@ const ISO_DATE_RE =
   /^([+-]\d{6}|\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,9})?(Z|([+-])(\d{2}):(\d{2}))$/;
 
 function daysInMonth(year, month) {
-  return new Date(Date.UTC(year, month, 0)).getUTCDate();
+  const d = new Date(0);
+  d.setUTCFullYear(year, month, 0);
+  return d.getUTCDate();
 }
 
 export function jsDateToIso_(d) {
@@ -240,10 +242,11 @@ export function decodeMaybe_(nothing) {
 
 export function decodeEither_(left) {
   return (right) => (fromWireL) => (fromWireR) => (w) => {
-    if (w && typeof w === "object" && w.__ps === "L") {
-      return left(fromWireL(w.v));
+    if (w && typeof w === "object") {
+      if (w.__ps === "L") return left(fromWireL(w.v));
+      if (w.__ps === "R") return right(fromWireR(w.v));
     }
-    return right(fromWireR(w.v));
+    throw new Error('Malformed Either wire value: expected { __ps: "L" | "R", v }');
   };
 }
 
@@ -359,6 +362,17 @@ function unpackEither(foldEither, e) {
   foldEither(_onLeft)(_onRight)(e);
 }
 
+function isPlainObject(v) {
+  if (!v || typeof v !== "object" || Array.isArray(v)) return false;
+  const proto = Object.getPrototypeOf(v);
+  return proto === Object.prototype || proto === null;
+}
+
+export function safeDecodeUnit_(unitVal) {
+  return (mkLeft) => (mkRight) => (v) =>
+    v === undefined || v === null ? mkRight(unitVal) : mkLeft("Expected Unit");
+}
+
 export function safeDecodeBoolean_(mkLeft) {
   return (mkRight) => (v) =>
     typeof v === "boolean" ? mkRight(v) : mkLeft("Expected Boolean");
@@ -411,7 +425,7 @@ export function safeDecodeNullable_(foldA) {
 
 export function safeDecodeObject_(foldA) {
   return (mkLeft) => (mkRight) => (decodeA) => (v) => {
-    if (!v || typeof v !== "object" || Array.isArray(v)) {
+    if (!isPlainObject(v)) {
       return mkLeft("Expected plain Object");
     }
     const out = {};
@@ -434,6 +448,9 @@ export function safeDecodeMaybe_(foldA) {
     if (typeof v === "object" && !Array.isArray(v)) {
       if (v.__ps === "N") return mkRight(nothing);
       if (v.__ps === "J") {
+        if (!Object.prototype.hasOwnProperty.call(v, "v")) {
+          return mkLeft('Just: missing "v" field');
+        }
         unpackEither(foldA, decodeA(v.v));
         if (!_ok) return mkLeft(`Just: ${_err}`);
         const val = _val;
@@ -500,7 +517,7 @@ export function safeDecodeRecord_(foldVal) {
       fns[i] = entries[i].fn;
     }
     return (v) => {
-      if (!v || typeof v !== "object" || Array.isArray(v)) {
+      if (!isPlainObject(v)) {
         return mkLeft("Expected Record object");
       }
       const out = {};

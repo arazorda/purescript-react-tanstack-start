@@ -1,3 +1,4 @@
+import { isNotFound, isRedirect } from "@tanstack/react-router";
 import {
   createServerEntry,
   getResponseHeaders,
@@ -143,18 +144,12 @@ export function runApiHandlerInScope_(request, runHandler) {
 export function runApiRouteInScope_(spec, params, request, initialContext) {
   const methodUpper = (request && request.method ? String(request.method) : "GET").toUpperCase();
   const psKey = methodUpper.toLowerCase();
-  const handler = spec && typeof spec[psKey] === "function" ? spec[psKey] : null;
-  if (!handler) {
-    const allow = API_METHODS.filter(([k]) => spec && typeof spec[k] === "function")
-      .map(([, m]) => m)
-      .join(", ");
-    return Promise.resolve(
-      new Response(null, {
-        status: 405,
-        headers: allow ? { Allow: allow } : {},
-      })
-    );
-  }
+  const handler =
+    methodUpper === "HEAD"
+      ? (spec && typeof spec.head === "function" ? spec.head : spec && typeof spec.get === "function" ? spec.get : null)
+      : spec && typeof spec[psKey] === "function"
+        ? spec[psKey]
+        : null;
 
   let thrown;
   let hasError = false;
@@ -165,6 +160,16 @@ export function runApiRouteInScope_(spec, params, request, initialContext) {
     fetch: async () => {
       const runStep = async (idx, ctx) => {
         if (idx >= middlewares.length) {
+          if (!handler) {
+            const allow = API_METHODS.filter(([k]) => spec && typeof spec[k] === "function")
+              .map(([, m]) => m)
+              .join(", ");
+            const response = new Response(null, {
+              status: 405,
+              headers: allow ? { Allow: allow } : {},
+            });
+            return { response, context: ctx, request, pathname };
+          }
           const response = await handler({
             params: params ?? {},
             request,
@@ -204,11 +209,29 @@ export function runApiRouteInScope_(spec, params, request, initialContext) {
           throw new Error("runTestApiRoute: handler did not produce a Response.");
         }
       } catch (err) {
-        thrown = err;
-        hasError = true;
-        return new Response(null, { status: 500 });
+        if (isRedirect(err) && err instanceof Response) {
+          res = err;
+        } else if (isNotFound(err)) {
+          res = new Response(JSON.stringify(err), {
+            status: 404,
+            headers: { "content-type": "application/json" },
+          });
+        } else {
+          thrown = err;
+          hasError = true;
+          return new Response(null, { status: 500 });
+        }
       }
-      return reconcileHelperResponse(res);
+      const reconciled = reconcileHelperResponse(res);
+      if (methodUpper === "HEAD" && reconciled.body) {
+        reconciled.body.cancel().catch(() => {});
+        return new Response(null, {
+          status: reconciled.status,
+          statusText: reconciled.statusText,
+          headers: reconciled.headers,
+        });
+      }
+      return reconciled;
     },
   });
 

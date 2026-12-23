@@ -69,7 +69,7 @@ import Prelude
 
 import Control.Promise (Promise, toAffE)
 import Data.Function.Uncurried (Fn2, runFn2)
-import Data.Maybe (Maybe)
+import Data.Maybe (Maybe(..))
 import Data.Nullable (Nullable, toMaybe)
 import Effect (Effect)
 import Effect.Aff (Aff)
@@ -103,9 +103,11 @@ useOptionalParamsFrom
    . RouteHandle path params search ctx ownCtx ssr
   -> Hook UseOptionalParams (Maybe (Record params))
 useOptionalParamsFrom handle =
-  unsafeHook (toMaybe <$> runEffectFn1 useOptionalParams_ (routeId handle))
+  unsafeHook (runEffectFn3 useOptionalParams_ Nothing Just (routeId handle))
 
-foreign import useOptionalParams_ :: forall params. EffectFn1 String (Nullable (Record params))
+foreign import useOptionalParams_
+  :: forall params
+   . EffectFn3 (Maybe (Record params)) (Record params -> Maybe (Record params)) String (Maybe (Record params))
 
 foreign import data UseSearch :: Type -> Type
 
@@ -375,13 +377,13 @@ foreign import data UseLocalization :: Type -> Type
 
 -- | The current language and page, for `localizedHref`. Server and browser give the same value.
 useLocalization :: Hook UseLocalization Localization
-useLocalization = unsafeHook (localizationFromRaw <$> useLocalization_)
+useLocalization = unsafeHook (runEffectFn1 useLocalization_ localizationFromRaw)
 
-foreign import useLocalization_ :: Effect RawLocalization
+foreign import useLocalization_ :: EffectFn1 (RawLocalization -> Localization) Localization
 
 -- | The language of the current URL, e.g. for `<html lang>`.
 useLocale :: forall locale. Locales locale -> Hook UseLocalization locale
-useLocale locales = unsafeHook (localeOf locales <<< localizationFromRaw <$> useLocalization_)
+useLocale locales = unsafeHook (localeOf locales <$> runEffectFn1 useLocalization_ localizationFromRaw)
 
 foreign import data UseCanGoBack :: Type -> Type
 
