@@ -105,6 +105,7 @@ export function purescriptTanStackStart(options = {}) {
       root: path.resolve(root),
       workspace,
       source: path.resolve(root, pursSrcDir),
+      coreFnOutput: pursOutput,
       // `buildCommand` can write somewhere else, but `vite dev` doesn't run it.
       output: pursOutputDir && !(dev && buildCommand) ? path.resolve(root, pursOutputDir) : pursOutput,
       shims: path.resolve(root, generatedDir, "routes"),
@@ -182,7 +183,13 @@ export function purescriptTanStackStart(options = {}) {
       const file = id.split("?")[0];
       if (!file.endsWith(".js")) return null;
       if (this.environment.mode === "dev") dev.load(this.environment.name, file, code);
-      return transformPureScriptStart(code, file);
+      const isClient =
+        !id.includes("tss-serverfn-split") &&
+        (this.environment?.config?.consumer === "client" || this.environment?.name === "client");
+      return transformPureScriptStart(code, file, {
+        isClient,
+        coreFnDir: paths?.coreFnOutput,
+      });
     },
   };
 

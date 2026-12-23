@@ -11,6 +11,7 @@ module Server.SecretStore
   , readServerMeta
   , lookupPost
   , lookupPublicPost
+  , readPostStore
   ) where
 
 import Prelude
@@ -23,7 +24,7 @@ import Data.Tuple (Tuple(..))
 import Foreign.Object (Object)
 import Foreign.Object as Object
 import Node.Process as Process
-import TanStack.Start (PublicServerM, ServerM, ServerRef, createServerRef, liftPublicServerM, modifyServerRef, readServerRef)
+import TanStack.Start (class MonadServer, PublicServerM, ServerM, ServerRef, createServerRef, liftPublicServerM, modifyServerRef, readServerRef)
 
 type Note =
   { id :: Int
@@ -65,6 +66,9 @@ posts = Object.fromFoldable
       }
   ]
 
+postsRef :: ServerRef (Object Post)
+postsRef = createServerRef posts
+
 readNotes :: ServerM (Array Note)
 readNotes = readServerRef notesRef
 
@@ -90,3 +94,8 @@ lookupPublicPost id = pure (Object.lookup id posts)
 
 lookupPost :: String -> ServerM (Maybe Post)
 lookupPost = liftPublicServerM <<< lookupPublicPost
+
+-- | Zero-arg polymorphic `MonadServer m =>` helper used from both `ServerM` and `PublicServerM`
+-- | server functions so `purs-backend-es` hoists and exports dictionary applications at module scope.
+readPostStore :: forall m. MonadServer m => m (Object Post)
+readPostStore = readServerRef postsRef

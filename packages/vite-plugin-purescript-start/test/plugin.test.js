@@ -374,6 +374,20 @@ describe("convention-based PureScript routes", () => {
         }
       )
     ).toThrow(/Route handle mismatch in Routes\.Widget/);
+
+    expect(() =>
+      validateRouteHandleBinding(
+        "module Routes.Api.Admin.Drafts.ParamId where\napiRoute = defineApiRoute Routes.apiAdminDraftsParamId {}",
+        {
+          isRoot: false,
+          moduleName: "Routes.Api.Admin.Drafts.ParamId",
+          absPath: "/app/src/Routes/Api/Admin/Drafts/ParamId.purs",
+          segments: ["Api", "Admin", "Drafts", "ParamId"],
+          handleName: "apiAdminDraftsId",
+          routeId: "/api/admin/drafts/$id",
+        }
+      )
+    ).toThrow(/must use handle "apiAdminDraftsId".*`Param` prefixes are stripped/);
   });
 });
 
@@ -443,7 +457,7 @@ export var getPost = TanStack_Start_ServerFn.createServerFn(TanStack_Start_Serve
   it("rewrites createPublicGetFn with server bridge import and rejects middleware / missing cacheHeaders", () => {
     const src = `
 import * as TanStack_Start_ServerFn from "../TanStack.Start.ServerFn/index.js";
-export var getCatalog = TanStack_Start_ServerFn.createPublicGetFn(dictRow)(dictOpts)(wireString)({
+export var getCatalog = TanStack_Start_ServerFn.createPublicGetFn(dictRow)(dictOpts)(dictCacheHeaders)(wireString)({
   cacheHeaders: myCacheHeaders,
   notFoundCacheHeaders: my404Headers,
   inputValidator: myValidator,
@@ -454,19 +468,80 @@ export var getCatalog = TanStack_Start_ServerFn.createPublicGetFn(dictRow)(dictO
     expect(code).toContain('import * as __tss_Server from "../TanStack.Start.Server/index.js";');
     expect(code).toContain('createServerFn({ method: "GET" })');
     expect(code).toContain(".validator((raw) => TanStack_Start_ServerFn.runValidatorOrThrow(myValidator)(raw))");
-    expect(code).toContain("__tss_Server.runPublicServerMToWirePromise(wireString)(myCacheHeaders)(my404Headers)((myHandler)({ data: ctx.data }))()");
+    expect(code).toContain("__tss_Server.runPublicServerMToWirePromise(dictCacheHeaders)(wireString)(myCacheHeaders)(my404Headers)((myHandler)({ data: ctx.data }))()");
 
     const missingHeaders = `
 import * as TanStack_Start_ServerFn from "../TanStack.Start.ServerFn/index.js";
-export var bad = TanStack_Start_ServerFn.createPublicGetFn(dictRow)(dictOpts)(wireString)({ handler: myHandler });
+export var bad = TanStack_Start_ServerFn.createPublicGetFn(dictRow)(dictOpts)(dictCacheHeaders)(wireString)({ handler: myHandler });
 `;
     expect(() => transformPureScriptStart(missingHeaders, "/app/output/Bad/index.js")).toThrow(/cacheHeaders/);
 
     const withMw = `
 import * as TanStack_Start_ServerFn from "../TanStack.Start.ServerFn/index.js";
-export var bad = TanStack_Start_ServerFn.createPublicGetFn(dictRow)(dictOpts)(wireString)({ cacheHeaders: [], middleware: mw, handler: myHandler });
+export var bad = TanStack_Start_ServerFn.createPublicGetFn(dictRow)(dictOpts)(dictCacheHeaders)(wireString)({ cacheHeaders: [], middleware: mw, handler: myHandler });
 `;
     expect(() => transformPureScriptStart(withMw, "/app/output/Bad/index.js")).toThrow(/does not allow `middleware`/);
+  });
+
+  it("prunes dead purs-backend-es hoisted server exports on client while keeping pure exports, server builds, and real leaks intact", () => {
+    const src = `
+import * as Server$dDatabase from "../Server.Database/index.js";
+import * as TanStack$dStart$dServerFn from "../TanStack.Start.ServerFn/index.js";
+import * as TanStack$dStart$dServerM from "../TanStack.Start.ServerM/index.js";
+const getDatabase = /* #__PURE__ */ Server$dDatabase.getDatabase(TanStack$dStart$dServerM.monadServerPublicServerM);
+const fetchHelper = slug => getDatabase(slug);
+const defaultLimit = 20;
+const pureHelper = x => x + 1;
+const formatCount = n => pureHelper(n);
+const getCatalogue = /* #__PURE__ */ TanStack$dStart$dServerFn.createPublicGetFn()()(dictCache)(wireString)({
+  cacheHeaders: [],
+  handler: v => fetchHelper(defaultLimit)
+});
+export { defaultLimit, fetchHelper, formatCount, getCatalogue, getDatabase, pureHelper };
+`;
+
+    // Server environment: keep all purs-backend-es exports untouched
+    const serverOut = transformPureScriptStart(src, "/app/output-es/Functions.Catalogue/index.js", {
+      isClient: false,
+      pureScriptExports: ["getCatalogue", "defaultLimit", "formatCount"],
+    });
+    expect(serverOut.code).toContain("export { defaultLimit, fetchHelper, formatCount, getCatalogue, getDatabase, pureHelper };");
+
+    // Client environment WITH corefn/PureScript exports: prune getDatabase & fetchHelper, keep pure exports & pureHelper
+    const clientWithCoreFn = transformPureScriptStart(src, "/app/output-es/Functions.Catalogue/index.js", {
+      isClient: true,
+      pureScriptExports: ["getCatalogue", "defaultLimit", "formatCount"],
+    });
+    expect(clientWithCoreFn.code).toContain("export { defaultLimit, formatCount, getCatalogue, pureHelper };");
+
+    // Client environment WITHOUT corefn fallback: prune server-dependent hoisted bindings (getDatabase, fetchHelper),
+    // keep pure values (defaultLimit, formatCount, pureHelper)
+    const clientNoCoreFn = transformPureScriptStart(src, "/app/output-es/Functions.Catalogue/index.js", {
+      isClient: true,
+    });
+    expect(clientNoCoreFn.code).toContain("export { defaultLimit, formatCount, getCatalogue, pureHelper };");
+
+    // Real server leak NOT used inside a server handler must remain exported so import protection fails the build
+    const leakSrc = `
+import * as Server$dDatabase from "../Server.Database/index.js";
+import * as TanStack$dStart$dServerFn from "../TanStack.Start.ServerFn/index.js";
+const leaked = Server$dDatabase.getSecret();
+const getCatalogue = TanStack$dStart$dServerFn.createPublicGetFn()()(dictCache)(wireString)({
+  cacheHeaders: [],
+  handler: v => "ok"
+});
+export { getCatalogue, leaked };
+`;
+    const leakNoCoreFn = transformPureScriptStart(leakSrc, "/app/output-es/Functions.Leak/index.js", {
+      isClient: true,
+    });
+    expect(leakNoCoreFn.code).toContain("export { getCatalogue, leaked };");
+
+    const leakWithCoreFn = transformPureScriptStart(leakSrc, "/app/output-es/Functions.Leak/index.js", {
+      isClient: true,
+      pureScriptExports: ["getCatalogue", "leaked"],
+    });
+    expect(leakWithCoreFn.code).toContain("export { getCatalogue, leaked };");
   });
 });
 

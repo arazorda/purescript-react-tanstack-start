@@ -84,7 +84,7 @@ intParam :: SearchParam Int
 intParam = SearchParam
   { parse: \raw -> case readIntParam_ Nothing Just raw of
       Just n -> Just n
-      Nothing -> readStringParam_ Nothing Just raw >>= Int.fromString
+      Nothing -> readRawString_ Nothing Just raw >>= Int.fromString
   , serialize: Just <<< unsafeCoerce
   }
 
@@ -100,7 +100,7 @@ booleanParam :: SearchParam Boolean
 booleanParam = SearchParam
   { parse: \raw -> case readBooleanParam_ Nothing Just raw of
       Just b -> Just b
-      Nothing -> case readStringParam_ Nothing Just raw of
+      Nothing -> case readRawString_ Nothing Just raw of
         Just "true" -> Just true
         Just "false" -> Just false
         _ -> Nothing
@@ -201,6 +201,7 @@ recordSearchCodec spec =
 
 foreign import isMissing_ :: Foreign -> Boolean
 foreign import getField_ :: forall a. String -> Foreign -> a
+foreign import readRawString_ :: Maybe String -> (String -> Maybe String) -> Foreign -> Maybe String
 foreign import readStringParam_ :: Maybe String -> (String -> Maybe String) -> Foreign -> Maybe String
 foreign import readIntParam_ :: Maybe Int -> (Int -> Maybe Int) -> Foreign -> Maybe Int
 foreign import readNumberParam_ :: Maybe Number -> (Number -> Maybe Number) -> Foreign -> Maybe Number

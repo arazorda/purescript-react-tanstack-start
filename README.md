@@ -220,6 +220,14 @@ Each module under `src/Routes` is a page or an API route. The plugin writes `Gen
 | `Start.purs` | Optional `startOptions`: middleware for every request or server function |
 | `styles.css` or `app.css` | Optional styles for every page (or set `stylesheets: [...]` in the Vite plugin) |
 
+**Handle naming in `Generated.Routes`:** handles concatenate the module segments under `Routes/` in camelCase, with the `Param` prefix stripped from `Param<Name>` segments (`Layout<Name>`, `Index`, and `Splat` keep their names):
+
+- `Routes/Index.purs` → `Routes.index`
+- `Routes/Posts/ParamPostId.purs` → `Routes.postsPostId`
+- `Routes/Api/Admin/Drafts/ParamId.purs` → `Routes.apiAdminDraftsId`
+- `Routes/LayoutPrivate/Dashboard.purs` → `Routes.layoutPrivateDashboard`
+- `Routes/Files/Splat.purs` → `Routes.filesSplat`
+
 ## Routes
 
 `defineRoute` takes a handle and `defaultRoute` with the fields you set: `component`, `loader`, `loaderDeps`, `beforeLoad`, `head`, `headers`, `pendingComponent`, `errorComponent`, `notFoundComponent` and the timing options.
@@ -240,7 +248,7 @@ Each module under `src/Routes` is a page or an API route. The plugin writes `Gen
 - **`GET` or `POST`:** the types can't tell whether a function writes. A `GET` can run without a click, for example when a link is preloaded, and browsers can repeat it. Use `POST` for anything that changes data.
 - **Errors:** a call returns `Left` with a `ValidationError`, `HttpError`, `ServerError`, `RedirectError` or `NotFoundError`. An uncaught error is logged on the server, and in production the browser only gets a general message. Return failures that the user should see as data.
 - **Headers, cancel & raw HTTP:** `callServerFnWith` / `useServerFnWith` pass custom `headers` and `signal` (`callServerFnWithSignal` is a shorthand). Use `createRawServerFn` to return a binary, streaming, SSE, or custom `ApiResponse` (`bytesResponse`, `streamResponse`, `sseResponse`, `htmlResponse`, `redirectResponse`, `appendApiResponseHeader`, `withCookie`, `withCookieOptions`, `clearCookie`, `clearCookieWithOptions`, `apiRequestCookie`, `apiRequestCookies`, `isSecureApiRequest`), or return `RawStream` for binary/text streaming.
-- **Public CDN-cacheable `GET` server functions:** `createPublicGetFn` runs its handler in `PublicServerM` (which allows `getServerEnv`, `readServerRef`, `getRequestSignal`, `throwServerNotFound`, and `MonadAff`, while statically forbidding cookies, request headers, response-header mutation, and `middleware`). `cacheHeaders` are attached only after the handler succeeds, optional `notFoundCacheHeaders` are attached only on `throwServerNotFound`, and errors never receive cache headers. Use `liftPublicServerM` to call a `PublicServerM` helper from `ServerM`.
+- **Public CDN-cacheable `GET` server functions:** `createPublicGetFn` runs its handler in `PublicServerM` (which allows `getServerEnv`, `readServerRef`, `getRequestSignal`, `throwServerNotFound`, and `MonadAff`, while statically forbidding cookies, request headers, response-header mutation, and `middleware`). `cacheHeaders` accepts either a static `Array (Tuple String String)` or a result-dependent `output -> Array (Tuple String String)` (for per-record cache tags such as `Vercel-Cache-Tag`), attached only after the handler succeeds; optional `notFoundCacheHeaders` are attached only on `throwServerNotFound`, and errors never receive cache headers. Use `liftPublicServerM` to call a `PublicServerM` helper from `ServerM`.
 - **Middleware & global context:** `createFunctionMiddleware` and `createRequestMiddleware` add typed fields to `context` and can inspect/modify downstream response headers on `NextResult`. Use `defineStart` (or `defineStartWith` when global `functionMiddleware` depends on global `requestMiddleware` context) in `src/Start.purs` to export an unforgeable `StartContext` token for `getGlobalRequestContext`, `globalRequestMiddleware`, and `globalFunctionMiddleware`. Attach per-route server middleware to page, layout, or root routes with `withServerMiddleware`.
 - **Other sites** can't call your server functions. This check does not cover API routes.
 

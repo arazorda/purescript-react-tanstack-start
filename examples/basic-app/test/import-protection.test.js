@@ -23,3 +23,45 @@ it.each(["Server.Db", "App.Server", "TanStack.Start.Server"])("fails the build, 
   await expect(build({ root, configFile: false, logLevel: "silent", plugins: [purescriptTanStackStart({ pursOutputDir: "output", autoBuild: false })] }))
     .rejects.toThrow(/Importer: output\/Fns\.Auth\/index\.js/);
 });
+
+it("allows purs-backend-es hoisted MonadServer helpers inside createPublicGetFn/createServerFn without tripping client import protection", async () => {
+  const write = (file, text) => {
+    fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
+    fs.writeFileSync(path.join(root, file), text);
+  };
+  write("src/Routes/Root.purs", "route = defineRootRoute Routes.root {}");
+  write("src/Routes/Index.purs", "route = defineRoute Routes.index {}");
+  write("output-es/TanStack.Start.Server/index.js", "export const runPublicServerMToWirePromise = () => () => () => () => () => () => Promise.resolve('ok');");
+  write("output-es/TanStack.Start.ServerFn/index.js", "export const createPublicGetFn = () => {}; export const createServerFn = () => {}; export const GET = {}; export const runServerMToWirePromise = () => () => () => Promise.resolve('ok');");
+  write("output-es/TanStack.Start.ServerM/index.js", "export const monadServerPublicServerM = {}; export const monadServerServerM = {}; export const publicCacheHeadersArray = {};");
+  write("output-es/Server.Database/index.js", "export const getDatabase = () => () => 'SECRET_DB_CONN';");
+  write("output-es/Functions.Catalogue/index.js", [
+    'import * as Server$dDatabase from "../Server.Database/index.js";',
+    'import * as TanStack$dStart$dServerFn from "../TanStack.Start.ServerFn/index.js";',
+    'import * as TanStack$dStart$dServerM from "../TanStack.Start.ServerM/index.js";',
+    'const getDatabase = /* #__PURE__ */ Server$dDatabase.getDatabase(TanStack$dStart$dServerM.monadServerPublicServerM);',
+    'const getDatabase1 = /* #__PURE__ */ Server$dDatabase.getDatabase(TanStack$dStart$dServerM.monadServerServerM);',
+    'const wireString = {};',
+    'const getCatalogue = /* #__PURE__ */ TanStack$dStart$dServerFn.createPublicGetFn()()(TanStack$dStart$dServerM.publicCacheHeadersArray)(wireString)({ cacheHeaders: [], handler: () => getDatabase });',
+    'const getAdmin = /* #__PURE__ */ TanStack$dStart$dServerFn.createServerFn()()()(wireString)(TanStack$dStart$dServerFn.GET)({ handler: () => getDatabase1 });',
+    'export { getAdmin, getCatalogue, getDatabase, getDatabase1 };',
+  ].join("\n"));
+  write("output/Functions.Catalogue/corefn.json", JSON.stringify({
+    moduleName: ["Functions", "Catalogue"],
+    exports: ["getCatalogue", "getAdmin"],
+    reExports: {},
+  }));
+  write("output-es/Routes.Root/index.js", "export const route = { component: () => () => null };");
+  write("output-es/Routes.Index/index.js", 'import * as Cat from "../Functions.Catalogue/index.js";\nexport const route = { component: () => () => (Cat.getCatalogue && Cat.getAdmin ? null : null) };');
+
+  await expect(
+    build({ root, configFile: false, logLevel: "silent", plugins: [purescriptTanStackStart({ pursOutputDir: "output-es", autoBuild: false })] })
+  ).resolves.toBeDefined();
+
+  const clientAssets = fs.readdirSync(path.join(root, "dist/client/assets")).filter((f) => f.endsWith(".js"));
+  for (const f of clientAssets) {
+    const code = fs.readFileSync(path.join(root, "dist/client/assets", f), "utf8");
+    expect(code).not.toContain("SECRET_DB_CONN");
+    expect(code).not.toContain("Server.Database");
+  }
+});

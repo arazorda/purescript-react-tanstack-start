@@ -144,10 +144,17 @@ export function validateRouteHandleBinding(srcText, route) {
       }
     }
     if (usedHandle !== route.handleName) {
+      const hasParamSegment = route.segments?.some(
+        (s) => s.startsWith("Param") && s.length > 5 && /^[A-Z]/.test(s[5])
+      );
+      const paramHint =
+        hasParamSegment || usedHandle.includes("Param")
+          ? " (note: `Param` prefixes are stripped from generated handle names, e.g. `ParamId` -> `Id`)"
+          : "";
       throw new Error(
         `[vite-plugin-purescript-start] Route handle mismatch in ${route.moduleName} (${route.absPath}): ` +
           `${fnName} was given handle "${usedHandle}", but this file corresponds to route "${route.routeId}" ` +
-          `and must use handle "${route.handleName}".`
+          `and must use handle "${route.handleName}"${paramHint}.`
       );
     }
   }

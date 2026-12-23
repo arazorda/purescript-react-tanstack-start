@@ -96,9 +96,19 @@ export function validateRouteHandleBinding(
   route: Pick<RouteDescriptor, "isRoot" | "moduleName" | "absPath" | "handleName" | "routeId">
 ): string | null;
 
+export interface TransformPureScriptStartOptions {
+  /** Prune dead `purs-backend-es` exports of server-only bindings for client environments. */
+  isClient?: boolean;
+  /** PureScript `output` directory containing `<Module>/corefn.json` for exact export resolution. */
+  coreFnDir?: string;
+  /** Explicit PureScript module exports override (primarily for tests). */
+  pureScriptExports?: Iterable<string>;
+}
+
 export function transformPureScriptStart(
   code: string,
-  id: string
+  id: string,
+  options?: TransformPureScriptStartOptions
 ): { code: string; map: unknown } | null;
 
 export function importProtection(

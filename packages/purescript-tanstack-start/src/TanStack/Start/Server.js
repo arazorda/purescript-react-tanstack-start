@@ -209,12 +209,19 @@ function isServerFnRpcRequest() {
   }
 }
 
-export function runPublicServerMToWirePromise_(cacheHeaders, notFoundCacheHeaders, runAction) {
+export function runPublicServerMToWirePromise_(
+  resolveCacheHeaders,
+  notFoundCacheHeaders,
+  encodeWire,
+  runAction
+) {
   return (async () => {
     try {
-      assertPublicCacheHeaders(cacheHeaders);
       assertPublicCacheHeaders(notFoundCacheHeaders);
-      const wireValue = await runAction();
+      const value = await runAction();
+      const cacheHeaders = resolveCacheHeaders(value);
+      assertPublicCacheHeaders(cacheHeaders);
+      const wireValue = encodeWire(value);
       applyPublicCacheHeaders(cacheHeaders);
       return wireValue;
     } catch (error) {

@@ -28,9 +28,10 @@ import Data.Tuple (Tuple(..))
 import Effect.Aff (throwError)
 import Effect.Class (liftEffect)
 import Effect.Exception (error)
+import Foreign.Object as Object
 import Generated.Routes as Routes
 import Routes.LayoutAuthenticatedContext (SessionUser)
-import Server.SecretStore (Note, Post, appendNote, lookupPost, lookupPublicPost, readNotes, readServerMeta)
+import Server.SecretStore (Note, Post, appendNote, readNotes, readPostStore, readServerMeta)
 import TanStack.Router (createByteStream, redirectTo, safeFromWire)
 import TanStack.Start (FormData, FormValidator, FunctionMiddleware, GET(..), HttpStatus(..), InputValidator, POST(..), RawServerFn, RawStream, ServerFn, composeMiddleware, continue, createFormServerFn, createFunctionMiddleware, createPublicGetFn, createRawServerFn, createServerFn, getCookie, getServerEnv, jsonResponse, rawTextStream, readFormField, setCookie, setResponseHeader, singleMiddleware, textResponse, throwServerNotFound, throwServerRedirect)
 
@@ -116,25 +117,28 @@ getPostById :: ServerFn GET { postId :: String } (Maybe Post)
 getPostById =
   createServerFn GET
     { inputValidator: validatePostId
-    , handler: \{ data: input } -> lookupPost input.postId
+    , handler: \{ data: input } -> Object.lookup input.postId <$> readPostStore
     }
 
 -- | Public, CDN-cacheable GET server function running in `PublicServerM`.
--- | Cache headers are attached ONLY after the handler succeeds; short-TTL 404 headers
--- | are attached on `throwServerNotFound`.
+-- | Dynamic `cacheHeaders` compute per-record cache tags ONLY after the handler succeeds;
+-- | short-TTL `notFoundCacheHeaders` are attached on `throwServerNotFound`.
 getPublicPostById :: ServerFn GET { postId :: String } Post
 getPublicPostById =
   createPublicGetFn
     { inputValidator: validatePostId
-    , cacheHeaders:
+    , cacheHeaders: \post ->
         [ Tuple "Cache-Control" "public, max-age=60, s-maxage=300"
         , Tuple "Vercel-CDN-Cache-Control" "public, s-maxage=300, stale-while-revalidate=600"
+        , Tuple "Vercel-Cache-Tag" ("post:" <> post.id <> ",posts")
         ]
     , notFoundCacheHeaders:
         [ Tuple "Cache-Control" "public, max-age=0, s-maxage=30"
+        , Tuple "Vercel-Cache-Tag" "posts"
         ]
-    , handler: \{ data: input } ->
-        lookupPublicPost input.postId >>= case _ of
+    , handler: \{ data: input } -> do
+        store <- readPostStore
+        case Object.lookup input.postId store of
           Just post -> pure post
           Nothing -> throwServerNotFound
     }

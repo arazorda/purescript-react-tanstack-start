@@ -1,8 +1,12 @@
+import fs from "node:fs";
+import path from "node:path";
 import { parse } from "@babel/parser";
 import MagicString from "magic-string";
 
 const SERVER_FN_MODULE_RE = /TanStack\.Start\.ServerFn\/index\.js$/;
 const MIDDLEWARE_MODULE_RE = /TanStack\.Start\.Middleware\/index\.js$/;
+const SERVER_ONLY_IMPORT_RE =
+  /^node:|(?:^|\/)[^/]+\.server\.[^/]+$|\/(?:Server(?:\.[\w']+)*|[\w.']+\.Server)\/(?:index|foreign[^/]*)\.js$/;
 
 const SERVER_RPC_NAMES = new Set([
   "createServerFn",
@@ -66,6 +70,7 @@ function detectHttpMethod(args, code) {
 function extractObjectProperties(node, code) {
   if (!node || node.type !== "ObjectExpression") return null;
   const props = {};
+  const propNodes = {};
   for (const p of node.properties) {
     if (p.type !== "ObjectProperty") return null;
     const key =
@@ -76,8 +81,9 @@ function extractObjectProperties(node, code) {
           : null;
     if (!key) return null;
     props[key] = code.slice(p.value.start, p.value.end);
+    propNodes[key] = p.value;
   }
-  return props;
+  return { props, propNodes };
 }
 
 function walkAst(node, visit, ancestors = []) {
@@ -122,6 +128,7 @@ function getReplacementSpan(node, ancestors) {
     return {
       start: invocation.start,
       end: invocation.end,
+      spanNode: invocation,
       outerParent: ancestors[n - 3],
       outerAncestors: ancestors.slice(0, n - 2),
     };
@@ -145,6 +152,7 @@ function getReplacementSpan(node, ancestors) {
       return {
         start: call.start,
         end: call.end,
+        spanNode: call,
         outerParent: n >= 5 ? ancestors[n - 5] : null,
         outerAncestors: ancestors.slice(0, n - 4),
       };
@@ -153,9 +161,347 @@ function getReplacementSpan(node, ancestors) {
   return {
     start: node.start,
     end: node.end,
+    spanNode: node,
     outerParent: n >= 1 ? ancestors[n - 1] : null,
     outerAncestors: ancestors,
   };
+}
+
+function addPureScriptExportVariants(set, name) {
+  set.add(name);
+  if (name.includes("'")) {
+    set.add(name.replace(/'/g, "$p"));
+  }
+}
+
+function loadPureScriptExports(id, coreFnDir, explicitExports) {
+  if (explicitExports != null) {
+    const out = new Set();
+    for (const name of explicitExports) addPureScriptExportVariants(out, name);
+    return out;
+  }
+  if (!id || typeof id !== "string") return null;
+  const dir = path.dirname(id);
+  const moduleDirName = path.basename(dir);
+  if (!moduleDirName || moduleDirName === "." || moduleDirName === path.sep) return null;
+
+  const candidates = [];
+  if (coreFnDir) candidates.push(path.join(coreFnDir, moduleDirName, "corefn.json"));
+  candidates.push(path.join(dir, "corefn.json"));
+  candidates.push(path.join(path.dirname(path.dirname(dir)), "output", moduleDirName, "corefn.json"));
+
+  const seen = new Set();
+  for (const candidate of candidates) {
+    const resolved = path.resolve(candidate);
+    if (seen.has(resolved)) continue;
+    seen.add(resolved);
+    try {
+      if (!fs.existsSync(resolved)) continue;
+      const parsed = JSON.parse(fs.readFileSync(resolved, "utf8"));
+      if (Array.isArray(parsed.moduleName) && parsed.moduleName.join(".") !== moduleDirName) {
+        continue;
+      }
+      const out = new Set();
+      for (const name of parsed.exports ?? []) {
+        if (typeof name === "string") addPureScriptExportVariants(out, name);
+      }
+      for (const names of Object.values(parsed.reExports ?? {})) {
+        if (!Array.isArray(names)) continue;
+        for (const name of names) {
+          if (typeof name === "string") addPureScriptExportVariants(out, name);
+        }
+      }
+      return out;
+    } catch {
+      // Ignore malformed/transient corefn.json and fall back cleanly
+    }
+  }
+  return null;
+}
+
+function isIdentifierReference(node, parent) {
+  if (!parent) return true;
+  if (parent.type === "MemberExpression" && !parent.computed && parent.property === node) {
+    return false;
+  }
+  if (parent.type === "ObjectProperty" && !parent.computed && parent.key === node && !parent.shorthand) {
+    return false;
+  }
+  if (
+    (parent.type === "FunctionDeclaration" ||
+      parent.type === "FunctionExpression" ||
+      parent.type === "ClassDeclaration" ||
+      parent.type === "ClassExpression") &&
+    parent.id === node
+  ) {
+    return false;
+  }
+  if (parent.type === "VariableDeclarator" && parent.id === node) {
+    return false;
+  }
+  if (
+    (parent.type === "LabeledStatement" ||
+      parent.type === "BreakStatement" ||
+      parent.type === "ContinueStatement") &&
+    parent.label === node
+  ) {
+    return false;
+  }
+  if (
+    parent.type === "ImportSpecifier" ||
+    parent.type === "ImportDefaultSpecifier" ||
+    parent.type === "ImportNamespaceSpecifier" ||
+    parent.type === "ExportSpecifier"
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function collectReferencedIds(rootNode, { clientSurvivingOverride = null, excludeNodes = null } = {}) {
+  const refs = new Set();
+  if (!rootNode) return refs;
+  const visit = (node, parent) => {
+    if (!node || typeof node !== "object") return;
+    if (excludeNodes?.has(node)) return;
+    if (clientSurvivingOverride?.has(node)) {
+      for (const surviving of clientSurvivingOverride.get(node)) {
+        visit(surviving, node);
+      }
+      return;
+    }
+    if (node.type === "Identifier") {
+      if (isIdentifierReference(node, parent)) {
+        refs.add(node.name);
+      }
+      return;
+    }
+    for (const key of Object.keys(node)) {
+      if (key === "loc" || key === "start" || key === "end") continue;
+      const val = node[key];
+      if (Array.isArray(val)) {
+        for (const item of val) {
+          if (item && typeof item.type === "string") visit(item, node);
+        }
+      } else if (val && typeof val.type === "string") {
+        visit(val, node);
+      }
+    }
+  };
+  visit(rootNode, null);
+  return refs;
+}
+
+/**
+ * Prune dead `export { ... }` specifiers emitted by `purs-backend-es` in client builds.
+ *
+ * `purs-backend-es` exports every top-level `const` binding in a module for cross-module
+ * inlining — including hoisted polymorphic dictionary applications such as
+ * `const getDatabase = Server$dDatabase.getDatabase(monadServerPublicServerM)` and private
+ * server helpers. Because those bindings stay referenced by `export { ... }`, TanStack
+ * Start's client dead-code elimination cannot remove them or their `Server.*` imports after
+ * stripping `.handler(...)` / `.server(...)`, which trips client import protection.
+ *
+ * When `corefn.json` is available, we keep every real PureScript export and every binding
+ * reachable from client-live roots (skipping stripped server-only subtrees). When
+ * `corefn.json` is absent, we fall back to pruning only bindings that are exclusively
+ * referenced inside stripped server-only subtrees AND depend on server-only imports.
+ */
+function pruneClientServerOnlyExports({
+  ast,
+  ms,
+  id,
+  coreFnDir,
+  pureScriptExports,
+  hoistedDeclNodes,
+  clientSurvivingOverride,
+  transformedBindingNames,
+}) {
+  const exportSpecifierStmts = ast.program.body.filter(
+    (stmt) =>
+      stmt.type === "ExportNamedDeclaration" &&
+      !stmt.declaration &&
+      !stmt.source &&
+      Array.isArray(stmt.specifiers) &&
+      stmt.specifiers.length > 0
+  );
+  if (exportSpecifierStmts.length === 0) return;
+
+  const serverOnlyImports = new Set();
+  const bindingInitMap = new Map();
+  const inlineExportNames = new Set();
+  const otherLiveStmts = [];
+
+  for (const stmt of ast.program.body) {
+    if (hoistedDeclNodes.has(stmt)) continue;
+    if (stmt.type === "ImportDeclaration") {
+      if (SERVER_ONLY_IMPORT_RE.test(stmt.source.value)) {
+        for (const s of stmt.specifiers) {
+          if (s.local?.type === "Identifier") serverOnlyImports.add(s.local.name);
+        }
+      }
+      continue;
+    }
+    if (stmt.type === "VariableDeclaration") {
+      let hasPattern = false;
+      for (const d of stmt.declarations) {
+        if (d.id?.type === "Identifier") {
+          bindingInitMap.set(d.id.name, d.init);
+        } else {
+          hasPattern = true;
+        }
+      }
+      if (hasPattern) otherLiveStmts.push(stmt);
+      continue;
+    }
+    if ((stmt.type === "FunctionDeclaration" || stmt.type === "ClassDeclaration") && stmt.id) {
+      bindingInitMap.set(stmt.id.name, stmt);
+      continue;
+    }
+    if (stmt.type === "ExportNamedDeclaration") {
+      if (stmt.declaration) {
+        if (stmt.declaration.type === "VariableDeclaration") {
+          for (const d of stmt.declaration.declarations) {
+            if (d.id?.type === "Identifier") {
+              bindingInitMap.set(d.id.name, d.init);
+              inlineExportNames.add(d.id.name);
+            } else {
+              otherLiveStmts.push(stmt.declaration);
+            }
+          }
+        } else if (
+          (stmt.declaration.type === "FunctionDeclaration" ||
+            stmt.declaration.type === "ClassDeclaration") &&
+          stmt.declaration.id
+        ) {
+          bindingInitMap.set(stmt.declaration.id.name, stmt.declaration);
+          inlineExportNames.add(stmt.declaration.id.name);
+        }
+      }
+      continue;
+    }
+    if (stmt.type === "ExportAllDeclaration") continue;
+    otherLiveStmts.push(stmt);
+  }
+
+  const pursExports = loadPureScriptExports(id, coreFnDir, pureScriptExports);
+
+  const expandLive = (initial) => {
+    const live = new Set();
+    const queue = [];
+    const enqueue = (name) => {
+      if (!live.has(name) && bindingInitMap.has(name)) {
+        live.add(name);
+        queue.push(name);
+      }
+    };
+    for (const name of initial) enqueue(name);
+    for (const stmt of otherLiveStmts) {
+      for (const ref of collectReferencedIds(stmt, { clientSurvivingOverride })) {
+        enqueue(ref);
+      }
+    }
+    while (queue.length > 0) {
+      const name = queue.pop();
+      const initNode = bindingInitMap.get(name);
+      for (const ref of collectReferencedIds(initNode, { clientSurvivingOverride })) {
+        enqueue(ref);
+      }
+    }
+    return live;
+  };
+
+  let shouldPruneSpecifier;
+
+  if (pursExports !== null) {
+    const initialLive = new Set([...transformedBindingNames, ...inlineExportNames]);
+    for (const stmt of exportSpecifierStmts) {
+      for (const spec of stmt.specifiers) {
+        if (pursExports.has(spec.exported.name) || pursExports.has(spec.local.name)) {
+          initialLive.add(spec.local.name);
+        }
+      }
+    }
+    const clientLive = expandLive(initialLive);
+    shouldPruneSpecifier = (spec) => {
+      if (pursExports.has(spec.exported.name) || pursExports.has(spec.local.name)) return false;
+      if (clientLive.has(spec.local.name)) return false;
+      return bindingInitMap.has(spec.local.name);
+    };
+  } else {
+    // Fallback without corefn.json: prune only bindings exclusively referenced inside
+    // stripped server-only subtrees AND depending (directly or transitively) on a server-only import.
+    const referencedInServerOnly = new Set();
+    const serverQueue = [];
+    const enqueueServer = (name) => {
+      if (!referencedInServerOnly.has(name) && bindingInitMap.has(name)) {
+        referencedInServerOnly.add(name);
+        serverQueue.push(name);
+      }
+    };
+    for (const [spanNode, survivingNodes] of clientSurvivingOverride.entries()) {
+      const excludeNodes = new Set(survivingNodes);
+      for (const ref of collectReferencedIds(spanNode, { excludeNodes })) {
+        enqueueServer(ref);
+      }
+    }
+    while (serverQueue.length > 0) {
+      const name = serverQueue.pop();
+      for (const ref of collectReferencedIds(bindingInitMap.get(name))) {
+        enqueueServer(ref);
+      }
+    }
+
+    const initialNonServer = new Set([...transformedBindingNames, ...inlineExportNames]);
+    for (const name of bindingInitMap.keys()) {
+      if (!referencedInServerOnly.has(name)) initialNonServer.add(name);
+    }
+    const nonServerLive = expandLive(initialNonServer);
+
+    const serverOnlyExclusive = new Set();
+    for (const name of referencedInServerOnly) {
+      if (!nonServerLive.has(name)) serverOnlyExclusive.add(name);
+    }
+
+    const refsByExclusive = new Map();
+    const dependsOnServerImport = new Set();
+    for (const name of serverOnlyExclusive) {
+      const refs = collectReferencedIds(bindingInitMap.get(name));
+      refsByExclusive.set(name, refs);
+      for (const ref of refs) {
+        if (serverOnlyImports.has(ref)) {
+          dependsOnServerImport.add(name);
+          break;
+        }
+      }
+    }
+    let changed = true;
+    while (changed) {
+      changed = false;
+      for (const name of serverOnlyExclusive) {
+        if (dependsOnServerImport.has(name)) continue;
+        for (const ref of refsByExclusive.get(name)) {
+          if (dependsOnServerImport.has(ref)) {
+            dependsOnServerImport.add(name);
+            changed = true;
+            break;
+          }
+        }
+      }
+    }
+
+    shouldPruneSpecifier = (spec) =>
+      serverOnlyExclusive.has(spec.local.name) && dependsOnServerImport.has(spec.local.name);
+  }
+
+  for (const stmt of exportSpecifierStmts) {
+    const kept = stmt.specifiers.filter((spec) => !shouldPruneSpecifier(spec));
+    if (kept.length === stmt.specifiers.length) continue;
+    const formatted = kept.map((s) =>
+      s.local.name === s.exported.name ? s.local.name : `${s.local.name} as ${s.exported.name}`
+    );
+    ms.overwrite(stmt.start, stmt.end, `export { ${formatted.join(", ")} };`);
+  }
 }
 
 function failTransform(id, node, reason) {
@@ -175,7 +521,8 @@ function failTransform(id, node, reason) {
  * while failing loudly on any user aliasing, non-literal spec variable, or unrewritten
  * primitive reference so server code can never silently leak into client bundles.
  */
-export function transformPureScriptStart(code, id) {
+export function transformPureScriptStart(code, id, options = {}) {
+  const { isClient = false, coreFnDir, pureScriptExports } = options;
   if (
     !code.includes("TanStack.Start.ServerFn") &&
     !code.includes("TanStack.Start.Middleware")
@@ -292,9 +639,27 @@ export function transformPureScriptStart(code, id) {
 
   const ms = new MagicString(code);
   const neededStartImports = new Set();
+  const clientSurvivingOverride = new Map();
+  const transformedBindingNames = new Set();
   let needsAffBridge = false;
   let needsServerBridge = false;
   let transformed = false;
+
+  const recordTopLevelBinding = (span) => {
+    const anc = span.outerAncestors || [];
+    const declarator = anc[anc.length - 1];
+    const declaration = anc[anc.length - 2];
+    const container = anc[anc.length - 3];
+    if (
+      declarator?.type === "VariableDeclarator" &&
+      declarator.id?.type === "Identifier" &&
+      declaration?.type === "VariableDeclaration" &&
+      (container?.type === "Program" ||
+        (container?.type === "ExportNamedDeclaration" && anc[anc.length - 4]?.type === "Program"))
+    ) {
+      transformedBindingNames.add(declarator.id.name);
+    }
+  };
 
   const assertTopLevelVar = (fnName, node, span) => {
     const anc = span.outerAncestors || [];
@@ -360,14 +725,15 @@ export function transformPureScriptStart(code, id) {
 
       if (SERVER_RPC_NAMES.has(fnName)) {
         assertTopLevelVar(fnName, node, span);
-        const props = extractObjectProperties(lastArg, code);
-        if (!props) {
+        const extracted = extractObjectProperties(lastArg, code);
+        if (!extracted) {
           failTransform(
             id,
             node,
             `${fnName} must receive an inline record literal \`{ handler: ... }\` (not a variable) so server-only code is statically tree-shaken from client bundles.`
           );
         }
+        const { props, propNodes } = extracted;
 
         const isForm = fnName === "createFormServerFn";
         const isRaw = fnName === "createRawServerFn";
@@ -392,11 +758,20 @@ export function transformPureScriptStart(code, id) {
           handlerExpr = `.handler(async (ctx) => ${serverFnNs}.runServerMToWebResponse((${props.handler})(ctx))())`;
         } else if (isPublic) {
           needsServerBridge = true;
-          // The `Wire output` dictionary comes right before the record.
+          // The `PublicCacheHeaders` and `Wire output` dictionaries come right before the record.
           const wireOutArg = args[args.length - 2];
+          const cacheHeadersDictArg = args[args.length - 3];
+          if (!wireOutArg || !cacheHeadersDictArg) {
+            failTransform(
+              id,
+              node,
+              `createPublicGetFn is missing expected PureScript typeclass dictionaries.`
+            );
+          }
           const wireOutSrc = code.slice(wireOutArg.start, wireOutArg.end);
+          const cacheHeadersDictSrc = code.slice(cacheHeadersDictArg.start, cacheHeadersDictArg.end);
           const notFoundHeaders = props.notFoundCacheHeaders ?? "[]";
-          handlerExpr = `.handler(async (ctx) => __tss_Server.runPublicServerMToWirePromise(${wireOutSrc})(${props.cacheHeaders})(${notFoundHeaders})((${props.handler})({ data: ctx.data }))())`;
+          handlerExpr = `.handler(async (ctx) => __tss_Server.runPublicServerMToWirePromise(${cacheHeadersDictSrc})(${wireOutSrc})(${props.cacheHeaders})(${notFoundHeaders})((${props.handler})({ data: ctx.data }))())`;
         } else {
           // The `Wire output` dictionary comes right before the method and the record.
           const wireOutArg = args[args.length - (isForm ? 2 : 3)];
@@ -406,6 +781,11 @@ export function transformPureScriptStart(code, id) {
 
         neededStartImports.add("createServerFn");
         if (member) handledCalleeNodes.add(rootCallee);
+        recordTopLevelBinding(span);
+        clientSurvivingOverride.set(
+          span.spanNode,
+          !isPublic && propNodes.middleware ? [propNodes.middleware] : []
+        );
         ms.overwrite(
           span.start,
           span.end,
@@ -430,6 +810,8 @@ export function transformPureScriptStart(code, id) {
         neededStartImports.add("createServerOnlyFn");
         if (member) handledCalleeNodes.add(rootCallee);
         needsAffBridge = true;
+        recordTopLevelBinding(span);
+        clientSurvivingOverride.set(span.spanNode, []);
         ms.overwrite(
           span.start,
           span.end,
@@ -450,6 +832,7 @@ export function transformPureScriptStart(code, id) {
         const fnSrc = code.slice(lastArg.start, lastArg.end);
         neededStartImports.add("createClientOnlyFn");
         if (member) handledCalleeNodes.add(rootCallee);
+        recordTopLevelBinding(span);
         ms.overwrite(
           span.start,
           span.end,
@@ -460,17 +843,20 @@ export function transformPureScriptStart(code, id) {
       }
 
       if (fnName === "createIsomorphicFn") {
-        const props = extractObjectProperties(lastArg, code);
-        if (!props || !props.server || !props.client) {
+        const extracted = extractObjectProperties(lastArg, code);
+        if (!extracted || !extracted.props.server || !extracted.props.client) {
           failTransform(
             id,
             node,
             `createIsomorphicFn must receive an inline record literal \`{ server: ..., client: ... }\`.`
           );
         }
+        const { props, propNodes } = extracted;
         neededStartImports.add("createIsomorphicFn");
         if (member) handledCalleeNodes.add(rootCallee);
         needsAffBridge = true;
+        recordTopLevelBinding(span);
+        clientSurvivingOverride.set(span.spanNode, [propNodes.client]);
         ms.overwrite(
           span.start,
           span.end,
@@ -483,17 +869,20 @@ export function transformPureScriptStart(code, id) {
 
     if (kind === "middleware") {
       const lastArg = args[args.length - 1];
-      const props = extractObjectProperties(lastArg, code);
-      if (!props || !props.server) {
+      const extracted = extractObjectProperties(lastArg, code);
+      if (!extracted || !extracted.props.server) {
         failTransform(
           id,
           node,
           `${fnName} must receive an inline record literal \`{ server: ... }\` so server logic is statically stripped from client bundles.`
         );
       }
+      const { props } = extracted;
       const mwType = fnName === "createRequestMiddleware" ? "request" : "function";
       neededStartImports.add("createMiddleware");
       if (member) handledCalleeNodes.add(rootCallee);
+      recordTopLevelBinding(span);
+      clientSurvivingOverride.set(span.spanNode, []);
       const serverArgs =
         mwType === "request"
           ? `async ({ request, pathname, handlerType, serverFnMeta, next, context }) => { const __ht = handlerType ?? (serverFnMeta ? "serverFn" : "router"); const __isServerFn = __ht === "serverFn" || request?.headers?.get?.("x-tsr-serverfn") === "true"; return ${middlewareNs}.runRequestMiddlewareServer(__isServerFn)((${props.server})({ request, pathname: pathname ?? (request ? new URL(request.url, "http://localhost").pathname : ""), handlerType: ${middlewareNs}.parseHandlerType(__ht), context: context ?? {}, next: (added) => ${middlewareNs}.awaitNext(() => next({ context: added })) }))(); }`
@@ -567,6 +956,19 @@ export function transformPureScriptStart(code, id) {
   });
 
   if (!transformed) return null;
+
+  if (isClient) {
+    pruneClientServerOnlyExports({
+      ast,
+      ms,
+      id,
+      coreFnDir,
+      pureScriptExports,
+      hoistedDeclNodes,
+      clientSurvivingOverride,
+      transformedBindingNames,
+    });
+  }
 
   const imports = [];
   if (neededStartImports.size > 0) {

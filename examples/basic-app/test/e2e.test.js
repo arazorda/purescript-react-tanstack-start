@@ -496,7 +496,7 @@ describe("purescript-react-tanstack-start E2E (production build)", () => {
     expect(setCookies[1]).toContain("Secure");
     expect(setCookies[2]).toBe("session=; Max-Age=0; Path=/shop; HttpOnly; SameSite=Lax");
 
-    // createPublicGetFn E2E: cache headers attached ONLY on success, short-TTL on NotFound, NEVER on error
+    // createPublicGetFn E2E: dynamic cache headers attached ONLY on success, short-TTL on NotFound, NEVER on error
     const pubPostUrl = rpcHandlers.getPublicPostById_createServerFn_handler.url;
     const pubPayloadOk = await toJSONAsync({ data: { postId: "1" } });
     const pubOkRes = await fetchApp(
@@ -509,6 +509,16 @@ describe("purescript-react-tanstack-start E2E (production build)", () => {
     expect(pubOkRes.headers.get("vercel-cdn-cache-control")).toBe(
       "public, s-maxage=300, stale-while-revalidate=600"
     );
+    expect(pubOkRes.headers.get("vercel-cache-tag")).toBe("post:1,posts");
+
+    const pubPayloadOk2 = await toJSONAsync({ data: { postId: "2" } });
+    const pubOkRes2 = await fetchApp(
+      serverHandler,
+      `${pubPostUrl}?payload=${encodeURIComponent(JSON.stringify(pubPayloadOk2))}`,
+      { headers: { "x-tsr-serverfn": "true", accept: "application/json" } }
+    );
+    expect(pubOkRes2.status).toBe(200);
+    expect(pubOkRes2.headers.get("vercel-cache-tag")).toBe("post:2,posts");
 
     const pubPayloadNf = await toJSONAsync({ data: { postId: "999" } });
     const pubNfRes = await fetchApp(
@@ -518,6 +528,7 @@ describe("purescript-react-tanstack-start E2E (production build)", () => {
     );
     expect(pubNfRes.status).toBe(404);
     expect(pubNfRes.headers.get("cache-control")).toBe("public, max-age=0, s-maxage=30");
+    expect(pubNfRes.headers.get("vercel-cache-tag")).toBe("posts");
     expect(pubNfRes.headers.get("vercel-cdn-cache-control")).toBeNull();
 
     // Verify client RPC decoding of createPublicGetFn NotFoundError via callServerFn
@@ -547,10 +558,18 @@ describe("purescript-react-tanstack-start E2E (production build)", () => {
       expect(pubFailRes.headers.get("cache-control")).toBeNull();
       expect(pubFailRes.headers.get("vercel-cdn-cache-control")).toBeNull();
 
-      // Rejects Set-Cookie in public cacheHeaders
+      // Rejects Set-Cookie in both static and dynamic public cacheHeaders
       await expect(
-        Server.runPublicServerMToWirePromise(Serializable.wireString)([
+        Server.runPublicServerMToWirePromise(ServerM.publicCacheHeadersArrayTu)(Serializable.wireString)([
           new DataTuple.Tuple("Set-Cookie", "sid=bad"),
+        ])([])(EffectAff.applicativeAff.pure("ok"))()
+      ).rejects.toThrow();
+
+      await expect(
+        Server.runPublicServerMToWirePromise(
+          ServerM.publicCacheHeadersFunctio(ServerM.sameType)(ServerM.sameType)
+        )(Serializable.wireString)((val) => [
+          new DataTuple.Tuple("Set-Cookie", `sid=${val}`),
         ])([])(EffectAff.applicativeAff.pure("ok"))()
       ).rejects.toThrow();
     } finally {
@@ -835,9 +854,21 @@ describe("purescript-react-tanstack-start E2E (production build)", () => {
     expect(filteredHtml).not.toContain("<li>PureScript + TanStack Start SSR works!</li>");
 
     const badRes = await serverHandler.fetch(
-      new Request("http://localhost:3000/?filter=123&unknown[]=broken")
+      new Request("http://localhost:3000/?filter[nested]=1&unknown[]=broken")
     );
     expect(badRes.status).toBe(200);
+
+    // Numeric string query params (e.g. searching for album "1999") canonicalize and survive as String
+    const numericRedirect = await serverHandler.fetch(
+      new Request("http://localhost:3000/?filter=1999")
+    );
+    expect(numericRedirect.status).toBe(307);
+    expect(numericRedirect.headers.get("location")).toBe("/?filter=%221999%22");
+    const numericRes = await serverHandler.fetch(
+      new Request(`http://localhost:3000${numericRedirect.headers.get("location")}`)
+    );
+    expect(numericRes.status).toBe(200);
+    expect(await numericRes.text()).toContain("Filter active: 1999");
   });
 
   it("SSR renders split /posts/$postId with dynamic head title, Open Graph override, canonical link, deferred script, ISR Cache-Control header, Either ADT, and streamed Deferred <Await>", async () => {
@@ -1097,6 +1128,23 @@ describe("purescript-react-tanstack-start E2E (production build)", () => {
     expect(setCookieHeader).toMatch(/Secure/i);
     expect(setCookieHeader).toMatch(/SameSite=Lax/i);
     expect(setCookieHeader).toMatch(/Path=\//i);
+
+    // Follow-up RPC sending the cookie back reads the session cleanly
+    const sessionUrl = `http://localhost:3000${rpcHandlers.getCurrentSession_createServerFn_handler.url}`;
+    const sessionRes = await serverHandler.fetch(
+      new Request(sessionUrl, {
+        method: "GET",
+        headers: {
+          "x-tsr-serverfn": "true",
+          accept: "application/json",
+          cookie: "ps_demo_user=Bob",
+          "sec-fetch-site": "same-origin",
+        },
+      })
+    );
+    expect(sessionRes.status).toBe(200);
+    const sessionDecoded = fromCrossJSON(await sessionRes.json(), { plugins: defaultSerovalDeserializerPlugins });
+    expect(sessionDecoded.result).toEqual({ __ps: "J", v: { name: "Bob", role: { __ps: "J", v: "member" } } });
   });
 
   it("preserves ServerFn RedirectError cleanly without swallowing or crashing on fromWire", async () => {
@@ -1400,10 +1448,18 @@ describe("hooks", () => {
     expect(Search.numberParam.parse("12px")).toBeInstanceOf(DataMaybe.Nothing);
     expect(Search.numberParam.parse("Infinity")).toBeInstanceOf(DataMaybe.Nothing);
     expect(Search.optionalParam(Search.trimmedStringParam).serialize(new DataMaybe.Just("   "))).toBeInstanceOf(DataMaybe.Nothing);
+    expect(Search.trimmedStringParam.parse(1999)).toEqual(new DataMaybe.Just("1999"));
+    expect(Search.trimmedStringParam.parse(true)).toEqual(new DataMaybe.Just("true"));
+    expect(Search.trimmedStringParam.parse(NaN)).toBeInstanceOf(DataMaybe.Nothing);
+    expect(Search.trimmedStringParam.parse({})).toBeInstanceOf(DataMaybe.Nothing);
+    expect(Search.stringParam.parse(2001)).toEqual(new DataMaybe.Just("2001"));
     expect(Search.booleanParam.parse("true").value0).toBe(true);
     expect(Search.booleanParam.parse("false").value0).toBe(false);
     expect(Search.stringArrayParam.parse("one").value0).toEqual(["one"]);
+    expect(Search.stringArrayParam.parse(1999).value0).toEqual(["1999"]);
     expect(Search.stringArrayParam.parse(["a", "b"]).value0).toEqual(["a", "b"]);
+    expect(Search.stringArrayParam.parse([1999, "jazz"]).value0).toEqual(["1999", "jazz"]);
+    expect(Search.stringArrayParam.parse([{}])).toBeInstanceOf(DataMaybe.Nothing);
 
     // useRouterState, useServerFn referential stability, and matchRouteAny
     const { postsPostId } = await import("../../../output/Generated.Routes/index.js");
@@ -1543,5 +1599,104 @@ describe("locale rewrite", () => {
   it("rejects repeated and malformed codes", async () => {
     await expect(localizedRouter({ href: "/", prefixed: ["en"] })).rejects.toThrow(/must be unique/);
     await expect(localizedRouter({ href: "/", prefixed: ["fr/ca"] })).rejects.toThrow(/Invalid locale code/);
+  });
+
+  it("handles multi-param search/category filters with locale prefixes across useSearch, navigateWith, linkWith, and localizedHref", async () => {
+    const Locale = await import("../../../output/TanStack.Router.Locale/index.js");
+    const Search = await import("../../../output/TanStack.Router.Search/index.js");
+    const Route = await import("../../../output/TanStack.Router.Route/index.js");
+    const Hooks = await import("../../../output/TanStack.Router.Hooks/index.js");
+    const Components = await import("../../../output/TanStack.Router.Components/index.js");
+
+    const codec = Search.recordSearchCodec()(
+      Search.searchRecordConsFieldCode({ reflectSymbol: () => "q" })()(
+        Search.searchRecordConsFieldCode({ reflectSymbol: () => "category" })()(Search.searchRecordNilRow)
+      )
+    )({
+      q: Search.optionalParam(Search.trimmedStringParam),
+      category: Search.optionalParam(Search.trimmedStringParam),
+    });
+
+    const handle = Route.unsafeRouteHandleWithSearch("/")("/")(codec);
+    const locales = Locale.defineLocales({ code: (c) => c, default: "ka", prefixed: ["en"] });
+    const root = createRootRoute();
+    const indexRoute = createRoute({
+      getParentRoute: () => root,
+      path: "/",
+      validateSearch: (raw) => codec.serialize(codec.parse(raw)),
+    });
+    const routeTree = root.addChildren([indexRoute]);
+    const router = createRouter({
+      routeTree,
+      history: createMemoryHistory({ initialEntries: ["/en?q=bjork&category=electronic"] }),
+    });
+    Locale.installLocales(Locale.localeRouting(locales))(router, []);
+    await router.load();
+
+    // Initial parsed search and localization
+    expect(router.latestLocation.pathname).toBe("/");
+    expect(router.latestLocation.search).toEqual({ q: "bjork", category: "electronic" });
+    const loc1 = Locale.localizationFromRaw({ location: router.latestLocation, context: router.options.context });
+    expect(Locale.localeOf(locales)(loc1)).toBe("en");
+    expect(Locale.localizedHref(locales)("ka")(loc1)).toBe("/?q=bjork&category=electronic");
+    expect(Locale.localizedHref(locales)("en")(loc1)).toBe("/en?q=bjork&category=electronic");
+
+    // linkWith with explicit search & updateSearch builds locale-prefixed URLs
+    const linkEl = Components.linkWith()()()(handle)({})({
+      updateSearch: (prev) => ({ ...prev, category: new DataMaybe.Just("jazz") }),
+    })([]);
+    expect(linkEl.props.search(router.latestLocation.search)).toEqual({ q: "bjork", category: "jazz" });
+    expect(
+      router.buildLocation({ to: linkEl.props.to, search: linkEl.props.search(router.latestLocation.search) }).publicHref
+    ).toBe("/en?q=bjork&category=jazz");
+
+    // navigateWith preserves /en prefix and updates query params (including numeric album title "1999")
+    let builtLoc;
+    await ControlPromise.fromAff(
+      Hooks.navigateWith()()()(async (opts) => {
+        builtLoc = router.buildLocation(opts);
+        router.history.push(builtLoc.publicHref);
+        await router.load();
+      })(handle)({})({
+        updateSearch: (prev) => ({ ...prev, q: new DataMaybe.Just("1999") }),
+      })
+    )();
+    expect(builtLoc.publicHref).toBe("/en?q=%221999%22&category=electronic");
+    expect(router.history.location.pathname).toBe("/en");
+    expect(router.latestLocation.search).toEqual({ q: "1999", category: "electronic" });
+    const locAfterNav = Locale.localizationFromRaw({
+      location: router.latestLocation,
+      context: router.options.context,
+    });
+    expect(Locale.localizedHref(locales)("ka")(locAfterNav)).toBe("/?q=%221999%22&category=electronic");
+
+    // Direct SSR request to a localized unquoted numeric query param `/fr?filter=1999`
+    // canonicalizes under `/fr` and renders with `Filter active: 1999`
+    const frNumRedirect = await get("/fr?filter=1999");
+    expect(frNumRedirect).toMatchObject({ status: 307, location: "/fr?filter=%221999%22" });
+    const frNumPage = await get(frNumRedirect.location);
+    expect(frNumPage.status).toBe(200);
+    expect(lang(frNumPage.html)).toBe("fr");
+    expect(frNumPage.html).toContain("Filter active: 1999");
+
+    // Direct load of `/en?q=%221999%22&category=electronic` validates as String "1999"
+    const canonicalRouter = createRouter({
+      routeTree,
+      isServer: true,
+      history: createMemoryHistory({ initialEntries: ["/en?q=%221999%22&category=electronic"] }),
+    });
+    Locale.installLocales(Locale.localeRouting(locales))(canonicalRouter, []);
+    await canonicalRouter.load();
+    const matchedSearch = canonicalRouter.state.matches.at(-1).search;
+    expect(matchedSearch).toEqual({ q: "1999", category: "electronic" });
+    expect(codec.parse(matchedSearch)).toEqual({
+      q: new DataMaybe.Just("1999"),
+      category: new DataMaybe.Just("electronic"),
+    });
+    const loc2 = Locale.localizationFromRaw({
+      location: canonicalRouter.latestLocation,
+      context: canonicalRouter.options.context,
+    });
+    expect(Locale.localizedHref(locales)("ka")(loc2)).toBe("/?q=%221999%22&category=electronic");
   });
 });

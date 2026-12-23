@@ -108,8 +108,14 @@ publicPlain = createPublicGetFn
 publicFull :: ServerFn GET { id :: Int } Int
 publicFull = createPublicGetFn
   { inputValidator: safeFromWire
-  , cacheHeaders: [ Tuple "Cache-Control" "public, s-maxage=60" ]
-  , notFoundCacheHeaders: [ Tuple "Cache-Control" "public, s-maxage=15" ]
+  , cacheHeaders: \\n ->
+      [ Tuple "Cache-Control" "public, s-maxage=60"
+      , Tuple "Vercel-Cache-Tag" ("item:" <> show n <> ",items")
+      ]
+  , notFoundCacheHeaders:
+      [ Tuple "Cache-Control" "public, s-maxage=15"
+      , Tuple "Vercel-Cache-Tag" "items"
+      ]
   , handler: \\{ data: input } ->
       if input.id == 0 then throwServerNotFound else pure input.id
   }
@@ -322,7 +328,7 @@ import Data.Either (Either)
 import Data.Maybe (Maybe)
 import Data.Tuple (Tuple(..))
 import Foreign.Object (Object)
-import TanStack.Start (ApiRequest, ApiResponse, HttpStatus(..), PublicServerM, ServerM, ServerRef, WebResponse, apiRequestCookie, apiRequestCookies, clearCookie, clearCookieWithOptions, createPublicGetFn, createServerRef, defaultSecureCookieOptions, devCookieOptions, emptyResponse, getRequestSignal, getServerEnv, isSecureApiRequest, liftPublicServerM, modifyServerRef, readServerRef, requireServerEnv, throwServerNotFound, webResponseSetCookies, withCookie, withCookieOptions, writeServerRef)
+import TanStack.Start (ApiRequest, ApiResponse, GET, HttpStatus(..), PublicServerM, ServerFn, ServerM, ServerRef, WebResponse, apiRequestCookie, apiRequestCookies, clearCookie, clearCookieWithOptions, createPublicGetFn, createServerRef, defaultSecureCookieOptions, devCookieOptions, emptyResponse, getRequestSignal, getServerEnv, isSecureApiRequest, liftPublicServerM, modifyServerRef, readServerRef, requireServerEnv, throwServerNotFound, webResponseSetCookies, withCookie, withCookieOptions, writeServerRef)
 ref :: ServerRef Int
 ref = createServerRef 0
 pubHelper :: PublicServerM (Either String String)
@@ -339,6 +345,18 @@ pubFn = createPublicGetFn
   { cacheHeaders: [ Tuple "Cache-Control" "public, s-maxage=60" ]
   , notFoundCacheHeaders: [ Tuple "Cache-Control" "public, s-maxage=10" ]
   , handler: \\_ -> throwServerNotFound :: PublicServerM String
+  }
+pubDynFn :: ServerFn GET Unit { id :: String }
+pubDynFn = createPublicGetFn
+  { cacheHeaders: \\rec ->
+      [ Tuple "Cache-Control" "public, s-maxage=60"
+      , Tuple "Vercel-Cache-Tag" ("product:" <> rec.id <> ",catalogue")
+      ]
+  , notFoundCacheHeaders:
+      [ Tuple "Cache-Control" "public, s-maxage=60"
+      , Tuple "Vercel-Cache-Tag" "catalogue"
+      ]
+  , handler: \\_ -> pure { id: "rec-1" }
   }
 cookieChecks :: ApiRequest -> { one :: Maybe String, all :: Object String, secure :: Boolean, res :: ApiResponse }
 cookieChecks req =
@@ -404,6 +422,21 @@ bad = createPublicGetFn
   { cacheHeaders: [ Tuple "Cache-Control" "public" ]
   , handler: \\_ -> pure "ok"
   }`, /GET|POST/);
+
+  compile("PublicGetRejectsInvalidCacheHeaders", `
+import TanStack.Start (createPublicGetFn)
+bad = createPublicGetFn
+  { cacheHeaders: "public"
+  , handler: \\_ -> pure "ok"
+  }`, /cacheHeaders/);
+
+  compile("PublicGetRejectsMismatchedDynamicCacheHeaders", `
+import Data.Tuple (Tuple(..))
+import TanStack.Start (createPublicGetFn)
+bad = createPublicGetFn
+  { cacheHeaders: \\(n :: Int) -> [ Tuple "X-Id" (show n) ]
+  , handler: \\_ -> pure "ok"
+  }`, /Int|String|SameType/);
 
   compile("CannotForgeMonadServer", `
 import Effect.Aff (Aff)

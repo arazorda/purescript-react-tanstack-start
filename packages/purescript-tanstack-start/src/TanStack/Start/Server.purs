@@ -58,7 +58,7 @@ import Effect (Effect)
 import Effect.Class (liftEffect)
 import Effect.Ref (Ref)
 import Effect.Ref as Ref
-import Effect.Uncurried (EffectFn1, EffectFn2, EffectFn3, runEffectFn1, runEffectFn2, runEffectFn3)
+import Effect.Uncurried (EffectFn1, EffectFn2, EffectFn3, EffectFn4, runEffectFn1, runEffectFn2, runEffectFn3, runEffectFn4)
 import Effect.Unsafe (unsafePerformEffect)
 import Foreign (Foreign)
 import Foreign.Object (Object)
@@ -67,7 +67,7 @@ import TanStack.Router.Serializable (class Wire, WireValue, safeFromWire, toWire
 import TanStack.Start.Http (ApiRequest, ApiResponse, ApiResponseBody(..), CookieOptions, CustomStatusCode, HttpStatus(..), RawStream, SameSitePolicy(..), WebResponse, apiRequestBodyStream, apiRequestCookie, apiRequestCookies, apiRequestHeader, apiRequestHeaders, apiRequestMethod, apiRequestSearchParam, apiRequestSignal, apiRequestUrl, appendApiResponseHeader, bytesResponse, clearCookie, clearCookieWithOptions, customStatus, customStatusCode, defaultSecureCookieOptions, devCookieOptions, emptyResponse, htmlResponse, isSecureApiRequest, jsonRawResponse, jsonResponse, rawStream, rawTextStream, readWebResponseBytes, readWebResponseText, redirectResponse, sseResponse, statusCode, streamResponse, textResponse, toWebResponse, unwrapRawStream, webResponseBodyStream, webResponseHeader, webResponseHeaders, webResponseOk, webResponseSetCookies, webResponseStatus, withCookie, withCookieOptions, withResponseHeader) as Http
 import TanStack.Start.Http (ApiRequest, ApiResponse, CookieOptions, HttpStatus, RawCookieOptions, WebResponse, defaultSecureCookieOptions, encodeCookieOptions, statusCode, toWebResponse)
 import TanStack.Start.Middleware (RequestMiddlewareChain, noRequestMiddleware, toRawRequestMiddlewareArray)
-import TanStack.Start.ServerM (class MonadServer, PublicServerM, ServerM, unsafeMkServerM, unsafeRunPublicServerM, unsafeRunServerM)
+import TanStack.Start.ServerM (class MonadServer, class PublicCacheHeaders, PublicServerM, ServerM, resolvePublicCacheHeaders, unsafeMkServerM, unsafeRunPublicServerM, unsafeRunServerM)
 import Unsafe.Coerce (unsafeCoerce)
 import Web.XHR.FormData (FormData)
 
@@ -272,28 +272,33 @@ defineApiRoute _ cfg =
   handler = toNullable <<< map \fn ctx -> fromAff (map toWebResponse (unsafeRunServerM (fn ctx)))
 
 -- | Internal bridge helper used by transformed `createPublicGetFn` calls.
--- | Rejects `Set-Cookie` headers, executes the `PublicServerM` handler, attaches
--- | `cacheHeaders` only after success, or `notFoundCacheHeaders` on `NotFound`.
+-- | Rejects `Set-Cookie` headers, executes the `PublicServerM` handler, resolves static or
+-- | dynamic `cacheHeaders` from the handler result, and attaches them only after success
+-- | (or `notFoundCacheHeaders` on `NotFound`).
 runPublicServerMToWirePromise
-  :: forall a
-   . Wire a
-  => Array (Tuple String String)
+  :: forall cacheHeaders a
+   . PublicCacheHeaders cacheHeaders a
+  => Wire a
+  => cacheHeaders
   -> Array (Tuple String String)
   -> PublicServerM a
   -> Effect (Promise WireValue)
 runPublicServerMToWirePromise cacheHeaders notFoundCacheHeaders action =
-  runEffectFn3 runPublicServerMToWirePromise_
-    (map toHeaderEntry cacheHeaders)
+  runEffectFn4 runPublicServerMToWirePromise_
+    (\value -> map toHeaderEntry (resolvePublicCacheHeaders cacheHeaders value))
     (map toHeaderEntry notFoundCacheHeaders)
-    (fromAff (map toWire (unsafeRunPublicServerM action)))
+    toWire
+    (fromAff (unsafeRunPublicServerM action))
   where
   toHeaderEntry (Tuple name value) = { name, value }
 
 foreign import runPublicServerMToWirePromise_
-  :: EffectFn3
+  :: forall a
+   . EffectFn4
+       (a -> Array { name :: String, value :: String })
        (Array { name :: String, value :: String })
-       (Array { name :: String, value :: String })
-       (Effect (Promise WireValue))
+       (a -> WireValue)
+       (Effect (Promise a))
        (Promise WireValue)
 
 foreign import getRequestHeader_ :: EffectFn1 String (Nullable String)

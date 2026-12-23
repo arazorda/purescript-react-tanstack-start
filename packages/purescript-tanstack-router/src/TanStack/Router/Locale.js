@@ -151,7 +151,7 @@ function localization(context, pathname, search, found) {
 // `beforeLoad` and `loader` receive a location. `head` and `headers` receive matches.
 export function localizationFromRaw(raw) {
   if (raw?.location) {
-    return localization(raw.context, raw.location.pathname, raw.location.searchStr, true);
+    return localization(raw.context, raw.location.pathname, raw.location.searchStr ?? "", true);
   }
   const matches = raw?.matches ?? [];
   return localization(

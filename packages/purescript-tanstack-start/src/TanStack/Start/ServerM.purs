@@ -6,6 +6,10 @@ module TanStack.Start.ServerM
   , ServerToken
   , class MonadServer
   , serverToken_
+  , class SameType
+  , castSame
+  , class PublicCacheHeaders
+  , resolvePublicCacheHeaders
   , liftPublicServerM
   , liftRouteOutcome
   , throwServerRedirect
@@ -21,10 +25,12 @@ import Prelude
 
 import Control.Monad.Error.Class (class MonadError, class MonadThrow)
 import Control.Promise (Promise)
+import Data.Tuple (Tuple)
 import Effect.Aff (Aff)
 import Effect.Aff.Class (class MonadAff, liftAff)
 import Effect.Class (class MonadEffect)
 import Effect.Exception (Error)
+import Prim.TypeError (class Fail, Text)
 import TanStack.Router.Route (RedirectTarget, RouteOutcome(..), runRouteOutcome)
 import Type.Proxy (Proxy)
 
@@ -71,6 +77,30 @@ instance MonadServer ServerM where
 
 instance MonadServer PublicServerM where
   serverToken_ _ = ServerToken
+
+class SameType :: Type -> Type -> Constraint
+class SameType a b | a -> b, b -> a where
+  castSame :: a -> b
+
+instance SameType a a where
+  castSame = identity
+
+-- | Static (`Array (Tuple String String)`) or result-dependent
+-- | (`output -> Array (Tuple String String)`) cache headers for `createPublicGetFn`.
+class PublicCacheHeaders :: Type -> Type -> Constraint
+class PublicCacheHeaders headers output where
+  resolvePublicCacheHeaders :: headers -> output -> Array (Tuple String String)
+
+instance PublicCacheHeaders (Array (Tuple String String)) output where
+  resolvePublicCacheHeaders headers _ = headers
+
+else instance (SameType output a, SameType b (Array (Tuple String String))) => PublicCacheHeaders (a -> b) output where
+  resolvePublicCacheHeaders mkHeaders output = castSame (mkHeaders (castSame output))
+
+else instance
+  Fail (Text "`cacheHeaders` in `createPublicGetFn` must be `Array (Tuple String String)` or `output -> Array (Tuple String String)`.") =>
+  PublicCacheHeaders headers output where
+  resolvePublicCacheHeaders _ _ = []
 
 -- | Lift a public server computation into full `ServerM` (e.g. to reuse a public data
 -- | loader inside an authenticated server function or API route).

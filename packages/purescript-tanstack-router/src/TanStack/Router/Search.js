@@ -6,8 +6,25 @@ export function getField_(key) {
   return (obj) => obj[key];
 }
 
-export function readStringParam_(nothing) {
+// TanStack Router's default search parser runs JSON.parse on query values, so URLs like
+// `?q=1999` or `?q=true` arrive as JS numbers/booleans rather than strings. Accept finite
+// numeric and boolean scalars as strings while rejecting null, undefined, NaN, and objects.
+function coerceStringScalar(v) {
+  if (typeof v === "string") return v;
+  if (typeof v === "number" && Number.isFinite(v)) return String(v);
+  if (typeof v === "boolean") return String(v);
+  return null;
+}
+
+export function readRawString_(nothing) {
   return (just) => (v) => (typeof v === "string" ? just(v) : nothing);
+}
+
+export function readStringParam_(nothing) {
+  return (just) => (v) => {
+    const s = coerceStringScalar(v);
+    return s !== null ? just(s) : nothing;
+  };
 }
 
 export function readIntParam_(nothing) {
@@ -37,8 +54,17 @@ export function readBooleanParam_(nothing) {
 
 export function readStringArrayParam_(nothing) {
   return (just) => (v) => {
-    if (typeof v === "string") return just([v]);
-    if (Array.isArray(v) && v.every((x) => typeof x === "string")) return just(v);
+    const single = coerceStringScalar(v);
+    if (single !== null) return just([single]);
+    if (Array.isArray(v)) {
+      const out = [];
+      for (let i = 0; i < v.length; i++) {
+        const s = coerceStringScalar(v[i]);
+        if (s === null) return nothing;
+        out.push(s);
+      }
+      return just(out);
+    }
     return nothing;
   };
 }
