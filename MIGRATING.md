@@ -25,6 +25,7 @@
 | `defineRouteWithContext` | a layout (`defineLayoutRoute`) or path-bearing parent route (`defineParentRoute`) with `*Context.purs` |
 | `StaticRouteApi`, `LoadedRouteApi` | `RouteApi`. A route without a loader has `Unit` loader data |
 | `createValidatedServerFn`, `create...WithMiddleware` | `createServerFn`, `createFormServerFn`, or `createRawServerFn` |
+| `createPublicGetFn { cacheHeaders: [ ... ], ... }` | `createPublicGetFn { cacheHeaders: \_ -> [ ... ], ... }` (or `\res -> [ ... ]` for per-result tags) |
 | `handler: action` | `handler: \_ -> action` |
 | `callServerFn fn`, `useServerFn0` | `callServerFn fn unit`, `useServerFn` |
 | `callServerFnWith`, `callFormServerFn`, `useFormServerFn` | `callServerFn`, `callServerFnWith`, `useServerFn`, `useServerFnWith` |

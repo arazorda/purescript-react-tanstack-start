@@ -9,8 +9,6 @@ module Server.SecretStore
   , readNotes
   , appendNote
   , readServerMeta
-  , lookupPost
-  , lookupPublicPost
   , readPostStore
   ) where
 
@@ -24,7 +22,7 @@ import Data.Tuple (Tuple(..))
 import Foreign.Object (Object)
 import Foreign.Object as Object
 import Node.Process as Process
-import TanStack.Start (class MonadServer, PublicServerM, ServerM, ServerRef, createServerRef, liftPublicServerM, modifyServerRef, readServerRef)
+import TanStack.Start (class MonadServer, ServerM, ServerRef, createServerRef, modifyServerRef, readServerRef)
 
 type Note =
   { id :: Int
@@ -88,12 +86,6 @@ readServerMeta = do
     { pid
     , secretLength: String.length serverOnlySecret
     }
-
-lookupPublicPost :: String -> PublicServerM (Maybe Post)
-lookupPublicPost id = pure (Object.lookup id posts)
-
-lookupPost :: String -> ServerM (Maybe Post)
-lookupPost = liftPublicServerM <<< lookupPublicPost
 
 -- | Zero-arg polymorphic `MonadServer m =>` helper used from both `ServerM` and `PublicServerM`
 -- | server functions so `purs-backend-es` hoists and exports dictionary applications at module scope.

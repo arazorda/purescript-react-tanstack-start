@@ -147,7 +147,7 @@ getPublicPostById =
 getPublicFailingFn :: ServerFn GET Unit String
 getPublicFailingFn =
   createPublicGetFn
-    { cacheHeaders:
+    { cacheHeaders: \_ ->
         [ Tuple "Cache-Control" "public, s-maxage=300"
         , Tuple "Vercel-CDN-Cache-Control" "public, s-maxage=300"
         ]

@@ -76,7 +76,7 @@ import TanStack.Router.Route (AbortSignal, RouteOutcome(..), rawRedirect)
 import TanStack.Router.Serializable (class Wire, WireValue, fromWire, toWire)
 import TanStack.Start.Http (ApiResponse, WebResponse, toWebResponse)
 import TanStack.Start.Middleware (MiddlewareChain, notRewritten)
-import TanStack.Start.ServerM (class PublicCacheHeaders, PublicServerM, ServerM, hideErrors, unsafeRunServerM)
+import TanStack.Start.ServerM (PublicServerM, ServerM, hideErrors, unsafeRunServerM)
 import Web.XHR.FormData (FormData)
 
 data GET = GET
@@ -232,18 +232,17 @@ else instance
 -- | Create a public, CDN-cacheable `GET` server function.
 -- |
 -- | Its handler runs in `PublicServerM`, which statically prevents reading cookies,
--- | request headers, or mutating response headers/status. `cacheHeaders` may be either a
--- | static `Array (Tuple String String)` or a pure function `output -> Array (Tuple String String)`
--- | (e.g. for per-record `Vercel-Cache-Tag` headers) and is attached automatically ONLY
--- | after the handler succeeds; optional `notFoundCacheHeaders` are attached only when the
--- | handler triggers `throwServerNotFound`. Unexpected errors never receive cache headers.
+-- | request headers, or mutating response headers/status. `cacheHeaders` receives the
+-- | handler's `output` (use `\_ -> [...]` for static headers, or `\rec -> [...]` for
+-- | per-record cache tags) and is attached automatically ONLY after the handler succeeds;
+-- | optional `notFoundCacheHeaders` are attached only when the handler triggers
+-- | `throwServerNotFound`. Unexpected errors never receive cache headers.
 createPublicGetFn
-  :: forall options list input cacheHeaders output
+  :: forall options list input output
    . RowToList options list
   => PublicGetFnOptions list input
-  => PublicCacheHeaders cacheHeaders output
   => Wire output
-  => { cacheHeaders :: cacheHeaders
+  => { cacheHeaders :: output -> Array (Tuple String String)
      , handler :: { data :: input } -> PublicServerM output
      | options
      }

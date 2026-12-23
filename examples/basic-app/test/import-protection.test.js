@@ -31,9 +31,9 @@ it("allows purs-backend-es hoisted MonadServer helpers inside createPublicGetFn/
   };
   write("src/Routes/Root.purs", "route = defineRootRoute Routes.root {}");
   write("src/Routes/Index.purs", "route = defineRoute Routes.index {}");
-  write("output-es/TanStack.Start.Server/index.js", "export const runPublicServerMToWirePromise = () => () => () => () => () => () => Promise.resolve('ok');");
+  write("output-es/TanStack.Start.Server/index.js", "export const runPublicServerMToWirePromise = () => () => () => () => () => Promise.resolve('ok');");
   write("output-es/TanStack.Start.ServerFn/index.js", "export const createPublicGetFn = () => {}; export const createServerFn = () => {}; export const GET = {}; export const runServerMToWirePromise = () => () => () => Promise.resolve('ok');");
-  write("output-es/TanStack.Start.ServerM/index.js", "export const monadServerPublicServerM = {}; export const monadServerServerM = {}; export const publicCacheHeadersArray = {};");
+  write("output-es/TanStack.Start.ServerM/index.js", "export const monadServerPublicServerM = {}; export const monadServerServerM = {};");
   write("output-es/Server.Database/index.js", "export const getDatabase = () => () => 'SECRET_DB_CONN';");
   write("output-es/Functions.Catalogue/index.js", [
     'import * as Server$dDatabase from "../Server.Database/index.js";',
@@ -42,7 +42,7 @@ it("allows purs-backend-es hoisted MonadServer helpers inside createPublicGetFn/
     'const getDatabase = /* #__PURE__ */ Server$dDatabase.getDatabase(TanStack$dStart$dServerM.monadServerPublicServerM);',
     'const getDatabase1 = /* #__PURE__ */ Server$dDatabase.getDatabase(TanStack$dStart$dServerM.monadServerServerM);',
     'const wireString = {};',
-    'const getCatalogue = /* #__PURE__ */ TanStack$dStart$dServerFn.createPublicGetFn()()(TanStack$dStart$dServerM.publicCacheHeadersArray)(wireString)({ cacheHeaders: [], handler: () => getDatabase });',
+    'const getCatalogue = /* #__PURE__ */ TanStack$dStart$dServerFn.createPublicGetFn()()(wireString)({ cacheHeaders: () => [], handler: () => getDatabase });',
     'const getAdmin = /* #__PURE__ */ TanStack$dStart$dServerFn.createServerFn()()()(wireString)(TanStack$dStart$dServerFn.GET)({ handler: () => getDatabase1 });',
     'export { getAdmin, getCatalogue, getDatabase, getDatabase1 };',
   ].join("\n"));

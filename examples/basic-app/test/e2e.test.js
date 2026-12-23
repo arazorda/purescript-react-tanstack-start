@@ -558,17 +558,9 @@ describe("purescript-react-tanstack-start E2E (production build)", () => {
       expect(pubFailRes.headers.get("cache-control")).toBeNull();
       expect(pubFailRes.headers.get("vercel-cdn-cache-control")).toBeNull();
 
-      // Rejects Set-Cookie in both static and dynamic public cacheHeaders
+      // Rejects Set-Cookie in public cacheHeaders
       await expect(
-        Server.runPublicServerMToWirePromise(ServerM.publicCacheHeadersArrayTu)(Serializable.wireString)([
-          new DataTuple.Tuple("Set-Cookie", "sid=bad"),
-        ])([])(EffectAff.applicativeAff.pure("ok"))()
-      ).rejects.toThrow();
-
-      await expect(
-        Server.runPublicServerMToWirePromise(
-          ServerM.publicCacheHeadersFunctio(ServerM.sameType)(ServerM.sameType)
-        )(Serializable.wireString)((val) => [
+        Server.runPublicServerMToWirePromise(Serializable.wireString)((val) => [
           new DataTuple.Tuple("Set-Cookie", `sid=${val}`),
         ])([])(EffectAff.applicativeAff.pure("ok"))()
       ).rejects.toThrow();

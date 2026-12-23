@@ -500,7 +500,7 @@ function pruneClientServerOnlyExports({
     const formatted = kept.map((s) =>
       s.local.name === s.exported.name ? s.local.name : `${s.local.name} as ${s.exported.name}`
     );
-    ms.overwrite(stmt.start, stmt.end, `export { ${formatted.join(", ")} };`);
+    ms.overwrite(stmt.start, stmt.end, kept.length === 0 ? "export {};" : `export { ${formatted.join(", ")} };`);
   }
 }
 
@@ -758,20 +758,11 @@ export function transformPureScriptStart(code, id, options = {}) {
           handlerExpr = `.handler(async (ctx) => ${serverFnNs}.runServerMToWebResponse((${props.handler})(ctx))())`;
         } else if (isPublic) {
           needsServerBridge = true;
-          // The `PublicCacheHeaders` and `Wire output` dictionaries come right before the record.
+          // The `Wire output` dictionary comes right before the record.
           const wireOutArg = args[args.length - 2];
-          const cacheHeadersDictArg = args[args.length - 3];
-          if (!wireOutArg || !cacheHeadersDictArg) {
-            failTransform(
-              id,
-              node,
-              `createPublicGetFn is missing expected PureScript typeclass dictionaries.`
-            );
-          }
           const wireOutSrc = code.slice(wireOutArg.start, wireOutArg.end);
-          const cacheHeadersDictSrc = code.slice(cacheHeadersDictArg.start, cacheHeadersDictArg.end);
           const notFoundHeaders = props.notFoundCacheHeaders ?? "[]";
-          handlerExpr = `.handler(async (ctx) => __tss_Server.runPublicServerMToWirePromise(${cacheHeadersDictSrc})(${wireOutSrc})(${props.cacheHeaders})(${notFoundHeaders})((${props.handler})({ data: ctx.data }))())`;
+          handlerExpr = `.handler(async (ctx) => __tss_Server.runPublicServerMToWirePromise(${wireOutSrc})(${props.cacheHeaders})(${notFoundHeaders})((${props.handler})({ data: ctx.data }))())`;
         } else {
           // The `Wire output` dictionary comes right before the method and the record.
           const wireOutArg = args[args.length - (isForm ? 2 : 3)];

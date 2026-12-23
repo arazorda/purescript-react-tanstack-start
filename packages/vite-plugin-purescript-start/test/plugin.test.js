@@ -457,7 +457,7 @@ export var getPost = TanStack_Start_ServerFn.createServerFn(TanStack_Start_Serve
   it("rewrites createPublicGetFn with server bridge import and rejects middleware / missing cacheHeaders", () => {
     const src = `
 import * as TanStack_Start_ServerFn from "../TanStack.Start.ServerFn/index.js";
-export var getCatalog = TanStack_Start_ServerFn.createPublicGetFn(dictRow)(dictOpts)(dictCacheHeaders)(wireString)({
+export var getCatalog = TanStack_Start_ServerFn.createPublicGetFn(dictRow)(dictOpts)(wireString)({
   cacheHeaders: myCacheHeaders,
   notFoundCacheHeaders: my404Headers,
   inputValidator: myValidator,
@@ -468,17 +468,17 @@ export var getCatalog = TanStack_Start_ServerFn.createPublicGetFn(dictRow)(dictO
     expect(code).toContain('import * as __tss_Server from "../TanStack.Start.Server/index.js";');
     expect(code).toContain('createServerFn({ method: "GET" })');
     expect(code).toContain(".validator((raw) => TanStack_Start_ServerFn.runValidatorOrThrow(myValidator)(raw))");
-    expect(code).toContain("__tss_Server.runPublicServerMToWirePromise(dictCacheHeaders)(wireString)(myCacheHeaders)(my404Headers)((myHandler)({ data: ctx.data }))()");
+    expect(code).toContain("__tss_Server.runPublicServerMToWirePromise(wireString)(myCacheHeaders)(my404Headers)((myHandler)({ data: ctx.data }))()");
 
     const missingHeaders = `
 import * as TanStack_Start_ServerFn from "../TanStack.Start.ServerFn/index.js";
-export var bad = TanStack_Start_ServerFn.createPublicGetFn(dictRow)(dictOpts)(dictCacheHeaders)(wireString)({ handler: myHandler });
+export var bad = TanStack_Start_ServerFn.createPublicGetFn(dictRow)(dictOpts)(wireString)({ handler: myHandler });
 `;
     expect(() => transformPureScriptStart(missingHeaders, "/app/output/Bad/index.js")).toThrow(/cacheHeaders/);
 
     const withMw = `
 import * as TanStack_Start_ServerFn from "../TanStack.Start.ServerFn/index.js";
-export var bad = TanStack_Start_ServerFn.createPublicGetFn(dictRow)(dictOpts)(dictCacheHeaders)(wireString)({ cacheHeaders: [], middleware: mw, handler: myHandler });
+export var bad = TanStack_Start_ServerFn.createPublicGetFn(dictRow)(dictOpts)(wireString)({ cacheHeaders: () => [], middleware: mw, handler: myHandler });
 `;
     expect(() => transformPureScriptStart(withMw, "/app/output/Bad/index.js")).toThrow(/does not allow `middleware`/);
   });
@@ -493,8 +493,8 @@ const fetchHelper = slug => getDatabase(slug);
 const defaultLimit = 20;
 const pureHelper = x => x + 1;
 const formatCount = n => pureHelper(n);
-const getCatalogue = /* #__PURE__ */ TanStack$dStart$dServerFn.createPublicGetFn()()(dictCache)(wireString)({
-  cacheHeaders: [],
+const getCatalogue = /* #__PURE__ */ TanStack$dStart$dServerFn.createPublicGetFn()()(wireString)({
+  cacheHeaders: () => [],
   handler: v => fetchHelper(defaultLimit)
 });
 export { defaultLimit, fetchHelper, formatCount, getCatalogue, getDatabase, pureHelper };
@@ -526,8 +526,8 @@ export { defaultLimit, fetchHelper, formatCount, getCatalogue, getDatabase, pure
 import * as Server$dDatabase from "../Server.Database/index.js";
 import * as TanStack$dStart$dServerFn from "../TanStack.Start.ServerFn/index.js";
 const leaked = Server$dDatabase.getSecret();
-const getCatalogue = TanStack$dStart$dServerFn.createPublicGetFn()()(dictCache)(wireString)({
-  cacheHeaders: [],
+const getCatalogue = TanStack$dStart$dServerFn.createPublicGetFn()()(wireString)({
+  cacheHeaders: () => [],
   handler: v => "ok"
 });
 export { getCatalogue, leaked };

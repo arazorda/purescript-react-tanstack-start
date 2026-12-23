@@ -67,7 +67,7 @@ import TanStack.Router.Serializable (class Wire, WireValue, safeFromWire, toWire
 import TanStack.Start.Http (ApiRequest, ApiResponse, ApiResponseBody(..), CookieOptions, CustomStatusCode, HttpStatus(..), RawStream, SameSitePolicy(..), WebResponse, apiRequestBodyStream, apiRequestCookie, apiRequestCookies, apiRequestHeader, apiRequestHeaders, apiRequestMethod, apiRequestSearchParam, apiRequestSignal, apiRequestUrl, appendApiResponseHeader, bytesResponse, clearCookie, clearCookieWithOptions, customStatus, customStatusCode, defaultSecureCookieOptions, devCookieOptions, emptyResponse, htmlResponse, isSecureApiRequest, jsonRawResponse, jsonResponse, rawStream, rawTextStream, readWebResponseBytes, readWebResponseText, redirectResponse, sseResponse, statusCode, streamResponse, textResponse, toWebResponse, unwrapRawStream, webResponseBodyStream, webResponseHeader, webResponseHeaders, webResponseOk, webResponseSetCookies, webResponseStatus, withCookie, withCookieOptions, withResponseHeader) as Http
 import TanStack.Start.Http (ApiRequest, ApiResponse, CookieOptions, HttpStatus, RawCookieOptions, WebResponse, defaultSecureCookieOptions, encodeCookieOptions, statusCode, toWebResponse)
 import TanStack.Start.Middleware (RequestMiddlewareChain, noRequestMiddleware, toRawRequestMiddlewareArray)
-import TanStack.Start.ServerM (class MonadServer, class PublicCacheHeaders, PublicServerM, ServerM, resolvePublicCacheHeaders, unsafeMkServerM, unsafeRunPublicServerM, unsafeRunServerM)
+import TanStack.Start.ServerM (class MonadServer, PublicServerM, ServerM, unsafeMkServerM, unsafeRunPublicServerM, unsafeRunServerM)
 import Unsafe.Coerce (unsafeCoerce)
 import Web.XHR.FormData (FormData)
 
@@ -272,20 +272,19 @@ defineApiRoute _ cfg =
   handler = toNullable <<< map \fn ctx -> fromAff (map toWebResponse (unsafeRunServerM (fn ctx)))
 
 -- | Internal bridge helper used by transformed `createPublicGetFn` calls.
--- | Rejects `Set-Cookie` headers, executes the `PublicServerM` handler, resolves static or
--- | dynamic `cacheHeaders` from the handler result, and attaches them only after success
+-- | Rejects `Set-Cookie` headers, executes the `PublicServerM` handler, computes
+-- | `cacheHeaders` from the handler result, and attaches them only after success
 -- | (or `notFoundCacheHeaders` on `NotFound`).
 runPublicServerMToWirePromise
-  :: forall cacheHeaders a
-   . PublicCacheHeaders cacheHeaders a
-  => Wire a
-  => cacheHeaders
+  :: forall a
+   . Wire a
+  => (a -> Array (Tuple String String))
   -> Array (Tuple String String)
   -> PublicServerM a
   -> Effect (Promise WireValue)
 runPublicServerMToWirePromise cacheHeaders notFoundCacheHeaders action =
   runEffectFn4 runPublicServerMToWirePromise_
-    (\value -> map toHeaderEntry (resolvePublicCacheHeaders cacheHeaders value))
+    (\value -> map toHeaderEntry (cacheHeaders value))
     (map toHeaderEntry notFoundCacheHeaders)
     toWire
     (fromAff (unsafeRunPublicServerM action))

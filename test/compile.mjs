@@ -51,9 +51,9 @@ c = createServerFn GET { handler: \\_ -> pure 1 }
 d :: ServerFn GET Unit Int
 d = createServerFn GET { handler: \\_ -> pure 2 }
 p1 :: ServerFn GET Unit String
-p1 = createPublicGetFn { cacheHeaders: [ Tuple "Cache-Control" "public, s-maxage=60" ], handler: \\_ -> pure "p1" }
+p1 = createPublicGetFn { cacheHeaders: \\_ -> [ Tuple "Cache-Control" "public, s-maxage=60" ], handler: \\_ -> pure "p1" }
 p2 :: ServerFn GET Unit String
-p2 = createPublicGetFn { cacheHeaders: [ Tuple "Cache-Control" "public, s-maxage=60" ], handler: \\_ -> pure "p2" }`);
+p2 = createPublicGetFn { cacheHeaders: \\_ -> [ Tuple "Cache-Control" "public, s-maxage=60" ], handler: \\_ -> pure "p2" }`);
   const compiled = path.join(out, "Hoisted/index.js");
   const transformed = transformPureScriptStart(fs.readFileSync(compiled, "utf8"), compiled);
   assert.equal(transformed.code.match(/createServerFn\(\{ method: "GET" \}\)/g)?.length, 6);
@@ -99,7 +99,7 @@ rawValidated = createRawServerFn POST
   }
 publicPlain :: ServerFn GET Unit String
 publicPlain = createPublicGetFn
-  { cacheHeaders: [ Tuple "Cache-Control" "public, s-maxage=60" ]
+  { cacheHeaders: \\_ -> [ Tuple "Cache-Control" "public, s-maxage=60" ]
   , handler: \\_ -> do
       _ <- getServerEnv "PUBLIC_MODE"
       _ <- getRequestSignal
@@ -342,7 +342,7 @@ pubHelper = do
 inServerM :: ServerM (Either String String)
 inServerM = liftPublicServerM pubHelper
 pubFn = createPublicGetFn
-  { cacheHeaders: [ Tuple "Cache-Control" "public, s-maxage=60" ]
+  { cacheHeaders: \\_ -> [ Tuple "Cache-Control" "public, s-maxage=60" ]
   , notFoundCacheHeaders: [ Tuple "Cache-Control" "public, s-maxage=10" ]
   , handler: \\_ -> throwServerNotFound :: PublicServerM String
   }
@@ -377,7 +377,7 @@ import Data.Maybe (Maybe)
 import Data.Tuple (Tuple(..))
 import TanStack.Start (createPublicGetFn, getCookie)
 bad = createPublicGetFn
-  { cacheHeaders: [ Tuple "Cache-Control" "public" ]
+  { cacheHeaders: \\_ -> [ Tuple "Cache-Control" "public" ]
   , handler: \\_ -> getCookie "session" :: _ (Maybe String)
   }`, /PublicServerM|ServerM/);
 
@@ -385,7 +385,7 @@ bad = createPublicGetFn
 import Data.Tuple (Tuple(..))
 import TanStack.Start (createPublicGetFn, setCookie)
 bad = createPublicGetFn
-  { cacheHeaders: [ Tuple "Cache-Control" "public" ]
+  { cacheHeaders: \\_ -> [ Tuple "Cache-Control" "public" ]
   , handler: \\_ -> setCookie "session" "x"
   }`, /PublicServerM|ServerM/);
 
@@ -393,7 +393,7 @@ bad = createPublicGetFn
 import Data.Tuple (Tuple(..))
 import TanStack.Start (createPublicGetFn, setResponseHeader)
 bad = createPublicGetFn
-  { cacheHeaders: [ Tuple "Cache-Control" "public" ]
+  { cacheHeaders: \\_ -> [ Tuple "Cache-Control" "public" ]
   , handler: \\_ -> setResponseHeader "x-foo" "bar"
   }`, /PublicServerM|ServerM/);
 
@@ -401,7 +401,7 @@ bad = createPublicGetFn
 import Data.Tuple (Tuple(..))
 import TanStack.Start (createPublicGetFn, getRequestHeader)
 bad = createPublicGetFn
-  { cacheHeaders: [ Tuple "Cache-Control" "public" ]
+  { cacheHeaders: \\_ -> [ Tuple "Cache-Control" "public" ]
   , handler: \\_ -> getRequestHeader "authorization"
   }`, /PublicServerM|ServerM/);
 
@@ -409,7 +409,7 @@ bad = createPublicGetFn
 import Data.Tuple (Tuple(..))
 import TanStack.Start (createPublicGetFn, noFunctionMiddleware)
 bad = createPublicGetFn
-  { cacheHeaders: [ Tuple "Cache-Control" "public" ]
+  { cacheHeaders: \\_ -> [ Tuple "Cache-Control" "public" ]
   , middleware: noFunctionMiddleware
   , handler: \\_ -> pure "ok"
   }`, /do not accept/);
@@ -419,7 +419,7 @@ import Data.Tuple (Tuple(..))
 import TanStack.Start (POST, ServerFn, createPublicGetFn)
 bad :: ServerFn POST Unit String
 bad = createPublicGetFn
-  { cacheHeaders: [ Tuple "Cache-Control" "public" ]
+  { cacheHeaders: \\_ -> [ Tuple "Cache-Control" "public" ]
   , handler: \\_ -> pure "ok"
   }`, /GET|POST/);
 
@@ -428,7 +428,7 @@ import TanStack.Start (createPublicGetFn)
 bad = createPublicGetFn
   { cacheHeaders: "public"
   , handler: \\_ -> pure "ok"
-  }`, /cacheHeaders/);
+  }`, /Could not match|Function|String/);
 
   compile("PublicGetRejectsMismatchedDynamicCacheHeaders", `
 import Data.Tuple (Tuple(..))
@@ -436,7 +436,7 @@ import TanStack.Start (createPublicGetFn)
 bad = createPublicGetFn
   { cacheHeaders: \\(n :: Int) -> [ Tuple "X-Id" (show n) ]
   , handler: \\_ -> pure "ok"
-  }`, /Int|String|SameType/);
+  }`, /Int|String/);
 
   compile("CannotForgeMonadServer", `
 import Effect.Aff (Aff)
