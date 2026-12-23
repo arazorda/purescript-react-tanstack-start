@@ -49,8 +49,6 @@ export async function createRpcTestClient(serverHandler, rpcHandlerOrPath, metho
   const { toJSONAsync, fromCrossJSON, createPlugin } = await loadSeroval();
 
   async function decodeFramedResponse(res) {
-    const buf = new Uint8Array(await res.arrayBuffer());
-    const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
     const decoder = new TextDecoder();
     const streams = new Map();
     const ensureStream = (id) => {
@@ -64,47 +62,6 @@ export async function createRpcTestClient(serverHandler, rpcHandlerOrPath, metho
       return entry;
     };
 
-    const jsonRecords = [];
-    let offset = 0;
-    while (offset + 9 <= buf.byteLength) {
-      const type = view.getUint8(offset);
-      const streamId = view.getUint32(offset + 1, false);
-      const length = view.getUint32(offset + 5, false);
-      offset += 9;
-      if (offset + length > buf.byteLength) {
-        throw new Error(`Truncated framed response: expected ${length} payload bytes, got ${buf.byteLength - offset}`);
-      }
-      const payload = buf.subarray(offset, offset + length);
-      offset += length;
-      if (type === 0) {
-        jsonRecords.push(decoder.decode(payload));
-      } else if (type === 1) {
-        const entry = ensureStream(streamId);
-        if (!entry.closed) entry.ctrl.enqueue(payload.slice());
-      } else if (type === 2) {
-        const entry = ensureStream(streamId);
-        if (!entry.closed) {
-          entry.closed = true;
-          entry.ctrl.close();
-        }
-      } else if (type === 3) {
-        const entry = ensureStream(streamId);
-        if (!entry.closed) {
-          entry.closed = true;
-          entry.ctrl.error(new Error(decoder.decode(payload)));
-        }
-      }
-    }
-    if (offset !== buf.byteLength) {
-      throw new Error(`Truncated framed response header: ${buf.byteLength - offset} trailing bytes`);
-    }
-    for (const entry of streams.values()) {
-      if (!entry.closed) {
-        entry.closed = true;
-        entry.ctrl.close();
-      }
-    }
-
     const rawStreamPlugin = createPlugin({
       tag: "tss/RawStream",
       test: () => false,
@@ -116,11 +73,149 @@ export async function createRpcTestClient(serverHandler, rpcHandlerOrPath, metho
     });
     const refs = new Map();
     const plugins = [rawStreamPlugin, ...defaultSerovalDeserializerPlugins];
-    let first;
-    for (let i = 0; i < jsonRecords.length; i++) {
-      const val = fromCrossJSON(JSON.parse(jsonRecords[i]), { refs, plugins });
-      if (i === 0) first = val;
+
+    const reader = res.body ? res.body.getReader() : null;
+    if (!reader) {
+      throw new Error("Framed response has no body stream");
     }
+
+    let pending = new Uint8Array(0);
+    const appendBytes = (chunk) => {
+      if (pending.byteLength === 0) {
+        pending = chunk;
+        return;
+      }
+      const combined = new Uint8Array(pending.byteLength + chunk.byteLength);
+      combined.set(pending, 0);
+      combined.set(chunk, pending.byteLength);
+      pending = combined;
+    };
+
+    let hasFirst = false;
+    let first;
+
+    const failAllStreams = (err) => {
+      for (const entry of streams.values()) {
+        if (!entry.closed) {
+          entry.closed = true;
+          try {
+            entry.ctrl.error(err);
+          } catch {}
+        }
+      }
+    };
+
+    const closeAllStreams = () => {
+      for (const entry of streams.values()) {
+        if (!entry.closed) {
+          entry.closed = true;
+          try {
+            entry.ctrl.close();
+          } catch {}
+        }
+      }
+    };
+
+    const processAvailableFrames = () => {
+      let offset = 0;
+      const view = new DataView(pending.buffer, pending.byteOffset, pending.byteLength);
+      while (offset + 9 <= pending.byteLength) {
+        const type = view.getUint8(offset);
+        const streamId = view.getUint32(offset + 1, false);
+        const length = view.getUint32(offset + 5, false);
+        if (offset + 9 + length > pending.byteLength) {
+          break;
+        }
+        offset += 9;
+        const payload = pending.subarray(offset, offset + length);
+        offset += length;
+        if (type === 0) {
+          const val = fromCrossJSON(JSON.parse(decoder.decode(payload)), { refs, plugins });
+          if (!hasFirst) {
+            hasFirst = true;
+            first = val;
+          }
+        } else if (type === 1) {
+          const entry = ensureStream(streamId);
+          if (!entry.closed) entry.ctrl.enqueue(payload.slice());
+        } else if (type === 2) {
+          const entry = ensureStream(streamId);
+          if (!entry.closed) {
+            entry.closed = true;
+            entry.ctrl.close();
+          }
+        } else if (type === 3) {
+          const entry = ensureStream(streamId);
+          if (!entry.closed) {
+            entry.closed = true;
+            entry.ctrl.error(new Error(decoder.decode(payload)));
+          }
+        }
+      }
+      if (offset > 0) {
+        pending = pending.slice(offset);
+      }
+    };
+
+    const checkTrailing = () => {
+      if (pending.byteLength >= 9) {
+        const view = new DataView(pending.buffer, pending.byteOffset, pending.byteLength);
+        const expected = view.getUint32(5, false);
+        throw new Error(
+          `Truncated framed response: expected ${expected} payload bytes, got ${pending.byteLength - 9}`
+        );
+      }
+      if (pending.byteLength > 0) {
+        throw new Error(`Truncated framed response header: ${pending.byteLength} trailing bytes`);
+      }
+    };
+
+    const pumpRemaining = async () => {
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value && value.byteLength > 0) {
+            appendBytes(value);
+            processAvailableFrames();
+          }
+        }
+        checkTrailing();
+        closeAllStreams();
+      } catch (err) {
+        failAllStreams(err);
+      } finally {
+        reader.releaseLock();
+      }
+    };
+
+    try {
+      while (!hasFirst) {
+        const { done, value } = await reader.read();
+        if (done) {
+          checkTrailing();
+          closeAllStreams();
+          reader.releaseLock();
+          break;
+        }
+        if (value && value.byteLength > 0) {
+          appendBytes(value);
+          processAvailableFrames();
+        }
+      }
+    } catch (err) {
+      failAllStreams(err);
+      try {
+        reader.releaseLock();
+      } catch {}
+      throw err;
+    }
+
+    if (hasFirst) {
+      // Continue pumping remaining stream chunks incrementally in the background.
+      void pumpRemaining();
+    }
+
     if (!res.ok || (first && typeof first === "object" && "error" in first)) {
       throw first?.error ?? new Error("Framed server function failed");
     }

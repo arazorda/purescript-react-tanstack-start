@@ -150,6 +150,19 @@ describe("Wire", () => {
     expect(Serializable.wireJSDate.wire.safeFromWire("2026/01/01")).toBeInstanceOf(DataEither.Left);
     expect(Serializable.wireJSDate.wire.safeFromWire("2026-02-31T00:00:00Z")).toBeInstanceOf(DataEither.Left);
     expect(() => Serializable.wireJSDate.wire.toWire(new Date("invalid"))).toThrow(RangeError);
+    // Year 0000 leap day is a valid ISO-8601 date (must not suffer JS Date.UTC 1900 offset)
+    const y0Leap = Serializable.wireJSDate.wire.safeFromWire("0000-02-29T00:00:00.000Z");
+    expect(y0Leap).toBeInstanceOf(DataEither.Right);
+    expect(y0Leap.value0.toISOString()).toBe("0000-02-29T00:00:00.000Z");
+
+    // Non-plain objects (Date, Map, RegExp) are rejected by Record/Object decoders; Unit rejects arbitrary values;
+    // Maybe rejects `{ __ps: "J" }` with missing `v`
+    expect(Serializable.wireObject(Serializable.wireString).wire.safeFromWire(new Date())).toBeInstanceOf(DataEither.Left);
+    expect(record({}).wire.safeFromWire(new Map())).toBeInstanceOf(DataEither.Left);
+    expect(Serializable.wireUnit.wire.safeFromWire("not-unit")).toBeInstanceOf(DataEither.Left);
+    expect(Serializable.wireUnit.wire.safeFromWire(undefined)).toBeInstanceOf(DataEither.Right);
+    expect(Serializable.wireUnit.wire.safeFromWire(null)).toBeInstanceOf(DataEither.Right);
+    expect(mmDict.wire.safeFromWire({ __ps: "J" })).toBeInstanceOf(DataEither.Left);
     const rawBytes = new Uint8Array([10, 20, 30, 255]);
     const encodedBytes = Serializable.wireUint8Array.wire.toWire(rawBytes);
     expect(typeof encodedBytes).toBe("string");
@@ -255,15 +268,21 @@ describe("router and middleware boundaries", () => {
       await expect(mw.runMiddlewareServer(mw.continue(mw.awaitNext(handler)))()).rejects.toThrow(/^Server error\./);
       await expect(mw.runMiddlewareServer(monadThrowAff.throwError(error))()).rejects.toThrow(/^Server error\./);
       expect(log.mock.calls).toEqual([[error], [error]]);
+      // Frozen Error instances must not throw TypeError when marked public in dev
+      vi.stubEnv("DEV", true);
+      const frozen = Object.freeze(new Error("frozen-dev-error"));
+      const frozenHandler = ServerFnMod.runServerMToWirePromise(Serializable.wireString)(monadThrowAff.throwError(frozen));
+      await expect(mw.runMiddlewareServer(mw.continue(mw.awaitNext(frozenHandler)))()).rejects.toBe(frozen);
     } finally {
       vi.unstubAllEnvs();
       log.mockRestore();
     }
   });
 
-  it("rejects short-circuit HTTP responses before any Wire decoder can run", async () => {
+  it("rejects short-circuit HTTP responses before any Wire decoder can run and on RawServerFn", async () => {
     const mw = await import("../../../output/TanStack.Start.Middleware/index.js");
     const http = await import("../../../output/TanStack.Start.Http/index.js");
+    const { applicativeAff } = await import("../../../output/Effect.Aff/index.js");
     const res = http.textResponse(http.StatusUnauthorized.value)("Denied");
     const action = mw.runMiddlewareOutcome(new mw.ShortCircuitResponse(res));
     const fn = ServerFnMod.runServerMToPromise(action);
@@ -275,6 +294,32 @@ describe("router and middleware boundaries", () => {
       expect(result.value0.value0).toBe(401);
       expect(result.value0.value1).toContain("401");
     }
+
+    // FunctionMiddleware & lifted RequestMiddleware throw tagged x-tss-raw: thrown Responses
+    // so RawServerFn returns Left (HttpError) rather than Right WebResponse (both SSR and RPC)
+    const shortOutcome = applicativeAff.pure(new mw.ShortCircuitResponse(res));
+    await expect(mw.runMiddlewareServer(shortOutcome)()).rejects.toSatisfy(
+      (r) => r instanceof Response && r.status === 401 && r.headers.get("x-tss-raw") === "thrown"
+    );
+    await expect(mw.runLiftedRequestMiddlewareServer(shortOutcome)()).rejects.toSatisfy(
+      (r) => r instanceof Response && r.status === 401 && r.headers.get("x-tss-raw") === "thrown"
+    );
+    const rawFromThrown = await ControlPromise.fromAff(
+      ServerFnMod.callRawServerFn(noInput)(() => mw.runMiddlewareServer(shortOutcome)())()
+    )();
+    expect(rawFromThrown).toBeInstanceOf(DataEither.Left);
+    expect(rawFromThrown.value0).toBeInstanceOf(ServerFnMod.HttpError);
+    expect(rawFromThrown.value0.value0).toBe(401);
+
+    // Even if an in-process SSR call returns a Response tagged x-tss-raw: thrown, callRawServerFn classifies it as HttpError
+    const rawFromReturnedThrown = await ControlPromise.fromAff(
+      ServerFnMod.callRawServerFn(noInput)(() =>
+        mw.runRequestMiddlewareServer(true)(shortOutcome)()
+      )()
+    )();
+    expect(rawFromReturnedThrown).toBeInstanceOf(DataEither.Left);
+    expect(rawFromReturnedThrown.value0).toBeInstanceOf(ServerFnMod.HttpError);
+    expect(rawFromReturnedThrown.value0.value0).toBe(401);
   });
 });
 
@@ -458,15 +503,75 @@ describe("purescript-react-tanstack-start E2E (production build)", () => {
     expect(route405Res.status).toBe(405);
     expect(route405Res.headers.get("allow")).toBe("GET");
 
-    // Pure HTTP cookie helpers & isSecureApiRequest
+    // runTestApiRoute parity: HEAD falls back to GET with empty body, middleware runs before 405,
+    // and thrown redirect/notFound become HTTP 307/404 responses
+    const routeHeadRes = await ControlPromise.fromAff(
+      Testing.runTestApiRouteWithContext(demoApiSpec)({
+        params: { id: "42" },
+        request: Testing.mkTestRequest({ ...Testing.defaultTestRequest, method: "HEAD" }),
+        context: { seeded: "init" },
+      })
+    )();
+    expect(routeHeadRes.status).toBe(200);
+    expect(await routeHeadRes.text()).toBe("");
+
+    const routeBlocked405 = await ControlPromise.fromAff(
+      Testing.runTestApiRoute(demoApiSpec)({
+        params: {},
+        request: Testing.mkTestRequest({
+          ...Testing.defaultTestRequest,
+          method: "DELETE",
+          headers: { "x-block": "1" },
+        }),
+      })
+    )();
+    expect(routeBlocked405.status).toBe(403);
+
+    const { redirect: tsRedirect, notFound: tsNotFound } = await import("@tanstack/react-router");
+    const signalApiSpec = {
+      middleware: [
+        {
+          options: {
+            server: async ({ request, next }) => {
+              if (request.headers.get("x-redir") === "1") throw tsRedirect({ href: "/login" });
+              if (request.headers.get("x-nf") === "1") throw tsNotFound();
+              return next();
+            },
+          },
+        },
+      ],
+      get: () => () => Promise.resolve(new Response("ok")),
+    };
+    const sigRedirRes = await ControlPromise.fromAff(
+      Testing.runTestApiRoute(signalApiSpec)({
+        params: {},
+        request: Testing.mkTestRequest({ ...Testing.defaultTestRequest, headers: { "x-redir": "1" } }),
+      })
+    )();
+    expect(sigRedirRes.status).toBe(307);
+    expect(sigRedirRes.headers.get("location")).toBe("/login");
+
+    const sigNfRes = await ControlPromise.fromAff(
+      Testing.runTestApiRoute(signalApiSpec)({
+        params: {},
+        request: Testing.mkTestRequest({ ...Testing.defaultTestRequest, headers: { "x-nf": "1" } }),
+      })
+    )();
+    expect(sigNfRes.status).toBe(404);
+
+    // Pure HTTP cookie helpers, RFC 6265 name validation, tryWithCookieOptions, apiRequestSearchParams & isSecureApiRequest
     const cookieReq = Testing.mkTestRequest({
       ...Testing.defaultTestRequest,
-      url: "http://example.com/api/cart",
+      url: "http://example.com/api/cart?tag=a&tag=b",
       headers: {
         cookie: 'a=hello%20world; b="quoted=val"; bad=%E0%A4%A; a=second; __proto__=safe',
         "x-forwarded-proto": "https, http",
       },
     });
+    expect(Http.apiRequestSearchParams("tag")(cookieReq)).toEqual(["a", "b"]);
+    expect(Http.tryWithCookie("bad(name)/@")("v")(Http.emptyResponse(Http.StatusNoContent.value))).toBeInstanceOf(DataEither.Left);
+    expect(Http.tryWithCookieOptions("__Host-sid")("v")(Http.devCookieOptions)(Http.emptyResponse(Http.StatusNoContent.value))).toBeInstanceOf(DataEither.Left);
+    expect(Http.tryWithCookie("good_sid")("v")(Http.emptyResponse(Http.StatusNoContent.value))).toBeInstanceOf(DataEither.Right);
     expect(Http.apiRequestCookie("a")(cookieReq)).toEqual(new DataMaybe.Just("hello world"));
     expect(Http.apiRequestCookie("b")(cookieReq)).toEqual(new DataMaybe.Just("quoted=val"));
     expect(Http.apiRequestCookie("bad")(cookieReq)).toEqual(new DataMaybe.Just("%E0%A4%A"));
@@ -564,6 +669,52 @@ describe("purescript-react-tanstack-start E2E (production build)", () => {
           new DataTuple.Tuple("Set-Cookie", `sid=${val}`),
         ])([])(EffectAff.applicativeAff.pure("ok"))()
       ).rejects.toThrow();
+
+      // SSR isolation: calling a createPublicGetFn during a non-RPC SSR page request must NOT
+      // pollute the SSR HTML document response with public Cache-Control headers.
+      const { createServerEntry, getResponseHeaders, setCookie: tsSetCookie } = await import("@tanstack/react-start/server");
+      const ssrRes = await createServerEntry({
+        fetch: async () => {
+          await Server.runPublicServerMToWirePromise(Serializable.wireString)(() => [
+            new DataTuple.Tuple("Cache-Control", "public, s-maxage=3600"),
+          ])([])(EffectAff.applicativeAff.pure("public-data"))();
+          return new Response("<html>private</html>", { status: 200, headers: getResponseHeaders() });
+        },
+      }).fetch(new Request("http://localhost:3000/dashboard"));
+      expect(ssrRes.headers.get("cache-control")).toBeNull();
+
+      // RPC multi-value cacheHeaders preserve all entries of the same header name
+      const multiTagRes = await createServerEntry({
+        fetch: async () => {
+          await Server.runPublicServerMToWirePromise(Serializable.wireString)(() => [
+            new DataTuple.Tuple("Cache-Control", "public, s-maxage=60"),
+            new DataTuple.Tuple("Vercel-Cache-Tag", "post:1"),
+            new DataTuple.Tuple("Vercel-Cache-Tag", "posts"),
+          ])([])(EffectAff.applicativeAff.pure("ok"))();
+          return new Response("ok", { status: 200, headers: getResponseHeaders() });
+        },
+      }).fetch(new Request("http://localhost:3000/_serverFn/pub", { headers: { "x-tsr-serverfn": "true" } }));
+      expect(multiTagRes.headers.get("vercel-cache-tag")).toBe("post:1, posts");
+
+      // Refuses to attach public cache headers if global middleware already set Set-Cookie
+      let setCookieErr;
+      const setCookieGuardRes = await createServerEntry({
+        fetch: async () => {
+          tsSetCookie("sid", "secret", { httpOnly: true, secure: true, path: "/" });
+          try {
+            await Server.runPublicServerMToWirePromise(Serializable.wireString)(() => [
+              new DataTuple.Tuple("Cache-Control", "public, s-maxage=60"),
+            ])([])(EffectAff.applicativeAff.pure("ok"))();
+          } catch (err) {
+            setCookieErr = err;
+            throw err;
+          }
+          return new Response("ok");
+        },
+      }).fetch(new Request("http://localhost:3000/_serverFn/pub", { headers: { "x-tsr-serverfn": "true" } }));
+      expect(setCookieErr).toBeInstanceOf(Error);
+      expect(setCookieGuardRes.status).toBe(500);
+      expect(setCookieGuardRes.headers.get("cache-control")).toBeNull();
     } finally {
       errSpy.mockRestore();
     }
@@ -646,6 +797,55 @@ describe("purescript-react-tanstack-start E2E (production build)", () => {
     };
     const rpcTrunc = await createRpcTestClient(truncatedHandler, "/_serverFn/trunc", "GET");
     await expect(rpcTrunc()).rejects.toThrow(/Truncated framed response/);
+
+    // createRpcTestClient decodes framed RawStream responses incrementally (resolves before stream closes)
+    let streamCtrl;
+    const enc = new TextEncoder();
+    const mkFrame = (type, streamId, payloadBytes) => {
+      const out = new Uint8Array(9 + payloadBytes.byteLength);
+      const dv = new DataView(out.buffer);
+      dv.setUint8(0, type);
+      dv.setUint32(1, streamId, false);
+      dv.setUint32(5, payloadBytes.byteLength, false);
+      out.set(payloadBytes, 9);
+      return out;
+    };
+    // Grab TanStack Start's real frame-0 JSON header from streamNoteLines, then feed live stream chunks incrementally
+    const realFramedRes = await fetchApp(
+      serverHandler,
+      `${rpcHandlers.streamNoteLines_createServerFn_handler.url}?payload=${encodeURIComponent(JSON.stringify(await toJSONAsync({ data: undefined })))}`,
+      { headers: { "x-tsr-serverfn": "true", accept: "application/x-tss-framed, application/json" } }
+    );
+    const realFramedBuf = new Uint8Array(await realFramedRes.arrayBuffer());
+    const frame0Len = new DataView(realFramedBuf.buffer, realFramedBuf.byteOffset, realFramedBuf.byteLength).getUint32(5, false);
+    const realFrame0 = realFramedBuf.subarray(0, 9 + frame0Len);
+    const realStreamId = new DataView(realFramedBuf.buffer, realFramedBuf.byteOffset, realFramedBuf.byteLength).getUint32(9 + frame0Len + 1, false);
+    const streamingHandler = {
+      fetch: async () =>
+        new Response(
+          new ReadableStream({
+            start(c) {
+              streamCtrl = c;
+              // Enqueue frame-0 JSON + first chunk while leaving the underlying HTTP stream open
+              c.enqueue(realFrame0);
+              c.enqueue(mkFrame(1, realStreamId, enc.encode("live-chunk")));
+            },
+          }),
+          {
+            status: 200,
+            headers: { "content-type": "application/x-tss-framed; v=1", "x-tss-serialized": "true" },
+          }
+        ),
+    };
+    const rpcLiveStream = await createRpcTestClient(streamingHandler, "/_serverFn/live", "GET");
+    const liveStream = await rpcLiveStream();
+    expect(liveStream).toBeInstanceOf(ReadableStream);
+    const liveReader = liveStream.getReader();
+    const firstChunk = await liveReader.read();
+    expect(new TextDecoder().decode(firstChunk.value)).toBe("live-chunk");
+    streamCtrl.enqueue(mkFrame(2, realStreamId, new Uint8Array(0)));
+    streamCtrl.close();
+    expect((await liveReader.read()).done).toBe(true);
 
     // runRequestMiddlewareServer marks short-circuit JSON responses on serverFn requests with x-tss-raw: thrown
     const Middleware = await import("../../../output/TanStack.Start.Middleware/index.js");
@@ -792,25 +992,30 @@ describe("purescript-react-tanstack-start E2E (production build)", () => {
     }
   });
 
-  it("genuinely code-splits route UIs (AboutPage & PostPage absent from main index-*.js, present in lazy chunks)", () => {
+  it("genuinely code-splits route UIs (AboutPage, PostPage & ClientWidget absent from main index-*.js, present in lazy chunks)", () => {
     const clientAssetsDir = path.join(appRoot, "dist/client/assets");
     const files = fs.readdirSync(clientAssetsDir).filter((f) => f.endsWith(".js"));
     const mainFile = files.find((f) => f.startsWith("index-"));
     const aboutFile = files.find((f) => f.startsWith("about-"));
     const postFile = files.find((f) => f.startsWith("_postId-"));
+    const widgetFile = files.find((f) => f.startsWith("client-widget-"));
 
     expect(mainFile).toBeTruthy();
     expect(aboutFile).toBeTruthy();
     expect(postFile).toBeTruthy();
+    expect(widgetFile).toBeTruthy();
 
     const mainCode = fs.readFileSync(path.join(clientAssetsDir, mainFile), "utf8");
     const aboutCode = fs.readFileSync(path.join(clientAssetsDir, aboutFile), "utf8");
     const postCode = fs.readFileSync(path.join(clientAssetsDir, postFile), "utf8");
+    const widgetCode = fs.readFileSync(path.join(clientAssetsDir, widgetFile), "utf8");
 
     expect(mainCode).not.toContain("About PureScript + TanStack Start");
     expect(mainCode).not.toContain("Route param postId:");
+    expect(mainCode).not.toContain("Client-Only Selective SSR Route");
     expect(aboutCode).toContain("About PureScript + TanStack Start");
     expect(postCode).toContain("Route param postId:");
+    expect(widgetCode).toContain("Client-Only Selective SSR Route");
   });
 
   it("auto-discovers src/styles.css via Vite ?url and injects a zero-FOUC stylesheet link in SSR <head>", async () => {
@@ -1392,23 +1597,33 @@ describe("one set of route files in several languages", () => {
 
 describe("hooks", () => {
   // A new value on every render would run an effect that depends on it every time.
-  it("return the same search value until the search changes", async () => {
+  it("return the same search, optional params, and localization values across re-renders", async () => {
     const Hooks = await import("../../../output/TanStack.Router.Hooks/index.js");
-    const { index } = await import("../../../output/Generated.Routes/index.js");
-    const seen = [];
+    const { index, postsPostId } = await import("../../../output/Generated.Routes/index.js");
+    const seenSearch = [];
+    const seenParams = [];
+    const seenLoc = [];
     const component = () => {
       const [renders, setRenders] = useState(1);
-      seen.push(Hooks.useOptionalSearchFrom(index)());
+      seenSearch.push(Hooks.useOptionalSearchFrom(index)());
+      seenParams.push(Hooks.useOptionalParamsFrom(postsPostId)());
+      seenLoc.push(Hooks.useLocalization());
       if (renders < 2) setRenders(2);
       return null;
     };
     const root = createRootRoute();
-    const routeTree = root.addChildren([createRoute({ getParentRoute: () => root, path: "/", component })]);
-    const router = createRouter({ routeTree, isServer: true, history: createMemoryHistory({ initialEntries: ["/"] }) });
+    const routeTree = root.addChildren([
+      createRoute({ getParentRoute: () => root, path: "/posts/$postId", component }),
+    ]);
+    const router = createRouter({ routeTree, isServer: true, history: createMemoryHistory({ initialEntries: ["/posts/7"] }) });
     await router.load();
     renderToString(createElement(RouterProvider, { router }));
-    expect(seen).toHaveLength(2);
-    expect(seen[1]).toBe(seen[0]);
+    expect(seenSearch).toHaveLength(2);
+    expect(seenSearch[1]).toBe(seenSearch[0]);
+    expect(seenParams[1]).toBe(seenParams[0]);
+    expect(seenParams[0]).toBeInstanceOf(DataMaybe.Just);
+    expect(seenParams[0].value0.postId).toBe("7");
+    expect(seenLoc[1]).toBe(seenLoc[0]);
   });
 
   it("encodes Link _aria, _data, activeProps, and functional updateSearch, and parses recordSearchCodec", async () => {
@@ -1432,13 +1647,17 @@ describe("hooks", () => {
     expect(typeof linkEl.props.search).toBe("function");
     expect(linkEl.props.search({ filter: "SSR" })).toEqual({ filter: "SSR-next" });
 
-    // Search parameter parsers
+    // Search parameter parsers & serializers
     expect(Search.intParam.parse("42").value0).toBe(42);
+    expect(Search.intParam.parse(" 42 ").value0).toBe(42);
     expect(Search.intParam.parse(7).value0).toBe(7);
     expect(Search.intParam.parse("nope")).toBeInstanceOf(DataMaybe.Nothing);
     expect(Search.numberParam.parse("3.5").value0).toBe(3.5);
     expect(Search.numberParam.parse("12px")).toBeInstanceOf(DataMaybe.Nothing);
     expect(Search.numberParam.parse("Infinity")).toBeInstanceOf(DataMaybe.Nothing);
+    expect(Search.numberParam.serialize(Number.NaN)).toBeInstanceOf(DataMaybe.Nothing);
+    expect(Search.numberParam.serialize(Number.POSITIVE_INFINITY)).toBeInstanceOf(DataMaybe.Nothing);
+    expect(Search.numberParam.serialize(3.5)).toEqual(new DataMaybe.Just(3.5));
     expect(Search.optionalParam(Search.trimmedStringParam).serialize(new DataMaybe.Just("   "))).toBeInstanceOf(DataMaybe.Nothing);
     expect(Search.trimmedStringParam.parse(1999)).toEqual(new DataMaybe.Just("1999"));
     expect(Search.trimmedStringParam.parse(true)).toEqual(new DataMaybe.Just("true"));
@@ -1588,9 +1807,21 @@ describe("locale rewrite", () => {
     expect(target.options).toMatchObject({ href: "/about", reloadDocument: true });
   });
 
-  it("rejects repeated and malformed codes", async () => {
+  it("rejects repeated and malformed codes and prevents protocol-relative open redirects", async () => {
     await expect(localizedRouter({ href: "/", prefixed: ["en"] })).rejects.toThrow(/must be unique/);
     await expect(localizedRouter({ href: "/", prefixed: ["fr/ca"] })).rejects.toThrow(/Invalid locale code/);
+
+    const Locale = await import("../../../output/TanStack.Router.Locale/index.js");
+    const locales = Locale.defineLocales({ code: (c) => c, default: "en", prefixed: ["fr"] });
+    const evilLoc = Locale.localizationFromRaw({ location: { pathname: "//evil.com", searchStr: "" }, context: {} });
+    expect(Locale.localizedHref(locales)("en")(evilLoc)).toBe("/evil.com");
+    expect(Locale.localizedHref(locales)("fr")(evilLoc)).toBe("/fr/evil.com");
+
+    const pctLoc = Locale.localizationFromRaw({ location: { pathname: "/posts/100%", searchStr: "" }, context: {} });
+    expect(Locale.localizedHref(locales)("en")(pctLoc)).toBe("/posts/100%25");
+
+    const altLinks = Locale.alternateLinks(locales)({ origin: "https://example.com/" })(pctLoc);
+    expect(altLinks[0].href).toBe("https://example.com/posts/100%25");
   });
 
   it("handles multi-param search/category filters with locale prefixes across useSearch, navigateWith, linkWith, and localizedHref", async () => {

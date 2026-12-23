@@ -19,6 +19,9 @@ function wrapRouterSignal(val) {
   // Wire values cannot be raw HTTP responses. A middleware short circuit
   // must never be interpreted as the handler's successful output.
   if (val instanceof Response) {
+    if (val.body && typeof val.body.cancel === "function") {
+      val.body.cancel().catch(() => {});
+    }
     const msg = `Server function returned HTTP ${val.status} ${val.statusText}`.trim();
     const err = new Error(msg);
     err[HTTP_ERROR_TAG] = { status: val.status, message: msg };
@@ -58,6 +61,9 @@ export function invokeRawServerFn_(fn, data, opts) {
     try {
       const res = await fn(payload);
       if (isRedirect(res) || isNotFound(res)) return wrapRouterSignal(res);
+      if (res instanceof Response && res.headers.get("x-tss-raw") === "thrown") {
+        return wrapRouterSignal(res);
+      }
       return res;
     } catch (err) {
       wrapRouterSignal(err);
@@ -117,11 +123,16 @@ export function checkFormData_(mkLeft) {
 }
 
 const VALIDATION_PREFIX = "__PS_VALIDATION_ERROR__:";
+const VALIDATION_ERROR_TAG = Symbol.for("purescript-tanstack-start/validation-error");
+const PUBLIC_ERRORS_KEY = Symbol.for("purescript-tanstack-start/public-errors");
+const publicErrors = (globalThis[PUBLIC_ERRORS_KEY] ??= new WeakSet());
 
 export function throwValidationError_(msg) {
   const err = new Error(VALIDATION_PREFIX + msg);
   err.name = "ValidationError";
+  err[VALIDATION_ERROR_TAG] = true;
   err[Symbol.for("purescript-tanstack-start/public-error")] = true;
+  publicErrors.add(err);
   throw err;
 }
 
@@ -145,7 +156,7 @@ export function classifyError_(mkValidation, mkHttp, mkServer, mkRedirect, notFo
   if (msg.startsWith(VALIDATION_PREFIX)) {
     return mkValidation(msg.slice(VALIDATION_PREFIX.length));
   }
-  if (err && err.name === "ValidationError") {
+  if (err && err[VALIDATION_ERROR_TAG]) {
     return mkValidation(msg);
   }
   return mkServer(msg);

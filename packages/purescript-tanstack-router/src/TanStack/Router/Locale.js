@@ -22,7 +22,7 @@ function pathPattern(path) {
       if (s.includes("$")) {
         return (
           "/" +
-          s.replace(/\{\$[A-Za-z0-9_]+\}|\$[A-Za-z0-9_]+|[^${]+/g, (part) =>
+          s.replace(/\{\$[A-Za-z0-9_]+\}|\$[A-Za-z0-9_]+|[^${]+|./g, (part) =>
             part.startsWith("$") || part.startsWith("{$") ? "[^/]+" : escapeRegex(part)
           )
         );
@@ -175,8 +175,11 @@ export function localizationFound_(l) {
 }
 
 export function localizedPath_(prefix, l) {
-  // Router pathnames are decoded. The setter encodes them again.
-  const url = withPathname("http://localhost", l.pathname);
+  // Router pathnames are decoded. Re-encode literal `%` and collapse leading slashes
+  // so `//evil.com` can never become a protocol-relative open redirect.
+  const safePath = String(l.pathname || "/").replace(/^\/+/, "/").replace(/%/g, "%25");
+  const url = withPathname("http://localhost", safePath);
   const pathname = url.pathname.replace(/\/+$/, "");
-  return `${l.basepath}${prefix}${pathname}` || "/";
+  const out = `${l.basepath}${prefix}${pathname}` || "/";
+  return out.replace(/^\/+/, "/");
 }

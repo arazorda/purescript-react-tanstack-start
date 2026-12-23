@@ -16,6 +16,7 @@ module TanStack.Start.Http
   , isSecureApiRequest
   , apiRequestSignal
   , apiRequestSearchParam
+  , apiRequestSearchParams
   , apiRequestBodyStream
   , SameSitePolicy(..)
   , CookieOptions
@@ -51,6 +52,8 @@ module TanStack.Start.Http
   , appendApiResponseHeader
   , withCookie
   , withCookieOptions
+  , tryWithCookie
+  , tryWithCookieOptions
   , clearCookie
   , clearCookieWithOptions
   , toWebResponse
@@ -62,7 +65,7 @@ import Control.Promise (Promise, toAffE)
 import Data.Array as Array
 import Data.ArrayBuffer.Types (Uint8Array)
 import Data.Either (Either(..))
-import Data.Function.Uncurried (Fn2, Fn3, runFn2, runFn3)
+import Data.Function.Uncurried (Fn2, Fn3, Fn5, runFn2, runFn3, runFn5)
 import Data.JSDate (JSDate)
 import Data.Maybe (Maybe(..))
 import Data.Nullable (Nullable, toMaybe, toNullable)
@@ -263,6 +266,10 @@ apiRequestSignal = apiRequestSignal_
 apiRequestSearchParam :: String -> ApiRequest -> Maybe String
 apiRequestSearchParam name req = toMaybe (runFn2 apiRequestSearchParam_ name req)
 
+-- | Read all values of a repeated query string parameter from the request URL (e.g. `?tag=a&tag=b`).
+apiRequestSearchParams :: String -> ApiRequest -> Array String
+apiRequestSearchParams name req = runFn2 apiRequestSearchParams_ name req
+
 -- | Access the request's streaming body (`Request.body`), if present.
 apiRequestBodyStream :: ApiRequest -> Maybe ByteStream
 apiRequestBodyStream req = toMaybe (apiRequestBodyStream_ req)
@@ -419,9 +426,22 @@ withCookie name value = withCookieOptions name value defaultSecureCookieOptions
 
 -- | Append a `Set-Cookie` header to an `ApiResponse` with explicit `CookieOptions`.
 -- | Preserves existing `Set-Cookie` headers so multiple cookies can be set on one response.
+-- | Throws on invalid cookie name/domain/path or `__Host-`/`__Secure-` constraint violations;
+-- | use `tryWithCookieOptions` when cookie inputs are dynamic.
 withCookieOptions :: String -> String -> CookieOptions -> ApiResponse -> ApiResponse
 withCookieOptions name value opts =
   appendApiResponseHeader "set-cookie" (runFn3 serializeSetCookie_ name value (encodeCookieOptions opts))
+
+-- | Total version of `withCookie` returning `Left` instead of throwing on invalid cookie inputs.
+tryWithCookie :: String -> String -> ApiResponse -> Either String ApiResponse
+tryWithCookie name value = tryWithCookieOptions name value defaultSecureCookieOptions
+
+-- | Total version of `withCookieOptions` returning `Left` on invalid cookie name/domain/path,
+-- | invalid `JSDate` expiry, or `__Host-`/`__Secure-` constraint violations.
+tryWithCookieOptions :: String -> String -> CookieOptions -> ApiResponse -> Either String ApiResponse
+tryWithCookieOptions name value opts res =
+  map (\header -> appendApiResponseHeader "set-cookie" header res)
+    (runFn5 trySerializeSetCookie_ Left Right name value (encodeCookieOptions opts))
 
 -- | Append a `Set-Cookie` clearing header (`Max-Age=0`) using `defaultSecureCookieOptions`.
 clearCookie :: String -> ApiResponse -> ApiResponse
@@ -454,8 +474,17 @@ foreign import parseCookieHeader_ :: String -> Object String
 foreign import lookupCookieHeader_ :: Fn2 String String (Nullable String)
 foreign import isSecureApiRequest_ :: Fn2 { xForwardedProto :: Boolean } ApiRequest Boolean
 foreign import serializeSetCookie_ :: Fn3 String String RawCookieOptions String
+foreign import trySerializeSetCookie_
+  :: Fn5
+       (String -> Either String String)
+       (String -> Either String String)
+       String
+       String
+       RawCookieOptions
+       (Either String String)
 foreign import apiRequestSignal_ :: ApiRequest -> AbortSignal
 foreign import apiRequestSearchParam_ :: Fn2 String ApiRequest (Nullable String)
+foreign import apiRequestSearchParams_ :: Fn2 String ApiRequest (Array String)
 foreign import apiRequestBodyStream_ :: ApiRequest -> Nullable ByteStream
 foreign import webResponseStatus_ :: WebResponse -> Int
 foreign import webResponseOk_ :: WebResponse -> Boolean

@@ -14,7 +14,11 @@ module TanStack.Start.Middleware
   , MiddlewareChain
   , RequestMiddlewareChain
   , RawMiddleware
+  , RequestPhase
+  , FunctionPhase
   , NextResult
+  , RequestNextResult
+  , FunctionNextResult
   , nextResultStatus
   , nextResultHeader
   , setNextResultHeader
@@ -39,6 +43,7 @@ module TanStack.Start.Middleware
   , awaitNext
   , runMiddlewareServer
   , runRequestMiddlewareServer
+  , runLiftedRequestMiddlewareServer
   , notRewritten
   ) where
 
@@ -71,35 +76,44 @@ parseHandlerType = case _ of
   "serverFn" -> ServerFnHandler
   _ -> RouterHandler
 
--- | Opaque continuation result returned exclusively by calling `next`.
-foreign import data NextResult :: Type
+-- | Phantom phase tag for HTTP request middleware (`createRequestMiddleware`).
+data RequestPhase
 
--- | Read the HTTP status code of the downstream response (0 when called inside function middleware).
-nextResultStatus :: NextResult -> Int
+-- | Phantom phase tag for server-function middleware (`createFunctionMiddleware`).
+data FunctionPhase
+
+-- | Opaque continuation result returned exclusively by calling `next`, tagged by middleware phase.
+foreign import data NextResult :: Type -> Type
+
+type RequestNextResult = NextResult RequestPhase
+type FunctionNextResult = NextResult FunctionPhase
+
+-- | Read the HTTP status code of the downstream response after calling `next` in request middleware.
+nextResultStatus :: NextResult RequestPhase -> Int
 nextResultStatus = nextResultStatus_
 
 -- | Read a header from the downstream response after calling `next` in request middleware.
-nextResultHeader :: String -> NextResult -> Maybe String
+nextResultHeader :: String -> NextResult RequestPhase -> Maybe String
 nextResultHeader name res = toMaybe (runFn2 nextResultHeader_ name res)
 
 -- | Set a header on the downstream response after calling `next` in request middleware.
-setNextResultHeader :: String -> String -> NextResult -> ServerM Unit
+setNextResultHeader :: String -> String -> NextResult RequestPhase -> ServerM Unit
 setNextResultHeader name value res = liftEffect (runEffectFn3 setNextResultHeader_ name value res)
 
 -- | Append a header on the downstream response after calling `next` in request middleware.
-appendNextResultHeader :: String -> String -> NextResult -> ServerM Unit
+appendNextResultHeader :: String -> String -> NextResult RequestPhase -> ServerM Unit
 appendNextResultHeader name value res = liftEffect (runEffectFn3 appendNextResultHeader_ name value res)
 
 -- | Exhaustive outcome of a server middleware step.
 -- | Forces every code path to either continue via `next` or explicitly short-circuit.
-data MiddlewareOutcome
-  = Continue NextResult
+data MiddlewareOutcome phase
+  = Continue (NextResult phase)
   | ShortCircuitRedirect RedirectTarget
   | ShortCircuitNotFound
   | ShortCircuitResponse ApiResponse
 
 -- | Convenience helper to continue the middleware chain after calling `next`.
-continue :: ServerM NextResult -> ServerM MiddlewareOutcome
+continue :: forall phase. ServerM (NextResult phase) -> ServerM (MiddlewareOutcome phase)
 continue = map Continue
 
 -- | A server-function middleware requiring `reqCtx` and providing `addedCtx`.
@@ -122,7 +136,7 @@ foreign import data RawMiddleware :: Type
 
 -- | Internal bridge converting a `MiddlewareOutcome` into either the `NextResult`,
 -- | a TanStack `redirect`/`notFound` signal, or a short-circuit Web `Response`.
-runMiddlewareOutcome :: MiddlewareOutcome -> ServerM NextResult
+runMiddlewareOutcome :: forall phase. MiddlewareOutcome phase -> ServerM (NextResult phase)
 runMiddlewareOutcome = case _ of
   Continue res -> pure res
   ShortCircuitRedirect target -> throwServerRedirect target
@@ -131,32 +145,43 @@ runMiddlewareOutcome = case _ of
 
 -- | TanStack rejects next() with the original redirect Response or notFound
 -- | object. Preserve it across Aff so the outer router can recognize it.
-awaitNext :: Effect (Promise NextResult) -> ServerM NextResult
+awaitNext :: forall phase. Effect (Promise (NextResult phase)) -> ServerM (NextResult phase)
 awaitNext next = unsafeMkServerM (liftEffect next >>= toAff' nextError_)
 
 -- | Internal bridge helper used by `vite-plugin-purescript-start` transformed function middleware.
-runMiddlewareServer :: ServerM MiddlewareOutcome -> Effect (Promise NextResult)
-runMiddlewareServer m = hideErrors <<< restoreNextError_ <$> fromAff (unsafeRunServerM (m >>= runMiddlewareOutcome))
+-- | Throws non-redirect short-circuit `Response`s with `x-tss-raw: thrown` so TanStack Start
+-- | never treats middleware rejections as successful `RawServerFn` responses.
+runMiddlewareServer :: ServerM (MiddlewareOutcome FunctionPhase) -> Effect (Promise (NextResult FunctionPhase))
+runMiddlewareServer m =
+  throwServerFnShortCircuit_ <<< hideErrors <<< restoreNextError_
+    <$> fromAff (unsafeRunServerM (m >>= runMiddlewareOutcome))
 
 -- | Internal bridge helper used by `vite-plugin-purescript-start` transformed request middleware.
 -- | Marks non-redirect short-circuit `Response`s on server-function RPC requests with
 -- | `x-tss-raw: thrown` so TanStack's client RPC fetcher never parses error JSON as Wire output.
-runRequestMiddlewareServer :: Boolean -> ServerM MiddlewareOutcome -> Effect (Promise NextResult)
+runRequestMiddlewareServer :: Boolean -> ServerM (MiddlewareOutcome RequestPhase) -> Effect (Promise (NextResult RequestPhase))
 runRequestMiddlewareServer isServerFn m =
   markServerFnShortCircuit_ isServerFn <<< hideErrors <<< restoreNextError_
+    <$> fromAff (unsafeRunServerM (m >>= runMiddlewareOutcome))
+
+-- | Internal bridge helper used when a `RequestMiddleware` is lifted into a `ServerFn` pipeline.
+runLiftedRequestMiddlewareServer :: ServerM (MiddlewareOutcome RequestPhase) -> Effect (Promise (NextResult RequestPhase))
+runLiftedRequestMiddlewareServer m =
+  throwServerFnShortCircuit_ <<< hideErrors <<< restoreNextError_
     <$> fromAff (unsafeRunServerM (m >>= runMiddlewareOutcome))
 
 -- | The body of the functions that the Vite plugin rewrites.
 foreign import notRewritten :: forall a. String -> a
 
 foreign import nextError_ :: Foreign -> Error
-foreign import restoreNextError_ :: Promise NextResult -> Promise NextResult
-foreign import markServerFnShortCircuit_ :: Boolean -> Promise NextResult -> Promise NextResult
-foreign import responseAsNextResult_ :: WebResponse -> NextResult
-foreign import nextResultStatus_ :: NextResult -> Int
-foreign import nextResultHeader_ :: Fn2 String NextResult (Nullable String)
-foreign import setNextResultHeader_ :: EffectFn3 String String NextResult Unit
-foreign import appendNextResultHeader_ :: EffectFn3 String String NextResult Unit
+foreign import restoreNextError_ :: forall phase. Promise (NextResult phase) -> Promise (NextResult phase)
+foreign import markServerFnShortCircuit_ :: forall phase. Boolean -> Promise (NextResult phase) -> Promise (NextResult phase)
+foreign import throwServerFnShortCircuit_ :: forall phase. Promise (NextResult phase) -> Promise (NextResult phase)
+foreign import responseAsNextResult_ :: forall phase. WebResponse -> NextResult phase
+foreign import nextResultStatus_ :: NextResult RequestPhase -> Int
+foreign import nextResultHeader_ :: Fn2 String (NextResult RequestPhase) (Nullable String)
+foreign import setNextResultHeader_ :: EffectFn3 String String (NextResult RequestPhase) Unit
+foreign import appendNextResultHeader_ :: EffectFn3 String String (NextResult RequestPhase) Unit
 
 -- | Define a server-function middleware that runs on the server and injects `addedCtx`.
 createFunctionMiddleware
@@ -165,9 +190,9 @@ createFunctionMiddleware
          { method :: String
          , signal :: AbortSignal
          , context :: Record reqCtx
-         , next :: Record addedCtx -> ServerM NextResult
+         , next :: Record addedCtx -> ServerM (NextResult FunctionPhase)
          }
-         -> ServerM MiddlewareOutcome
+         -> ServerM (MiddlewareOutcome FunctionPhase)
      }
   -> FunctionMiddleware reqCtx addedCtx
 createFunctionMiddleware _ = notRewritten "createFunctionMiddleware"
@@ -181,9 +206,9 @@ createRequestMiddleware
          , pathname :: String
          , handlerType :: HandlerType
          , context :: Record reqCtx
-         , next :: Record addedCtx -> ServerM NextResult
+         , next :: Record addedCtx -> ServerM (NextResult RequestPhase)
          }
-         -> ServerM MiddlewareOutcome
+         -> ServerM (MiddlewareOutcome RequestPhase)
      }
   -> RequestMiddleware reqCtx addedCtx
 createRequestMiddleware _ = notRewritten "createRequestMiddleware"

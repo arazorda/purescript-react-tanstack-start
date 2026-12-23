@@ -11,7 +11,7 @@ const unchecked =
 // without `\` continuations, preventing unterminated/commented quotes from hiding live code.
 function stripTextAndComments(source) {
   const token =
-    /--+(?![!#$%&*+./<=>?@\\^|~:-])[^\n]*|\{-|"""[\s\S]*?"""|"(?:\\[\s\S]|[^"\\\n])*"|(?<![\w'])'(?:\\.|[^'\\\n])'/g;
+    /--+(?![!#$%&*+./<=>?@\\^|~:-])[^\n]*|\{-|"""[\s\S]*?"{3,}|"(?:\\[\s\S]|[^"\\\n])*"|(?<![\w'])'(?:\\.|[^'\\\n])'/g;
   let result = "";
   let start = 0;
   for (let match; (match = token.exec(source)); ) {
@@ -46,6 +46,13 @@ function isRecordFieldAccess(source, index) {
   return !/(?:^|[^\w'])[A-Z][\w']*\.$/.test(before);
 }
 
+// Ignore harmless record field labels inside `{ unsafeFlag :: Boolean }` or `{ unsafeFlag: true }`.
+function isRecordFieldLabel(source, index, length) {
+  const before = source.slice(0, index);
+  const after = source.slice(index + length);
+  return /[{,]\s*$/.test(before) && /^\s*(?::(?!:)|::)/.test(after);
+}
+
 function isAllowed(moduleName, allow) {
   if (!moduleName) return false;
   return allow.some((entry) => {
@@ -69,7 +76,7 @@ export function checkSources(folder, { generated, allow = [] }) {
     if (isAllowed(moduleName, allow)) continue;
     const isStartEntry = path.resolve(file) === startPursPath && moduleName === "Start";
     for (const { 0: text, index } of source.matchAll(unchecked)) {
-      if (text.startsWith("unsafe") && isRecordFieldAccess(source, index)) continue;
+      if (text.startsWith("unsafe") && (isRecordFieldAccess(source, index) || isRecordFieldLabel(source, index, text.length))) continue;
       if (text.startsWith("defineStart")) {
         if (isStartEntry || isRecordFieldAccess(source, index)) continue;
       }

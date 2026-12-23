@@ -521,12 +521,18 @@ function failTransform(id, node, reason) {
  * while failing loudly on any user aliasing, non-literal spec variable, or unrewritten
  * primitive reference so server code can never silently leak into client bundles.
  */
+const ANY_PRIMITIVE_RE =
+  /\b(?:createServerFn|createFormServerFn|createRawServerFn|createPublicGetFn|createServerOnlyFn|createClientOnlyFn|createIsomorphicFn|createFunctionMiddleware|createRequestMiddleware)\b/;
+
 export function transformPureScriptStart(code, id, options = {}) {
   const { isClient = false, coreFnDir, pureScriptExports } = options;
   if (
     !code.includes("TanStack.Start.ServerFn") &&
     !code.includes("TanStack.Start.Middleware")
   ) {
+    return null;
+  }
+  if (!ANY_PRIMITIVE_RE.test(code)) {
     return null;
   }
 
@@ -760,12 +766,18 @@ export function transformPureScriptStart(code, id, options = {}) {
           needsServerBridge = true;
           // The `Wire output` dictionary comes right before the record.
           const wireOutArg = args[args.length - 2];
+          if (!wireOutArg) {
+            failTransform(id, node, `createPublicGetFn call is missing its Wire dictionary argument.`);
+          }
           const wireOutSrc = code.slice(wireOutArg.start, wireOutArg.end);
           const notFoundHeaders = props.notFoundCacheHeaders ?? "[]";
           handlerExpr = `.handler(async (ctx) => __tss_Server.runPublicServerMToWirePromise(${wireOutSrc})(${props.cacheHeaders})(${notFoundHeaders})((${props.handler})({ data: ctx.data }))())`;
         } else {
           // The `Wire output` dictionary comes right before the method and the record.
           const wireOutArg = args[args.length - (isForm ? 2 : 3)];
+          if (!wireOutArg) {
+            failTransform(id, node, `${fnName} call is missing its Wire dictionary argument.`);
+          }
           const wireOutSrc = code.slice(wireOutArg.start, wireOutArg.end);
           handlerExpr = `.handler(async (ctx) => ${serverFnNs}.runServerMToWirePromise(${wireOutSrc})((${props.handler})(ctx))())`;
         }
@@ -876,7 +888,7 @@ export function transformPureScriptStart(code, id, options = {}) {
       clientSurvivingOverride.set(span.spanNode, []);
       const serverArgs =
         mwType === "request"
-          ? `async ({ request, pathname, handlerType, serverFnMeta, next, context }) => { const __ht = handlerType ?? (serverFnMeta ? "serverFn" : "router"); const __isServerFn = __ht === "serverFn" || request?.headers?.get?.("x-tsr-serverfn") === "true"; return ${middlewareNs}.runRequestMiddlewareServer(__isServerFn)((${props.server})({ request, pathname: pathname ?? (request ? new URL(request.url, "http://localhost").pathname : ""), handlerType: ${middlewareNs}.parseHandlerType(__ht), context: context ?? {}, next: (added) => ${middlewareNs}.awaitNext(() => next({ context: added })) }))(); }`
+          ? `async ({ request, pathname, handlerType, serverFnMeta, next, context }) => { const __ht = handlerType ?? (serverFnMeta ? "serverFn" : "router"); const __isLifted = !handlerType && Boolean(serverFnMeta); const __isServerFn = __ht === "serverFn" || request?.headers?.get?.("x-tsr-serverfn") === "true"; const __run = __isLifted ? ${middlewareNs}.runLiftedRequestMiddlewareServer : ${middlewareNs}.runRequestMiddlewareServer(__isServerFn); return __run((${props.server})({ request, pathname: pathname ?? (request ? new URL(request.url, "http://localhost").pathname : ""), handlerType: ${middlewareNs}.parseHandlerType(__ht), context: context ?? {}, next: (added) => ${middlewareNs}.awaitNext(() => next({ context: added })) }))(); }`
           : `async ({ method, signal, request, next, context }) => ${middlewareNs}.runMiddlewareServer((${props.server})({ method: method ?? "GET", signal: signal ?? request?.signal ?? new AbortController().signal, context: context ?? {}, next: (added) => ${middlewareNs}.awaitNext(() => next({ context: added })) }))()`;
       ms.overwrite(
         span.start,

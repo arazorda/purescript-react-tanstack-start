@@ -186,18 +186,45 @@ export function readApiRequestFormData_(mkLeft, mkRight, req) {
 }
 
 const isPublicError = Symbol.for("purescript-tanstack-start/public-error");
+const PUBLIC_ERRORS_KEY = Symbol.for("purescript-tanstack-start/public-errors");
+const publicErrors = (globalThis[PUBLIC_ERRORS_KEY] ??= new WeakSet());
+
+function isMarkedPublic(error) {
+  return Boolean(error && (publicErrors.has(error) || error[isPublicError]));
+}
+
+function markPublic(error) {
+  if (error && (typeof error === "object" || typeof error === "function")) {
+    publicErrors.add(error);
+  }
+  return error;
+}
 
 function assertPublicCacheHeaders(headers) {
   for (let i = 0; i < headers.length; i++) {
-    if (String(headers[i].name).toLowerCase() === "set-cookie") {
+    if (String(headers[i].name).trim().toLowerCase() === "set-cookie") {
       throw new Error("Public GET server functions cannot set Set-Cookie headers.");
     }
   }
 }
 
 function applyPublicCacheHeaders(headers) {
+  if (headers.length === 0) return;
+  if (getResponseHeader("set-cookie") != null) {
+    throw new Error(
+      "Public GET server functions cannot attach cache headers when a Set-Cookie response header is present."
+    );
+  }
+  const seen = new Set();
   for (let i = 0; i < headers.length; i++) {
-    setResponseHeader(headers[i].name, headers[i].value);
+    const { name, value } = headers[i];
+    const lower = String(name).trim().toLowerCase();
+    if (seen.has(lower)) {
+      appendResponseHeader(name, value);
+    } else {
+      seen.add(lower);
+      setResponseHeader(name, value);
+    }
   }
 }
 
@@ -222,25 +249,25 @@ export function runPublicServerMToWirePromise_(
       const cacheHeaders = resolveCacheHeaders(value);
       assertPublicCacheHeaders(cacheHeaders);
       const wireValue = encodeWire(value);
-      applyPublicCacheHeaders(cacheHeaders);
+      if (isServerFnRpcRequest()) {
+        applyPublicCacheHeaders(cacheHeaders);
+      }
       return wireValue;
     } catch (error) {
       if (isNotFound(error)) {
         if (isServerFnRpcRequest()) {
           setResponseStatus(404);
+          applyPublicCacheHeaders(notFoundCacheHeaders);
         }
-        applyPublicCacheHeaders(notFoundCacheHeaders);
         throw error;
       }
-      if (!(error instanceof Error) || error[isPublicError]) throw error;
+      if (!(error instanceof Error) || isMarkedPublic(error)) throw error;
       console.error(error);
       if (isServerFnRpcRequest()) {
         setResponseStatus(500);
       }
-      if (import.meta.env?.DEV) throw Object.assign(error, { [isPublicError]: true });
-      throw Object.assign(new Error("Server error. The server log has the details."), {
-        [isPublicError]: true,
-      });
+      if (import.meta.env?.DEV) throw markPublic(error);
+      throw markPublic(new Error("Server error. The server log has the details."));
     }
   })();
 }

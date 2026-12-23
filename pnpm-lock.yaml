@@ -72,6 +72,9 @@ importers:
       '@babel/parser':
         specifier: ^7.28.0
         version: 7.29.21
+      '@tanstack/react-router':
+        specifier: ^1.170.0
+        version: 1.171.0(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
       '@tanstack/react-start':
         specifier: ^1.170.0
         version: 1.170.1(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(rolldown@1.5.1)(vite@8.4.5(jiti@2.7.0)(yaml@2.9.1))

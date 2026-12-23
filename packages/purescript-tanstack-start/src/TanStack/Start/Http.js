@@ -5,6 +5,9 @@ export const nullBody_ = null;
 export function toWebResponse_(res) {
   // 204 / 205 / 304 responses must have a null body per the Fetch spec
   const body = res.status === 204 || res.status === 205 || res.status === 304 ? null : res.body;
+  if (body === null && res.body && typeof res.body.cancel === "function") {
+    res.body.cancel().catch(() => {});
+  }
   const headers = new Headers();
   for (let i = 0; i < res.headers.length; i++) {
     headers.append(res.headers[i].name, res.headers[i].value);
@@ -133,7 +136,8 @@ export function isSecureApiRequest_(opts, req) {
   }
 }
 
-const COOKIE_NAME_RE = /^[\u0021-\u003A\u003C\u003E-\u007E]+$/;
+// RFC 6265 §4.1.1 / RFC 9110 §5.6.2 HTTP token (tchar)
+const COOKIE_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
 const COOKIE_VALUE_RE = /^[\u0021-\u003A\u003C\u003E-\u007E]*$/;
 const COOKIE_DOMAIN_RE = /^([.]?[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)([.][a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$/i;
 const COOKIE_PATH_RE = /^[\u0020-\u003A\u003C-\u007E]*$/;
@@ -193,6 +197,14 @@ export function serializeSetCookie_(name, value, opts) {
   return str;
 }
 
+export function trySerializeSetCookie_(mkLeft, mkRight, name, value, opts) {
+  try {
+    return mkRight(serializeSetCookie_(name, value, opts));
+  } catch (err) {
+    return mkLeft(err && err.message ? String(err.message) : "Invalid cookie");
+  }
+}
+
 export function apiRequestMethod_(req) {
   return req && req.method ? String(req.method) : "GET";
 }
@@ -220,6 +232,15 @@ export function apiRequestSearchParam_(name, req) {
     return new URL(req.url, "http://localhost").searchParams.get(name);
   } catch {
     return null;
+  }
+}
+
+export function apiRequestSearchParams_(name, req) {
+  if (!req || !req.url) return [];
+  try {
+    return new URL(req.url, "http://localhost").searchParams.getAll(name);
+  } catch {
+    return [];
   }
 }
 

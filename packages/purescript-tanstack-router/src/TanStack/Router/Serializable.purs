@@ -23,11 +23,13 @@ module TanStack.Router.Serializable
   , fromWire
   , safeFromWire
   , class WireRowList
+  , wireRowListEntries
   , wireRowList
   , WireEntry
   , class PlainJson
   , toPlainJson
   , class PlainJsonRowList
+  , plainJsonRowListEntries
   , plainJsonRowListEncoders
   , PlainJsonEntry
   ) where
@@ -195,7 +197,7 @@ unchanged safe = Codec
   }
 
 instance Wire Unit where
-  wire = unchanged \_ -> Right unit
+  wire = unchanged (safeDecodeUnit_ unit Left Right)
 
 instance Wire Boolean where
   wire = unchanged (safeDecodeBoolean_ Left Right)
@@ -311,15 +313,19 @@ instance (RowToList r rl, WireRowList rl) => Wire (Record r) where
 type WireEntry = { key :: String, codec :: Codec WireValue }
 
 class WireRowList (rl :: RowList Type) where
-  wireRowList :: Proxy rl -> Array WireEntry
+  wireRowListEntries :: Proxy rl -> List WireEntry
 
 instance WireRowList Nil where
-  wireRowList _ = []
+  wireRowListEntries _ = List.Nil
 
 instance (IsSymbol k, Wire a, WireRowList tail) => WireRowList (Cons k a tail) where
-  wireRowList _ =
-    [ { key: reflectSymbol (Proxy :: Proxy k), codec: unsafeCoerce (wire :: Codec a) } ]
-      <> wireRowList (Proxy :: Proxy tail)
+  wireRowListEntries _ =
+    List.Cons
+      { key: reflectSymbol (Proxy :: Proxy k), codec: unsafeCoerce (wire :: Codec a) }
+      (wireRowListEntries (Proxy :: Proxy tail))
+
+wireRowList :: forall rl. WireRowList rl => Proxy rl -> Array WireEntry
+wireRowList = Array.fromFoldable <<< wireRowListEntries
 
 -- | Ordinary JSON for other programs, such as the clients of an API route.
 -- |
@@ -396,17 +402,21 @@ instance (RowToList r rl, PlainJsonRowList rl) => PlainJson (Record r) where
 type PlainJsonEntry = { key :: String, fn :: WireValue -> WireValue }
 
 class PlainJsonRowList (rl :: RowList Type) where
-  plainJsonRowListEncoders :: Proxy rl -> Array PlainJsonEntry
+  plainJsonRowListEntries :: Proxy rl -> List PlainJsonEntry
 
 instance PlainJsonRowList Nil where
-  plainJsonRowListEncoders _ = []
+  plainJsonRowListEntries _ = List.Nil
 
 instance (IsSymbol k, PlainJson a, PlainJsonRowList tail) => PlainJsonRowList (Cons k a tail) where
-  plainJsonRowListEncoders _ =
-    [ { key: reflectSymbol (Proxy :: Proxy k)
+  plainJsonRowListEntries _ =
+    List.Cons
+      { key: reflectSymbol (Proxy :: Proxy k)
       , fn: unsafeCoerce (toPlainJson :: a -> Foreign)
       }
-    ] <> plainJsonRowListEncoders (Proxy :: Proxy tail)
+      (plainJsonRowListEntries (Proxy :: Proxy tail))
+
+plainJsonRowListEncoders :: forall rl. PlainJsonRowList rl => Proxy rl -> Array PlainJsonEntry
+plainJsonRowListEncoders = Array.fromFoldable <<< plainJsonRowListEntries
 
 type FoldEither a = forall c. (String -> c) -> (a -> c) -> Either String a -> c
 
@@ -449,6 +459,7 @@ foreign import decodeObject_ :: (WireValue -> WireValue) -> WireValue -> WireVal
 foreign import encodeRecord_ :: Array PlainJsonEntry -> WireValue -> WireValue
 foreign import decodeRecord_ :: Array PlainJsonEntry -> WireValue -> WireValue
 
+foreign import safeDecodeUnit_ :: Unit -> (String -> Either String Unit) -> (Unit -> Either String Unit) -> Foreign -> Either String Unit
 foreign import safeDecodeBoolean_ :: (String -> Either String Boolean) -> (Boolean -> Either String Boolean) -> Foreign -> Either String Boolean
 foreign import safeDecodeInt_ :: (String -> Either String Int) -> (Int -> Either String Int) -> Foreign -> Either String Int
 foreign import safeDecodeNumber_ :: (String -> Either String Number) -> (Number -> Either String Number) -> Foreign -> Either String Number

@@ -33,6 +33,7 @@
 | `linkWithProps`, `linkWithSearch`, `linkWithSearchAndProps` | `linkWith` (with `activeLinkProps`, `activeOptions`, `updateSearch`) |
 | `navigateToWithSearch` / `redirectToWithSearch` | `navigateWith` / `redirectWith` |
 | `StartOptions.requestMiddleware = Just chain` | `requestMiddleware = chain` (defaults to `noRequestMiddleware`; use `defineStart` for typed `StartContext`) |
+| `NextResult` / `MiddlewareOutcome` (unparameterized) | `NextResult RequestPhase` / `NextResult FunctionPhase` (`RequestNextResult`, `FunctionNextResult`) and `MiddlewareOutcome phase`; response-header helpers on `NextResult` now statically require `RequestPhase` |
 | `emptyApiRouteSpec`, `defineApiRouteWithMiddleware` | `defineApiRoute handle defaultApiRoute { middleware = ..., get = ... }` |
 | `ApiResponse.headers :: Object String`, `body :: String` | `headers :: Array (Tuple String String)`, `body :: ApiResponseBody` (`textResponse`, `bytesResponse`, `streamResponse`, `sseResponse`, `htmlResponse`, `redirectResponse`, `appendApiResponseHeader`) |
 

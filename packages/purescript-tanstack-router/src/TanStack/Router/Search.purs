@@ -23,6 +23,7 @@ module TanStack.Router.Search
   , optionalParam
   , defaultedParam
   , class SearchRecord
+  , searchRecordEntryList
   , searchRecordEntries
   , SearchEntry
   , recordSearchCodec
@@ -30,8 +31,11 @@ module TanStack.Router.Search
 
 import Prelude
 
+import Data.Array as Array
 import Data.Either (hush)
 import Data.Int as Int
+import Data.List (List)
+import Data.List as List
 import Data.Maybe (Maybe(..), fromMaybe)
 import Data.String (trim)
 import Data.Symbol (class IsSymbol, reflectSymbol)
@@ -84,7 +88,7 @@ intParam :: SearchParam Int
 intParam = SearchParam
   { parse: \raw -> case readIntParam_ Nothing Just raw of
       Just n -> Just n
-      Nothing -> readRawString_ Nothing Just raw >>= Int.fromString
+      Nothing -> readRawString_ Nothing Just raw >>= (Int.fromString <<< trim)
   , serialize: Just <<< unsafeCoerce
   }
 
@@ -92,7 +96,7 @@ intParam = SearchParam
 numberParam :: SearchParam Number
 numberParam = SearchParam
   { parse: readNumberParam_ Nothing Just
-  , serialize: Just <<< unsafeCoerce
+  , serialize: \n -> if isFiniteNumber_ n then Just (unsafeCoerce n) else Nothing
   }
 
 -- | Boolean search parameter (accepts booleans as well as `"true"` / `"false"`).
@@ -152,10 +156,10 @@ type SearchEntry =
   }
 
 class SearchRecord (rl :: RowList Type) (row :: Row Type) | rl -> row where
-  searchRecordEntries :: Proxy rl -> Foreign -> Array SearchEntry
+  searchRecordEntryList :: Proxy rl -> Foreign -> List SearchEntry
 
 instance SearchRecord Nil () where
-  searchRecordEntries _ _ = []
+  searchRecordEntryList _ _ = List.Nil
 
 instance
   ( IsSymbol k
@@ -163,16 +167,20 @@ instance
   , SearchRecord tail tailRow
   ) =>
   SearchRecord (Cons k (FieldCodec a) tail) row where
-  searchRecordEntries _ specRec =
+  searchRecordEntryList _ specRec =
     let
       key = reflectSymbol (Proxy :: Proxy k)
       FieldCodec fc = getField_ key specRec :: FieldCodec a
     in
-      [ { key
+      List.Cons
+        { key
         , parse: unsafeCoerce fc.parse
         , serialize: unsafeCoerce fc.serialize
         }
-      ] <> searchRecordEntries (Proxy :: Proxy tail) specRec
+        (searchRecordEntryList (Proxy :: Proxy tail) specRec)
+
+searchRecordEntries :: forall rl row. SearchRecord rl row => Proxy rl -> Foreign -> Array SearchEntry
+searchRecordEntries p specRec = Array.fromFoldable (searchRecordEntryList p specRec)
 
 -- | Derive a total `SearchCodec` for a record from a matching record of `FieldCodec`s.
 recordSearchCodec
@@ -199,6 +207,7 @@ recordSearchCodec spec =
     Just a -> a
     Nothing -> unsafeCoerce unit
 
+foreign import isFiniteNumber_ :: Number -> Boolean
 foreign import isMissing_ :: Foreign -> Boolean
 foreign import getField_ :: forall a. String -> Foreign -> a
 foreign import readRawString_ :: Maybe String -> (String -> Maybe String) -> Foreign -> Maybe String

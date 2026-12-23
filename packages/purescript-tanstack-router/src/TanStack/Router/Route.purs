@@ -125,7 +125,7 @@ import Foreign (Foreign)
 import Foreign.Object (Object)
 import Foreign.Object as Object
 import Prim.Row (class Nub, class Union)
-import Prim.RowList (Cons, Nil, RowList)
+import Prim.RowList (class RowToList, Cons, Nil, RowList)
 import Prim.TypeError (class Fail, Text)
 import React.Basic (JSX, ReactComponent)
 import Record as Record
@@ -575,6 +575,7 @@ data RedirectTarget
 -- | Optional fields for `redirectWith`.
 type RedirectOptions search =
   ( search :: search
+  , updateSearch :: search -> search
   , hash :: String
   , replace :: Boolean
   , statusCode :: Int
@@ -596,16 +597,22 @@ redirectTo
   -> RedirectTarget
 redirectTo handle params = redirectWith handle params {}
 
--- | Create a type-safe internal redirect with any subset of `RedirectOptions` (`search`, `statusCode`, `replace`, `hash`, `headers`, `reloadDocument`).
+-- | Create a type-safe internal redirect with any subset of `RedirectOptions` (`search`, `updateSearch`, `statusCode`, `replace`, `hash`, `headers`, `reloadDocument`).
 redirectWith
-  :: forall path params search ctx ownCtx ssr opts opts_
+  :: forall path params search ctx ownCtx ssr opts opts_ optsList
    . Union opts opts_ (RedirectOptions search)
+  => RowToList opts optsList
+  => ExclusiveSearchOption optsList
   => RouteHandle path params search ctx ownCtx ssr
   -> Record params
   -> Record opts
   -> RedirectTarget
 redirectWith handle params opts =
-  InternalRedirect (encodeRedirectOpts_ (routeSerializeSearch handle) (unsafeUnion { to: routePath handle, params } opts))
+  InternalRedirect
+    ( encodeRedirectOpts_
+        { parseSearch: routeParseSearch handle, serializeSearch: routeSerializeSearch handle }
+        (unsafeUnion { to: routePath handle, params } opts)
+    )
 
 -- | Create an external URL redirect.
 redirectExternal :: String -> RedirectTarget
@@ -627,7 +634,11 @@ redirectToLocale locales locale localization =
   RawRedirect (documentRedirect_ (localizedHref locales locale localization))
 
 foreign import documentRedirect_ :: String -> Foreign
-foreign import encodeRedirectOpts_ :: forall search opts. (search -> Foreign) -> opts -> Foreign
+foreign import encodeRedirectOpts_
+  :: forall search opts
+   . { parseSearch :: Foreign -> search, serializeSearch :: search -> Foreign }
+  -> opts
+  -> Foreign
 
 -- | Wrap a raw TanStack redirect object (e.g. forwarded from `ServerFnError.RedirectError`).
 rawRedirect :: Foreign -> RedirectTarget
